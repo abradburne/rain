@@ -11,3 +11,5 @@ Rain is a standalone Blood 0.0.22 application. Work from this checkout, outside 
 
 - Test web changes in a fresh app with `rain web`, `rain views --check`, `rain test --json` and `rain migrate`. Keep app-specific policies and interfaces out of the framework.
 - views.blood compiles trusted template files. web.blood contains the generated Blood runtime, default policy, OpenAPI paths and starter views. Maintain the public web.json separately from the internal model inventory.
+
+- For changes to the web runtime, check `rain web --source` against the generated rain_web.blood. Test the WebTests adapter with isolated sessions. Check numeric and personal WebSocket permissions in a live app.

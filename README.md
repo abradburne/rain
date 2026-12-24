@@ -71,6 +71,29 @@ rain serve
 - Connect a browser WebSocket to /live/{topic}. The default policy permits the signed-in user's numeric id. Call Live.publish(topic) after committing changes. A changed event on connection or update means the client should fetch authorized data over HTTP. Notifications can coalesce. The channel handles control frames and only delivers server notifications. Use HTTP for mutations. Clients must reconnect after disconnects.
 - Run `rain test --json` and test the live server. The generated CRUD tests exercise model operations in isolation and bypass the web policy. Test access rules separately.
 
+### Restrict audiences and test policies
+
+Inside a generated web app, use `can_manage(Access { audience, owner, member })` to require a participating owner. Choose `.Open` for a public directory, `.Restricted` for selected accounts and `.Fixed` for a group whose membership cannot be changed. Enforce read permissions in the database query and independently in web_subscribe. Rain does not infer model permissions from a field name.
+
+`account_set(actor.id, selected)` returns a sorted, distinct vector including the actor, or None for nonpositive ids or over 256 selected entries. Validate the accounts against your database. Encode the result as JSON for a stable unique key and perform lookup and creation inside one write transaction.
+
+For an audience change, call `Live.notify(account_id)` for each affected account after commit. Only that account's authenticated /live/me sockets receive the change event. This channel is separate from numeric topics. Publish to the affected numeric topic as well to recheck its current subscribers.
+
+```blood
+test "protected resource" {
+    provide { WebTests } {
+        migrate()?
+        web_schema()?
+        let cookie = test_session("Ada")?
+        assert as_user(cookie, .Get, "/auth/me").status == 200
+        assert as_user(cookie, .Post, "/auth/logout").status == 204
+        assert as_user(cookie, .Get, "/auth/me").status == 401
+    }
+}
+```
+
+WebTests uses in-memory SQLite and the same cookie lookup, routes and application policy as the listening server. Use `as_user(cookie, method, path, body)` for JSON writes. The adapter skips the network, host/origin validation and WebSocket framing. Test those with browser sessions. `rain web --source` prints the current runtime to stdout so agents can diff it against an installed rain_web.blood without changing files.
+
 ## Views
 
 Put trusted HTML in views/*.rain. A file named home.rain containing `<h1>Hello, {@name}</h1>` compiles to `view_home(name)`. Each distinct binding becomes a string parameter in order of first appearance. Rain escapes values in text nodes. Bindings inside tags, comments, script and style are rejected. Use Blood functions for logic. There is no arbitrary expression evaluation or raw insertion from user input.
