@@ -1,0 +1,97 @@
+namespace rain
+
+priv const FILE: str = "rain_generated.blood"
+
+priv fn emit(s: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$s\n")?
+    0
+}
+
+priv fn reject(message: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = emit("{\"ok\":false,\"error\":${std.json.encode(message)}}")?
+    1
+}
+
+priv fn create(name: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !valid_name(name) || std.sys.Fs.exists(name)? { return reject("Use a new app directory with a simple identifier")? }
+    std.sys.Fs.make_dir_all("$name/.agents/skills/rain")?
+    std.sys.write_text("$name/package.blood", MANIFEST_TEXT.replace("APPNAME", name))?
+    std.sys.write_text("$name/main.blood", MAIN_TEXT)?
+    std.sys.write_text("$name/$FILE", generate([]))?
+    std.sys.write_text("$name/.gitignore", ".blood/\nrain.db*\n")?
+    std.sys.write_text("$name/AGENTS.md", GUIDE_TEXT)?
+    std.sys.write_text("$name/CLAUDE.md", "@AGENTS.md\n")?
+    std.sys.write_text("$name/.agents/skills/rain/SKILL.md", "---\nname: rain\ndescription: Generate, inspect and test Rain models and HTTP routes.\n---\n\n$GUIDE_TEXT")?
+    emit("{\"ok\":true,\"directory\":\"$name\",\"next\":\"cd $name && rain inspect\"}")?
+}
+
+priv fn run_blood(args: Vec<str>) -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str("blood"))]
+    for arg in args { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(arg))) }
+    // Keep the first test report parseable when Blood creates package.lock.
+    let stream: std.sys.Stream = if args[0] == "pkg" { .Null } else { .Inherit }
+    let status = std.sys.run_raw_inherit(std.sys.RawCommand.new(move argv), std.sys.SpawnOptions {
+        stdin: .Null, stdout: move stream, stderr: .Inherit, own_group: false, reset_sigpipe: false,
+    })?
+    if status is .Code { code } { return code }
+    1
+}
+
+priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    if args.is_empty() || args[0] == "help" || args[0] == "--help" { return emit(HELP_TEXT)? }
+    if args[0] == "new" && args.len() == 2 { return create(args[1])? }
+    if !std.sys.Fs.exists(FILE)? { return reject("Run from a Rain app root. See rain help")? }
+    let old = std.sys.Fs.read_text(FILE)?
+    let header = std.text.split_once(old, "\n") ?? return reject("Invalid generated header")?
+    let models = std.json.decode<Vec<Model>>(header.before.replace("// rain 0.1.0 ", "")) ?? return reject("Invalid model metadata")?
+    for m in models {
+        if !valid(m) { return reject("Invalid model metadata")? }
+    }
+    if generate(models) != old { return reject("Generated code differs. Review and restore rain_generated.blood before continuing")? }
+    let json_test = args.len() == 2 && args[0] == "test" && args[1] == "--json"
+    if args.len() == 1 || json_test {
+        if args[0] == "inspect" { return emit("{\"version\":\"0.1.0\",\"models\":${std.json.encode(models)}}")? }
+        if args[0] == "routes" { return emit(openapi(render(models)))? }
+        if args[0] == "serve" || args[0] == "migrate" || args[0] == "test" {
+            if !std.sys.Fs.exists("package.lock")? {
+                let rc = run_blood(["pkg", "lock"])?
+                if rc != 0 { return reject("Dependency resolution failed. Run blood pkg lock for details")? }
+            }
+            if json_test { return run_blood(["--json", "test"])? }
+            if args[0] == "test" { return run_blood(["test"])? }
+            return run_blood(["run", "--dev", "--", args[0].clone()])?
+        }
+    }
+    if args.len() < 4 || args[0] != "generate" || args[1] != "model" { return reject("Invalid command. See rain help")? }
+    let dry = args[args.len() - 1] == "--dry-run"
+    let end = if dry { args.len() - 1 } else { args.len() }
+    let m = Model { name: args[2].clone(), fields: args.slice(3, end) }
+    if !valid(m) { return reject("Expected PascalCase model and distinct lowercase name:type fields. id is reserved. See rain help")? }
+    for existing in models {
+        if std.text.lower(existing.name) == std.text.lower(m.name) {
+            if std.json.encode(existing) == std.json.encode(m) { return emit(r#"{"ok":true,"changed":false}"#)? }
+            return reject("Model already exists with a different definition")?
+        }
+    }
+    let table = "${std.text.lower(m.name)}s"
+    let info = std.json.encode(m)
+    if dry {
+        let preview = Output {}
+        render_model(mut preview, m, 2 + 5 * models.len())
+        let plan = std.json.encode(preview.ddl.trim())
+        return emit("{\"ok\":true,\"dry_run\":true,\"model\":$info,\"file\":\"$FILE\",\"migration\":$plan,\"contract\":${openapi(preview)}}")?
+    }
+    models.push(move m)
+    std.sys.Fs.write_atomic(FILE, std.bytes.of_str(generate(models)))?
+    emit("{\"ok\":true,\"dry_run\":$dry,\"model\":$info,\"file\":\"$FILE\",\"path\":\"/$table\",\"next\":\"rain test\"}")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        cli(std.os.args()) catch {
+            std.Malformed { .. } => reject("Invalid UTF-8 in generated file") ?? 1u8,
+            err => reject(std.text.show(err)) ?? 1u8,
+        }
+    }
+}
+

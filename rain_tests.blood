@@ -1,0 +1,50 @@
+namespace rain
+
+test "reject unsafe identifiers and ambiguous declarations" {
+    for name in ["", "1Shop", "shop", "A/B", "A;DROP"] {
+        assert !valid(Model { name: name.clone(), fields: ["title:string"] })
+    }
+    for field in ["id:integer", "title:string", "x]:integer", "title", "other:sql", "bad:integer:float"] {
+        assert !valid(Model { name: "Shop", fields: ["title:string", field.clone()] })
+    }
+}
+
+test "generation is stable and keeps values out of SQL text" {
+    let models: Vec<Model> = [
+        Model { name: "Shop", fields: ["name:string", "open:boolean"] },
+        Model { name: "Order", fields: ["amount:float"] },
+    ]
+    let code = generate(models)
+    assert code == generate(models)
+    assert code.contains(r"VALUES($v_name, $v_open)")
+    assert code.contains("route >= 7")
+    assert openapi(render(models)).contains("/orders/{id}")
+}
+
+test "new apps include local instructions and a contract before the first model" {
+    provide { std.sys.MemFs, std.sys.SystemStdio } {
+        assert create("demo")? == 0
+        assert std.sys.Fs.exists("demo/.agents/skills/rain/SKILL.md")?
+        assert std.sys.Fs.read_text("demo/rain_generated.blood")? == generate([])
+        assert create("demo")? == 1
+    }
+}
+
+test "preview, replay, conflicting schema and hand edits" {
+    provide { std.sys.MemFs, std.sys.SystemStdio, std.sys.SystemProcess } {
+        let empty = generate([])
+        std.sys.write_text(FILE, empty)?
+        assert cli(["generate", "model", "Shop", "name:string", "--dry-run"])? == 0
+        assert std.sys.Fs.read_text(FILE)? == empty
+        let args: Vec<str> = ["generate", "model", "Shop", "name:string"]
+        assert cli(args)? == 0
+        let first = std.sys.Fs.read_text(FILE)?
+        assert first.contains("pub struct Shop")
+        assert cli(args)? == 0
+        assert cli(["generate", "model", "Shop", "name:integer"])? == 1
+        assert std.sys.Fs.read_text(FILE)? == first
+        std.sys.write_text(FILE, "$first// edited")?
+        assert cli(["generate", "model", "Book", "price:float"])? == 1
+        assert std.sys.Fs.read_text(FILE)? == "$first// edited"
+    }
+}

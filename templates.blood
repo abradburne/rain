@@ -1,0 +1,194 @@
+namespace rain
+
+priv const MANIFEST_TEXT: str = r####"Package {
+    name: "APPNAME"
+    entry: "app.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+    ]
+}
+"####
+
+priv const MAIN_TEXT: str = r####"namespace app
+
+priv layer RainApp: http.App needs { sql.Db } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let routes = endpoints()
+        for i in 0..routes.len() {
+            b.add_endpoint(routes[i], i.to_u32())?
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) { return res }
+        if req.route_id() == 0 {
+            return http.Response.html(200, http.SafeHtml.raw_trusted(index_page()))
+        }
+        if req.route_id() == 1 {
+            return http.Response.text(200, contract()).with_content_type("application/json")
+        }
+        dispatch(req) ?? http.Response.error_json(500, "database_error", "Query failed")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let code: u8 = try {
+            provide { sql.sqlite.Open("rain.db", .{}) } {
+                if args.len() == 1 && args[0] == "migrate" {
+                    migrate()?
+                    std.sys.Stdio.eprintln("Rain • schema ready")
+                } else {
+                    provide { RainApp } {
+                        std.sys.Stdio.eprintln("Rain • http://127.0.0.1:3000")
+                        http.serve(3000) catch {
+                            std.sys.IoError { .. } => {
+                                std.sys.Stdio.eprintln("Rain • Cannot serve on 127.0.0.1:3000")
+                                return 1u8
+                            },
+                            conflict => {
+                                std.sys.Stdio.eprintln("Rain • ${std.text.show(conflict)}")
+                                return 1u8
+                            },
+                        }
+                    }
+                }
+                0u8
+            }
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("Rain • ${std.text.show(err)}")
+                1u8
+            }
+        }
+        code
+    }
+}
+"####
+
+priv const MODEL_TEXT: str = r####"@derive(std.Json, sql.Row)
+pub struct %MODEL% {
+    pub id: i64,
+%FIELDS%}
+
+@derive(std.Json)
+pub struct Draft%MODEL% {
+%FIELDS%}
+
+// Domain operations have no HTTP dependency.
+pub fn list_%TABLE%() -> Vec<%MODEL%> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM %TABLE% ORDER BY id LIMIT 100".query_as<%MODEL%>()?
+}
+
+pub fn find_%TABLE%(id: i64) -> Option<%MODEL%> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM %TABLE% WHERE id = $id".query_opt<%MODEL%>()?
+}
+
+pub fn save_%TABLE%(id: Option<i64>, input: Draft%MODEL%) -> Option<%MODEL%> needs { sql.Db } fails { sql.Error } {
+%BIND%    if id is .Some(key) {
+        return sql"UPDATE %TABLE% SET %SET% WHERE id = $key RETURNING *".returning_opt<%MODEL%>()?
+    }
+    .Some(sql"INSERT INTO %TABLE%(%COLS%) VALUES(%VALUES%) RETURNING *".returning_one<%MODEL%>()?)
+}
+
+pub fn delete_%TABLE%(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM %TABLE% WHERE id = $id".exec()? > 0
+}
+
+priv fn handle_%TABLE%(req: http.Request, action: u32) -> http.Response
+    needs { sql.Db } fails { sql.Error }
+{
+    if action == 0 { return http.Response.json(200, list_%TABLE%()?) }
+    let id: i64 = 0
+    if action >= 2 {
+        let .Some(raw) = req.param(0) else { return bad_id() }
+        id = std.num.parse_i64(raw) ?? 0
+        if id <= 0 { return bad_id() }
+    }
+    if action == 2 {
+        let .Some(row) = find_%TABLE%(id)? else { return missing() }
+        return http.Response.json(200, row)
+    }
+    if action == 4 {
+        if !delete_%TABLE%(id)? { return missing() }
+        return http.Response.empty(204)
+    }
+    let input = std.json.decode_bytes<Draft%MODEL%>(req.body_bytes())
+        ?? return http.Response.error_json(400, "invalid_body", "Expected %FORMAT%")
+    let key: Option<i64> = if action == 1 { .None } else { .Some(id) }
+    let .Some(saved) = save_%TABLE%(key, input)? else { return missing() }
+    http.Response.json(if action == 1 { 201 } else { 200 }, saved)
+}
+
+test "%MODEL% resource lifecycle" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        migrate()?
+        let router = http.Router.compile(endpoints().view_of())?
+        provide { RainApp } {
+            let body = r#"%EXAMPLE%"#
+            assert request(router, "POST", "/%TABLE%", "{}").contains(" 400 ")
+            assert request(router, "POST", "/%TABLE%", body).contains(" 201 ")
+            assert request(router, "GET", "/%TABLE%", "").contains(r#""id":1"#)
+            assert request(router, "GET", "/%TABLE%/1", "").contains(" 200 ")
+            assert request(router, "PUT", "/%TABLE%/1", body).contains(" 200 ")
+            assert request(router, "DELETE", "/%TABLE%/1", "").contains(" 204 ")
+            assert request(router, "GET", "/%TABLE%/1", "").contains(" 404 ")
+        }
+    }
+}
+
+"####
+
+priv const HELPERS_TEXT: str = r####"priv fn bad_id() -> http.Response {
+    http.Response.error_json(400, "invalid_id", "Expected a positive integer")
+}
+
+priv fn missing() -> http.Response {
+    http.Response.error_json(404, "not_found", "Record not found")
+}
+
+priv fn request(router: http.Router, method: str, path: str, body: str) -> str needs { http.App } {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("$method $path HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+    let scan: u64 = 0
+    let .Whole { req } = http.next_request(rx.view_of(), mut scan, 65536) else { return "" }
+    let app_req = http.Request.from_wire(req, move rx)
+    let tx = std.bytes.Bytes.new()
+    let _ = http.response_service(router, mut app_req, b"", mut tx)
+    std.bytes.to_str(tx.view_of()) ?? ""
+}
+
+test "contract is available offline" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, RainApp } {
+        let router = http.Router.compile(endpoints().view_of())?
+        assert request(router, "GET", "/openapi.json", "").contains(contract())
+    }
+}
+"####
+
+priv const SPEC_TEXT: str = r####""/%TABLE%":{"get":{"operationId":"list%MODEL%","responses":{"200":{"description":"First 100 by id","content":{"application/json":{"schema":{"type":"array","items":%ROW%}}}}}},"post":{"operationId":"create%MODEL%","requestBody":%BODY%,"responses":{"201":%OK%,"400":{"description":"Invalid input"}}}},"/%TABLE%/{id}":{"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"integer","minimum":1}}],"get":{"operationId":"get%MODEL%","responses":{"200":%OK%,"404":{"description":"Missing"}}},"put":{"operationId":"replace%MODEL%","requestBody":%BODY%,"responses":{"200":%OK%,"400":{"description":"Invalid input"},"404":{"description":"Missing"}}},"delete":{"operationId":"delete%MODEL%","responses":{"204":{"description":"Deleted"},"404":{"description":"Missing"}}}}"####
+
+priv const GUIDE_TEXT: str = r####"# Rain 0.1.0 • Blood 0.0.22
+
+Run `rain help` for JSON discovery. Run `rain inspect` before edits and `rain routes` for the OpenAPI document. Use the local rain skill under .agents/skills/rain.
+
+1. Preview with `rain generate model Restaurant name:string seats:integer open:boolean --dry-run`.
+2. Remove --dry-run to write rain_generated.blood atomically. Repeat identical commands safely. Model names are singular PascalCase. URLs use the lowercase name plus s. All fields are required. PUT replaces a whole draft.
+3. Run `rain test --json` for isolated in-memory HTTP tests. Run `rain migrate` to create missing tables in rain.db and `rain serve` for localhost port 3000. First run resolves dependencies with Blood.
+4. Edit main.blood or add your own Blood files in namespace app. Call list_restaurants, find_restaurants, save_restaurants and delete_restaurants from domain code. Keep custom logic outside rain_generated.blood. Commit package.lock.
+5. No schema alterations, authentication or public deployments in this version. Never delete a database to resolve drift.
+"####
+
+priv const HELP_TEXT: str = r####"{"name":"rain","version":"0.1.0","schema_version":1,"commands":{"new NAME":"create an app in a new directory","inspect":"show model schema","generate model NAME FIELD:TYPE... [--dry-run]":"add resource, SQL, routes, tests and OpenAPI","routes":"print OpenAPI 3.1","test [--json]":"exercise routes with in-memory SQLite","migrate":"create missing tables in rain.db","serve":"run on 127.0.0.1:3000"},"types":["string","integer","boolean","float"],"example":"rain generate model Restaurant name:string seats:integer --dry-run"}"####
+
+priv const PAGE_TEXT: str = r####"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Rain / Resources</title><style>body{margin:10vh auto;padding:0 6vw;max-width:780px;background:#0b1220;color:#ebf4ff;font:17px system-ui}header,article{display:flex;align-items:center;justify-content:space-between;gap:1em;flex-wrap:wrap;border-bottom:1px solid #293547;padding:24px 0}b{font-size:25px}i,a{color:#72dbfb}a{text-underline-offset:5px}h1{font-size:clamp(46px,8vw,78px);letter-spacing:-.06em;margin:1em 0 .2em}code,p{color:#abbdd4;line-height:1.7;overflow-wrap:anywhere}code{font-size:14px}</style><header><b><i>///</i> Rain</b><a href="/openapi.json">OpenAPI ↗</a></header><h1>Resources</h1><p>Local development · SQLite</p>%LINKS%</html>"####

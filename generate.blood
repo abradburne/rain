@@ -1,0 +1,120 @@
+namespace rain
+
+@derive(std.Json)
+priv struct Model {
+    name: str,
+    fields: Vec<str>,
+}
+
+priv fn valid_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 48 || !std.text.is_ascii_alpha(s.byte(0)) { return false }
+    for i in 1..s.len() {
+        if !std.text.is_ascii_alnum(s.byte(i)) && s.byte(i) != '_' { return false }
+    }
+    true
+}
+
+priv fn valid(m: Model) -> bool {
+    if !valid_name(m.name) || !std.text.is_ascii_upper(m.name.byte(0)) || m.fields.is_empty() || m.fields.len() > 32 { return false }
+    let reserved: Vec<str> = ["RainApp", "Option", "Vec", "Result", "Map", "Set", "Self", "Some", "None"]
+    if reserved.contains(m.name) || m.name.starts_with("Draft") || m.name.contains("_") { return false }
+    let seen: Vec<str> = ["id"]
+    let types: Vec<str> = ["integer", "string", "boolean", "float"]
+    for f in m.fields {
+        let pair = f.split(":")
+        if pair.len() != 2 || !valid_name(pair[0]) || std.text.lower(pair[0]) != pair[0] || seen.contains(pair[0]) { return false }
+        if !types.contains(pair[1]) { return false }
+        seen.push(pair[0].clone())
+    }
+    true
+}
+
+priv struct Output {
+    code: str = "",
+    ddl: str = "",
+    links: str = "",
+    paths: Vec<str> = [],
+    routes: str = "",
+    handlers: str = "",
+}
+
+priv fn render_model(mut out: Output, m: Model, start: u64) {
+    let table = "${std.text.lower(m.name)}s"
+    let fields = ""
+    let binds = ""
+    let cols: Vec<str> = []
+    let vals: Vec<str> = []
+    let updates: Vec<str> = []
+    let props: Vec<str> = []
+    let examples: Vec<str> = []
+    let required: Vec<str> = []
+    out.ddl.push("    sql.exec_script(\"CREATE TABLE IF NOT EXISTS [$table] (id INTEGER PRIMARY KEY AUTOINCREMENT")
+    for f in m.fields {
+        let pair = f.split(":")
+        let n = pair[0].clone()
+        let kind = pair[1].clone()
+        let ty = match kind { "integer" => "i64", "boolean" => "bool", "float" => "f64", _ => "str" }
+        let db = match kind { "string" => "TEXT", "float" => "REAL", _ => "INTEGER" }
+        let json = if kind == "float" { "number" } else { kind.clone() }
+        let sample = match kind { "string" => "\"Rain\"", "boolean" => "true", "float" => "1.5", _ => "42" }
+        fields.push("    pub r#$n: $ty,\n")
+        let copy = if kind == "string" { ".clone()" } else { "" }
+        binds.push("    let v_$n = input.r#$n$copy\n")
+        out.ddl.push(", [$n] $db NOT NULL")
+        cols.push("[$n]")
+        vals.push("${r"$"}v_$n")
+        updates.push("[$n] = ${r"$"}v_$n")
+        required.push("\"$n\"")
+        props.push("\"$n\":{\"type\":\"$json\"}")
+        examples.push("\"$n\":$sample")
+    }
+    out.ddl.push(")\")?\n")
+    let format = std.text.join(m.fields, ", ")
+    let example = "{${std.text.join(examples, ",")}}"
+    let source = MODEL_TEXT.replace("%MODEL%", m.name).replace("%TABLE%", table)
+    source = source.replace("%FIELDS%", fields).replace("%BIND%", binds).replace("%FORMAT%", format)
+    source = source.replace("%COLS%", std.text.join(cols, ", ")).replace("%VALUES%", std.text.join(vals, ", "))
+    out.code.push(source.replace("%SET%", std.text.join(updates, ", ")).replace("%EXAMPLE%", example))
+    out.links.push("<article><a href=\"/$table\">/$table ↗</a><code>$format</code></article>")
+    let names = std.text.join(required, ",")
+    let properties = std.text.join(props, ",")
+    let draft = "{\"type\":\"object\",\"required\":[$names],\"properties\":{$properties}}"
+    let row = "{\"type\":\"object\",\"required\":[\"id\",$names],\"properties\":{\"id\":{\"type\":\"integer\"},$properties}}"
+    let body = "{\"required\":true,\"content\":{\"application/json\":{\"schema\":$draft,\"example\":$example}}}"
+    let ok = "{\"description\":\"Record\",\"content\":{\"application/json\":{\"schema\":$row}}}"
+    let spec = SPEC_TEXT.replace("%MODEL%", m.name).replace("%TABLE%", table)
+    out.paths.push(spec.replace("%BODY%", body).replace("%OK%", ok).replace("%ROW%", row))
+    let item = "/$table/{id}"
+    out.routes.push("        http.get_route(\"/$table\"), http.post_route(\"/$table\"),\n")
+    out.routes.push("        http.get_route(\"$item\"), http.put_route(\"$item\"), http.delete_route(\"$item\"),\n")
+    out.handlers.push("    if route >= $start && route < ${start + 5} { return handle_$table(req, route - $start)? }\n")
+}
+
+priv fn render(models: Vec<Model>) -> Output {
+    let out = Output {}
+    for i in 0..models.len() { render_model(mut out, models[i], 2 + 5 * i) }
+    out
+}
+
+priv fn openapi(out: Output) -> str {
+    let paths = std.text.join(out.paths, ",")
+    "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"Rain\",\"version\":\"0.1.0\"},\"paths\":{$paths}}"
+}
+
+priv fn generate(models: Vec<Model>) -> str {
+    let out = render(models)
+    let code = "// rain 0.1.0 ${std.json.encode(models)}\nnamespace app\n\n"
+    code.push("priv fn migrate() needs { sql.Db } fails { sql.Error } {\n${out.ddl}}\n\n")
+    code.push("priv fn endpoints() -> Vec<http.Endpoint> {\n    [http.get_route(\"/\"), http.get_route(\"/openapi.json\"),\n${out.routes}    ]\n}\n\n")
+    code.push("priv fn dispatch(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {\n")
+    if !models.is_empty() { code.push("    let route = req.route_id()\n") }
+    code.push("${out.handlers}    missing()\n}\n\n")
+    let links = if models.is_empty() { "<code>rain generate model Restaurant name:string</code>" } else { out.links.clone() }
+    let page = PAGE_TEXT.replace("%LINKS%", links)
+    code.push("priv fn index_page() -> str { r##\"$page\"## }\n")
+    code.push("priv fn contract() -> str { r##\"${openapi(out)}\"## }\n\n")
+    code.push(out.code)
+    code.push(HELPERS_TEXT)
+    code
+}
+
