@@ -42,19 +42,33 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
     if args[0] == "new" && args.len() == 2 { return create(args[1])? }
     if !std.sys.Fs.exists(FILE)? { return reject("Run from a Rain app root. See rain help")? }
     let old = std.sys.Fs.read_text(FILE)?
-    if !old.starts_with("// rain 0.2.0 ") { return reject("Expected Rain 0.2.0. Preserve this app and database. Generate a new app in a separate directory")? }
+    if !old.starts_with("// rain 0.2.0 ") { return reject("Invalid Rain header")? }
     let header = std.text.split_once(old, "\n") ?? return reject("Invalid generated header")?
     let history = std.json.decode<Vec<Model>>(header.before.replace("// rain 0.2.0 ", "")) ?? return reject("Invalid model metadata")?
     let .Some(models) = project(history) else { return reject("Invalid migration history")? }
     if generate(history) != old { return reject("Generated code differs. Review and restore rain_generated.blood before continuing")? }
+    if args[0] == "web" && args.len() == 1 { return install_web()? }
+    if args[0] == "views" && (args.len() == 1 || (args.len() == 2 && args[1] == "--check")) {
+        return views(args.len() == 2, false)?
+    }
+    let enabled = std.sys.Fs.exists("rain_web.blood")?
     let json_test = args.len() == 2 && args[0] == "test" && args[1] == "--json"
     if args.len() == 1 || json_test {
         if args[0] == "plan" { return emit(std.json.encode(plan(history)))? }
         if args[0] == "inspect" {
+            let web = if enabled { WEB_INFO_TEXT } else { "null" }
             let links = std.text.join(render(models).relations, ",")
-            return emit("{\"version\":\"0.2.0\",\"models\":${std.json.encode(models)},\"relationships\":[$links],\"version_count\":${history.len()}}")? }
-        if args[0] == "routes" { return emit(openapi(render(models)))? }
+            return emit("{\"version\":\"0.2.0\",\"web\":$web,\"models\":${std.json.encode(models)},\"relationships\":[$links],\"version_count\":${history.len()}}")? }
+        if args[0] == "routes" {
+            if enabled {
+                let spec = std.sys.Fs.read_text("web.json")?
+                let _ = std.json.Doc.parse(spec) ?? return reject("Invalid JSON in web.json")?
+                return emit(spec.trim())?
+            }
+            return emit(openapi(render(models)))?
+        }
         if args[0] == "serve" || args[0] == "status" || args[0] == "migrate" || args[0] == "test" {
+            if std.sys.Fs.exists("views")? && views(false, true)? != 0 { return 1 }
             if !std.sys.Fs.exists("package.lock")? {
                 let rc = run_blood(["pkg", "lock"])?
                 if rc != 0 { return reject("Dependency resolution failed. Run blood pkg lock for details")? }

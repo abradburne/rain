@@ -8,3 +8,6 @@ Rain is a standalone Blood 0.0.22 application. Work from this checkout, outside 
 - Generate SQL identifiers only from validated names. Bind request data. Preserve committed migration SQL and forward order. Never delete a database to work around a failing migration.
 - Keep the CLI in Blood.
 - main.blood dispatches commands. schema.blood projects the history and plans SQL. generate.blood emits model operations and routes. templates.blood contains the app shell.
+
+- Test web changes in a fresh app with `rain web`, `rain views --check`, `rain test --json` and `rain migrate`. Keep app-specific policies and interfaces out of the framework.
+- views.blood compiles trusted template files. web.blood contains the generated Blood runtime, default policy, OpenAPI paths and starter views. Maintain the public web.json separately from the internal model inventory.
