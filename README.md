@@ -139,6 +139,8 @@ Run `rain migrate` to install the runtime tables alongside sessions. They are id
 
 ### Session boundary
 
+Use `rain access status ID` to inspect suspension, unexpired grants and pending recovery on the operator host without printing credentials. See [how to verify revocation](OPERATIONS.md#verify-access-without-issuing-a-secret).
+
 A generated web app selects a Blood `Sessions` provider on startup. Both built-in providers use a 30-minute idle timeout and an eight-hour absolute lifetime, a fresh cookie on login and registration, and immediate logout revocation. A provider supplies `issue(id, verified_salt) -> Option<str>`, `resolve(raw, refresh)` and `revoke(raw)`. To implement another store, provide a layer implementing those operations around `serve_sessions()`. Check that the account is active and the verified salt is still current in the transaction that publishes a session. Return `.None` if either check fails. Both built-in stores do this so a sign-in racing a password reset cannot resurrect an old credential. HTTP and live subscriptions use the same resolver. Only authenticated HTTP activity refreshes idle time, at most once per minute. WebSocket checks and still_authorized(user, req) recheck access without refreshing it. Never log raw cookies or keys.
 
 | RAIN_SESSION_STORE | Cookie | Server state |

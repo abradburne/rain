@@ -18,6 +18,16 @@ Development defaults to open signup. Set RAIN_REGISTRATION explicitly in product
 
 Use `rain access suspend ID` to block an account, `rain access resume ID` to allow a new login or `rain access revoke ID` to terminate its sessions. Use numeric account IDs. On a release host replace rain with ./rain-app. Both session stores require a live fingerprint. Account controls cancel any pending recovery code for that account.
 
+### Verify access without issuing a secret
+
+Use `rain access status ID` or `./rain-app access status ID` against the intended database. Use a positive decimal ID with no sign or leading zeroes. This read-only query returns a small report without refreshing idle timers.
+
+```json
+{"schema_version":1,"ok":true,"account_id":42,"suspended":false,"unexpired_grants":0,"recovery_pending":false}
+```
+
+The count covers database grants for both session stores within their idle and absolute limits. It cannot tell whether a browser still has its cookie or whether the matching key is installed. After revocation, expect zero grants and no pending code until someone signs in or an operator issues a new code. After suspension also check that `suspended` is true. No account name, code, session identifier or fingerprint appears in the report. Limit distribution of account state to authorized operators.
+
 ### Upgrade to runtime 3
 
 Runtime 3 adds the recovery table independently of model migrations. Check `runtime.pending` in `rain status` even with no new models. Access commands require a current runtime.
@@ -80,7 +90,7 @@ Supervise two independent foreground commands with restart on failure, the same 
 
 The worker handles all queues by default. Alternatively start one process per queue with `jobs worker QUEUE`. Cover every scheduled queue. SQLite serializes writers. Each web process keeps local connections and reads committed invalidations from a shared database.
 
-Terminate TLS at a local proxy. Preserve Host, Origin and WebSocket upgrades and expose only the HTTPS endpoint. Use an exact origin without a trailing slash. A minimal Caddyfile for the example is
+Terminate TLS at a local proxy. Preserve Host, Origin and WebSocket upgrades and expose only the HTTPS endpoint. Set `RAIN_ORIGIN` to the exact HTTPS origin with a lowercase host. Omit the path, trailing slash and default port 443. Use canonical decimal ports and listener limits without leading zeroes. `rain doctor` and the listener use the same checks. The doctor reports `session_store` as database, cookie or invalid without echoing arbitrary settings. A minimal Caddyfile for the example is
 
 ```caddyfile
 chat.example.org {
