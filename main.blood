@@ -49,6 +49,8 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
     let header = std.text.split_once(old, "\n") ?? return reject("Invalid generated header")?
     let history = std.json.decode<Vec<Model>>(header.before.replace("// rain 0.2.0 ", "")) ?? return reject("Invalid model metadata")?
     let .Some(models) = project(history) else { return reject("Invalid migration history")? }
+    if args[0] == "content" && args.len() == 2 && args[1] == "--source" { std.sys.Stdio.write_out(CONTENT_TEXT)?; return 0 }
+    if args[0] == "content" && args.len() == 1 { return emit(CONTENT_INFO)? }
     if args[0] == "jobs" && args.len() == 2 && args[1] == "--source" { std.sys.Stdio.write_out(JOBS_TEXT)?; return 0 }
     if args[0] == "models" && args.len() == 2 && args[1] == "--source" { std.sys.Stdio.write_out(generate(history))?; return 0 }
     if generate(history) != old { return reject("Generated code differs. Review and restore rain_generated.blood before continuing")? }
@@ -92,11 +94,12 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
     if args.len() == 1 || json_test {
         if args[0] == "plan" { return emit(std.json.encode(plan(history)))? }
         if args[0] == "inspect" {
+            let content = if enabled { CONTENT_INFO.clone() } else { "null" }
             let web = if enabled { WEB_INFO_TEXT } else { "null" }
             let data = r#"{"query":"ModelQuery","methods":["eq_FIELD","gt_NUMBER","lt_NUMBER","order_FIELD","page","all","first","count"],"validation":"models.blood","transaction":"sql.tx_write + sql.InTx","batch":400}"#
             let jobs = r#"{"runtime":"rain_jobs.blood","registry":"jobs.blood","commands":["status","health","list","schedules","tick","run","worker","cancel","retry"],"lease_seconds":60,"clock":"unix seconds","dev":"rain dev","release":"rain build"}"#
             let links = std.text.join(render(models).relations, ",")
-            return emit("{\"version\":\"0.2.0\",\"database\":{\"default\":\"sqlite\",\"sqlite\":\"RAIN_DB\",\"postgres\":\"RAIN_DATABASE_URL\"},\"operations\":[\"metrics\",\"ready\",\"deploy --check\",\"release\"],\"web\":$web,\"orm\":$data,\"jobs\":$jobs,\"models\":${std.json.encode(models)},\"relationships\":[$links],\"version_count\":${history.len()}}")? }
+            return emit("{\"version\":\"0.2.0\",\"database\":{\"default\":\"sqlite\",\"sqlite\":\"RAIN_DB\",\"postgres\":\"RAIN_DATABASE_URL\"},\"operations\":[\"metrics\",\"ready\",\"deploy --check\",\"release\"],\"content\":$content,\"web\":$web,\"orm\":$data,\"jobs\":$jobs,\"models\":${std.json.encode(models)},\"relationships\":[$links],\"version_count\":${history.len()}}")? }
         if args[0] == "routes" {
             if enabled {
                 let spec = std.sys.Fs.read_text("web.json")?

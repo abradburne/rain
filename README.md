@@ -235,3 +235,33 @@ Use Unix seconds for now. Keep application code in models.blood and jobs.blood. 
 Leave both database variables unset for SQLite at rain.db. Set RAIN_DB for another SQLite file or inject RAIN_DATABASE_URL for PostgreSQL. Supplying both fails. This chooses a database for the entire process, including sessions, migrations and jobs. It does not move existing data. Use `rain plan` for SQLite SQL and `rain plan --postgres` for PostgreSQL SQL.
 
 Run `rain deploy` in a web app to generate Linux service units and example settings. Run `rain release` on the target platform to check those files, verify generated code, test and build. It prints a JSON manifest. Use `rain ready` and `rain metrics` to inspect a running installation's database. See [operations](OPERATIONS.md) for setup, request events and limits.
+
+## Files and full-text search
+
+Install `rain web` and run `rain migrate`. The web layer creates file storage, recent searches and an index in the selected database. Use `rain content` for the JSON limits and `rain content --source` to compare the runtime with rain_content.blood. These helpers do not publish routes or authorize access automatically.
+
+### Attach a file
+
+Give a custom POST operation in web.json an application/octet-stream request body and a required X-Rain-Filename header. Use the percent-encoded UTF-8 basename. The generated TypeScript method accepts a browser File and adds the filename and CSRF headers. Give the download GET operation an application/octet-stream response for a typed Blob result. Run `rain views` to regenerate server bindings and client. Check the authenticated user's right to write before saving.
+
+```blood
+let name = upload_name(req) ?? return http.Response.empty(422)
+// Inside the same sql.InTx scope that creates the authorized record
+attach("documents",record.id,name,req.body_bytes())?
+index_text("documents",record.id,name)?
+```
+
+Use a stable app-defined space and a positive record ID. One file fits each space and ID pair. The body is raw bytes. This buffered transport supports 1 byte through 2 MiB per file. Empty names, dot-prefixed names, path separators, ASCII control characters and names over 180 bytes are rejected. Set storage quotas and abuse controls before opening uploads to strangers. There is no content scanning, public bucket, remote object store, multipart parser or streaming backend.
+
+Check read access to the parent record on every request. `download("documents",id)?` verifies SHA-256 before returning an attachment with its encoded filename. The filename and MIME type are untrusted. Never use a client filename as a filesystem path or render its contents as trusted HTML. Use `detach` and `unindex` in your deletion transaction. Backups now contain file bytes, indexed text and search history.
+
+### Search within policy
+
+Index the final plain text on creation and edits in the same transaction. Use `matching_ids` as a subquery with permission predicates applied before pagination.
+
+```blood
+let matches = matching_ids("documents",query)?
+let rows = sql"SELECT * FROM documents WHERE owner_id=$account AND id IN ($matches) ORDER BY id DESC LIMIT 100".query_as<Document>()?
+```
+
+Validate with `search_terms` first. Input is limited to 200 bytes and 16 terms. Words are matched together and operator words are treated as data. SQLite uses FTS5 with external content. PostgreSQL uses a GIN expression index with the simple dictionary. Tokenization and accents can differ between engines. Neither engine extracts text inside binary files. Apps can call `remember_search`, `recent_searches` and `clear_searches` with a session-derived account ID. The ten most recent distinct phrases are kept. Avoid sending search phrases to access logs.

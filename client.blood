@@ -90,6 +90,7 @@ priv fn parameters_ok(path: str, operation: std.json.DocNode, group: std.json.Do
             for i in 0..list.len() {
                 let .Some(param) = list.at(i) else { return false }
                 if property(param,"in") == "header" && property(param,"name") == "X-CSRF-Token" { continue }
+                if property(param,"in") == "header" && property(param,"name") == "X-Rain-Filename" { continue }
                 if property(param,"in") != "path" || property(param,"name") != "id" || found { return false }
                 let .Some(schema) = param.get("schema") else { return false }
                 if property(schema,"type") != "integer" { return false }
@@ -143,8 +144,15 @@ priv fn bindings(spec: str, web: bool) -> Option<Bindings> {
             let url = path.replace("{id}","' + identifier(id, 1) + '")
             links.push("  $name: (${std.text.join(args,", ")}) => '$url',\n")
             let body = ""
+            let cap = ".with_max_body(65536)"
             if op.get("requestBody") is .Some(input) && verb != "get" && input.get("content") is .Some(media) && media.get("application/json").is_some() {
                 args.push("body: ${payload(root,input)}")
+                body = ", body"
+            }
+            if op.get("requestBody") is .Some(input) && input.get("content") is .Some(media) && media.get("application/octet-stream").is_some() {
+                if !body.is_empty() || verb != "post" || !web { return .None }
+                cap = ".with_max_body(UPLOAD_LIMIT)"
+                args.push("body: File")
                 body = ", body"
             }
             let .Some(responses) = op.get("responses") else { return .None }
@@ -152,9 +160,11 @@ priv fn bindings(spec: str, web: bool) -> Option<Bindings> {
             for status in ["200","201","202","204"] {
                 if responses.get(status) is .Some(response) {
                     result = if status == "204" { "void" } else { payload(root,response) }
+                    if response.get("content") is .Some(media) && media.get("application/octet-stream").is_some() { result = "Blob" }
                     break
                 }
             }
+            if result == "Blob" { body = ", undefined, true" }
             calls.push("  $name: (${std.text.join(args,", ")}) => send<$result>('${std.text.upper(verb)}', paths.$name($param)$body),\n")
             let variant = "Op_$name"
             let suffix = if has_id { "(i64)" } else { "" }
@@ -166,7 +176,7 @@ priv fn bindings(spec: str, web: bool) -> Option<Bindings> {
             cases.push("    }\n")
             if op.get("x-rain-route") is .Some(custom) {
                 if (custom.as_bool() ?? false) {
-                    registrations.push("    b.add_endpoint(http.${verb}_route(\"$path\"),${1000000 + names.len()})?\n")
+                    registrations.push("    b.add_endpoint(http.${verb}_route(\"$path\")$cap,${1000000 + names.len()})?\n")
                 }
             }
         }
@@ -205,11 +215,17 @@ function identifier(id: number, min: number): string {
   return String(id)
 }
 
-async function send<T>(method: string, url: string, body?: unknown): Promise<T> {
+async function send<T>(method: string, url: string, body?: unknown, binary = false): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' }
-  if (body !== undefined) headers['Content-Type'] = 'application/json'
+  if (binary) headers.Accept = 'application/octet-stream'
+  const file = typeof File !== 'undefined' && body instanceof File ? body : undefined
+  if (file) {
+    headers['Content-Type'] = 'application/octet-stream'
+    headers['X-Rain-Filename'] = encodeURIComponent(file.name)
+  } else if (body !== undefined) headers['Content-Type'] = 'application/json'
 %CSRF%  const result = await fetch(url, { method, headers, credentials: 'same-origin', mode: 'same-origin',
-    body: body === undefined ? undefined : JSON.stringify(body) })
+    body: file ?? (body === undefined ? undefined : JSON.stringify(body)) })
+  if (binary && result.ok) return await result.blob() as T
   const text = await result.text()
   let data: unknown
   try { data = text ? JSON.parse(text) : undefined }

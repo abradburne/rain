@@ -61,6 +61,7 @@ priv fn web_schema() needs { sql.Db } fails { sql.Error } {
     infrastructure("CREATE TABLE IF NOT EXISTS rain_revocations(token TEXT PRIMARY KEY,expires INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS rain_revoked_expiry ON rain_revocations(expires)")?
     infrastructure("CREATE TABLE IF NOT EXISTS rain_flash(token TEXT PRIMARY KEY,message TEXT NOT NULL,expires INTEGER NOT NULL)")?
     activity_schema()?
+    content_schema()?
 }
 
 /// Use a stable, positive, increasing event id within each topic.
@@ -688,12 +689,12 @@ priv layer LiveHub: Live needs { Sessions, std.sys.Net, std.sys.Clock, sql.Db } 
 
 priv fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     let routes = endpoints()
-    for i in 0..routes.len() { b.add_endpoint(routes[i],i.to_u32())? }
+    for i in 0..routes.len() { b.add_endpoint(routes[i].with_max_body(65536),i.to_u32())? }
     b.add_endpoint(http.get_route("/auth/csrf"),900006)?
     contract_routes(mut b)?
-    b.add_endpoint(http.post_route("/auth/register"),900001)?
-    b.add_endpoint(http.post_route("/auth/login"),900002)?
-    b.add_endpoint(http.post_route("/auth/logout"),900003)?
+    b.add_endpoint(http.post_route("/auth/register").with_max_body(65536),900001)?
+    b.add_endpoint(http.post_route("/auth/login").with_max_body(65536),900002)?
+    b.add_endpoint(http.post_route("/auth/logout").with_max_body(65536),900003)?
     b.add_endpoint(http.get_route("/auth/me"),900004)?
     b.add_endpoint(http.get_route("/live/{topic}"),900005,.Upgrade)?
 }
@@ -705,7 +706,7 @@ priv fn observe(start: u64, route: u32, status: u16, request_id: str) needs { st
 }
 
 priv fn probe() -> http.Response needs { sql.Db } {
-    if ready() ?? false { return http.Response.text(200,"ready") }
+    if (ready() ?? false) && (content_ready() ?? false) { return http.Response.text(200,"ready") }
     http.Response.text(503,"unavailable")
 }
 
@@ -833,7 +834,7 @@ priv fn serve_sessions(dev: bool, production: bool, origin: str, host: str) need
         std.sys.Net.set_nonblocking(listener,true)?
         let raw = listener.borrow().raw_fd()
         let transport = http.SocketTransport { listener: raw }
-        let reactor = http.Reactor.open(http.Config { max_body: 65536 },raw,256)?
+        let reactor = http.Reactor.open(http.Config { max_body: UPLOAD_LIMIT },raw,256)?
         defer reactor.close_sockets(transport)
         let cache = http.DateCache.new()
         let last_tick = -1i64
@@ -1480,7 +1481,7 @@ priv const WEB_SPEC: str = r####"{
 priv fn install_web() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     if std.sys.Fs.exists("rain_web.blood")? { return reject("Web runtime already present. See rain inspect")? }
     if std.sys.Fs.read_text("main.blood")? != MAIN_TEXT { return reject("Custom main.blood. Install in a new app first and merge your changes")? }
-    for path in ["web.json","views/layout.rain","views/logout.rain","views/home.rain","views/signin.rain","web_app.blood","rain_views.blood"] {
+    for path in ["rain_content.blood","web.json","views/layout.rain","views/logout.rain","views/home.rain","views/signin.rain","web_app.blood","rain_views.blood"] {
         if std.sys.Fs.exists(path)? { return reject("Refusing to overwrite $path")? }
     }
     std.sys.Fs.make_dir_all("views")?
@@ -1491,8 +1492,9 @@ priv fn install_web() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.
     std.sys.write_text("web.json",WEB_SPEC)?
     if views(false,true)? != 0 { return 1 }
     std.sys.write_text("web_app.blood",WEB_POLICY_TEXT)?
+    std.sys.write_text("rain_content.blood",CONTENT_TEXT)?
     std.sys.write_text("rain_web.blood",WEB_RUNTIME_TEXT)?
-    let main = MAIN_TEXT.replace("sql.Db, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock", "sql.Db, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random").replace("conflict => {", "SessionConfigError.Invalid => return 1u8,\n                conflict => {").replace(r#"if production {
+    let main = MAIN_TEXT.replace("readiness(true)", "readiness(content_ready() ?? false)").replace("sql.Db, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock", "sql.Db, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random").replace("conflict => {", "SessionConfigError.Invalid => return 1u8,\n                conflict => {").replace(r#"if production {
                 std.sys.Stdio.eprintln("Plain CRUD has no access policy. Install rain web for production.")
                 return 1u8
             }
