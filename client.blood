@@ -113,6 +113,7 @@ priv fn bindings(spec: str, web: bool) -> Option<Bindings> {
     let cases = ""
     let registrations = ""
     let windows = false
+    let sockets = false
     let links = ""
     let calls = ""
     let it = paths.fields()
@@ -134,9 +135,10 @@ priv fn bindings(spec: str, web: bool) -> Option<Bindings> {
             if !valid_name(name) || names.contains(name) { return .None }
             names.push(name.clone())
             if socket {
+                sockets = true
                 if verb != "get" { return .None }
-                links.push("  $name: (topic: number | 'me') => '/live/' + (topic === 'me' ? topic : identifier(topic, 0)),\n")
-                calls.push("  $name: (topic: number | 'me') => new WebSocket(paths.$name(topic)),\n")
+                links.push("  $name: (topic: LiveTopic | readonly LiveTopic[]) => '/live/' + liveTopics(topic),\n")
+                calls.push("  $name: (topic: LiveTopic | readonly LiveTopic[]) => new WebSocket(paths.$name(topic)),\n")
                 continue
             }
             if !parameters_ok(path,op,entry.value) { return .None }
@@ -208,10 +210,20 @@ priv fn bindings(spec: str, web: bool) -> Option<Bindings> {
     let csrf = if uploads { SCOPED_CSRF_CLIENT.clone() } else if web { CSRF_CLIENT.clone() } else { "" }
     let client = CLIENT_TEXT.replace("%CSRF%",csrf)
     if windows { client.push(WINDOW_CLIENT) }
+    if sockets { client.push(LIVE_CLIENT) }
     if uploads { client.push(UPLOAD_CLIENT) }
     client.push("\nexport const paths = {\n$links} as const\n\nexport const api = {\n$calls} as const\n")
     .Some(Bindings { client, server, count: names.len() })
 }
+
+priv const LIVE_CLIENT: str = r###"
+export type LiveTopic = number | 'me'
+function liveTopics(input: LiveTopic | readonly LiveTopic[]): string {
+  const topics = Array.isArray(input) ? input : [input]
+  if (topics.length < 1 || topics.length > 8 || new Set(topics).size !== topics.length) throw new RangeError('Invalid subscription')
+  return topics.map(topic => topic === 'me' ? topic : identifier(topic, 0)).join(',')
+}
+"###
 
 priv const WINDOW_CLIENT: str = r###"
 export type PageWindow = {direction: 'before' | 'after' | 'around'; id: number}

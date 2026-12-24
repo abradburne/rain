@@ -1,10 +1,10 @@
 # Rain 0.0.1 verification notes
 
-Rain remains in preview. These checks cover a local development setup with a single web process. Use test credentials and disposable data. See [operations](OPERATIONS.md) before upgrading.
+Rain remains in preview. These checks cover local single-process and multi-process deployments. Use test credentials and disposable data. See [operations](OPERATIONS.md) before upgrading.
 
 ## Repeatable checks
 
-1. Run `blood test`, `blood check` and `blood lint` in Rain. Build the CLI and generate a fresh web project. Compare the generated entrypoint and runtime with the project under review. Preserve application-specific changes.
+1. Run `blood test`, `blood check` and `blood lint` in Rain. Build the CLI and generate a fresh web project. Run `rain runtime --check`. Compare the generated entrypoint and runtime with the project under review. Preserve application-specific changes.
 2. In [Ember](https://github.com/abradburne/ember-rain), run `rain views --check`, `rain client --check`, `rain deploy --check` and `rain test --json`. Check the exit status of each command. Run `rain release` to produce the local binary and manifest.
 3. On a copy of a database from before the runtime ledger, expect `runtime.pending` even when model pending is zero. Check that readiness fails. Force the application backfill to fail on a disposable copy and confirm that the ledger stays pending. Remove the injected failure, migrate twice and check readiness. A second run must leave the same version and data.
 4. Exercise both session stores with SQLite and PostgreSQL. Test single-use invitation redemption, suspension with an open socket, resume, session revocation, idle expiry and restore reset. Confirm that an old cookie cannot regain access. In production mode omit the registration setting and confirm startup fails.
@@ -22,9 +22,16 @@ Rain remains in preview. These checks cover a local development setup with a sin
 
 The directory comparison used a release build, in-memory SQLite, 60 alternating runs and identical JSON. The upload counts came from a stubbed client. A separate three-part browser upload exercised token reuse. These numbers do not predict network throughput or production latency.
 
+## Concurrency and recovery checks
+
+- Four worker processes handled 2,400 jobs per database on SQLite and PostgreSQL. All 4,800 attempts appeared in the journal. This test covers database work. Receivers of external effects still need idempotency.
+- With both session stores on both databases, two web processes delivered updates, coalesced changes and enforced revocation across processes. Check reconnect behavior after restarting a process.
+- Eight slow uploads occupied the two transfer processes behind Caddy. The next transfer received 503 while a chat write returned 201. With an 800 ms delay on a local S3 fixture, a shared listener blocked a chat read for 801 ms. Isolated chat reads had a p95 of 2.09 ms over 40 requests with tracing on while an upload and image job ran.
+- Suspending an account during an object read and revoking sessions during a staged write each returned 403. After restoring SQLite and the fixture objects, session reset, membership checks and byte comparison passed. Deliberate damage failed storage verification.
+- See [Ember's dynamic HTTP benchmark](https://github.com/abradburne/ember-rain/blob/main/BENCHMARKS.md) for the workload and commands.
+
 ## Before a private pilot
 
-- Arrange independent review of authentication, account recovery and transport. Exercise restored files and permissions with real object-store backups.
-- Measure chat latency and memory while a slow upload and image jobs overlap. Establish limits for queues, concurrent transfers and slow peers.
-- Exercise competing workers, expired leases and duplicate external effects on both databases. Keep one web process until updates and revocations propagate across processes.
+- Arrange independent review of authentication, account recovery and transport. Rehearse recovery with the actual storage provider.
+- Measure sustained multi-host load, memory under slow readers and queue delays. Downloads still buffer data. Exercise network partitions and duplicate external effects.
 - Add a contract test for every published operation. Check data loading separately for HTML navigation and typed clients.

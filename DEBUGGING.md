@@ -42,3 +42,5 @@ Run `rain migrate` after installing the web runtime, even with zero pending mode
 Each recorded request or worker attempt adds a database write. Rain trims entries older than the latest 2,048 sequence numbers every 64th insert. This is a rolling debugging aid with no delivery guarantee. It excludes raw paths, query strings, bodies, headers, credentials, job arguments and error text. Route templates, job identifiers, outcomes and timings still reveal activity. Restrict database, backup and CLI access. Never paste production journals into public issues.
 
 Inspect sql.statements in rain explain for the traced request handler. A value of -1 means unavailable. Check doctor for worker coverage and scheduler freshness. File export requires a new local filename ending in _tests.blood. Existing tests are preserved.
+
+Web logs report through_journal_us, which includes the journal write. The journal records duration_us before its own write. Neither includes network delivery. The server prefixes request IDs with a process identifier. Monitor stderr for trace.write_failed events. Busy job journal writes retry up to three times independently of the job handler.

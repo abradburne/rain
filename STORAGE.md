@@ -65,3 +65,7 @@ Bind a Blood layer implementing Storage in the app-owned storage.blood before ca
 Call `detach` in the record deletion transaction. Run `rain storage prune` regularly. It removes expired tickets and up to 100 due objects for the active driver per invocation. Staging objects have an hour of grace after expiry. Failed final writes have an hour of grace too. Monitor cleanup_due and configure noncurrent version retention separately for versioned buckets.
 
 Existing database originals remain readable after enabling S3. Rain records driver and key, so switching buckets or drivers does not migrate external files. Back up the database and bucket together. Restore both before enabling cleanup.
+
+## Check a restored installation
+
+Keep traffic and workers stopped. Restore the database and matching object versions to isolated paths. Run `rain storage verify` or `./rain-app storage verify` with the restored configuration. It reads the original file metadata in pages of 64 and verifies the checksum and size of each published original. Multipart records are checked one part at a time. Expect a zero exit code, failed equal to zero and counts consistent with the backup. A missing or damaged object causes a nonzero exit and reports the first affected space and record ID. This command cannot detect missing database rows without a separate backup inventory. It excludes cached variants and unfinished uploads. Also test authorized and denied downloads and reset restored sessions before reopening.

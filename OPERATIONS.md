@@ -56,7 +56,7 @@ Supervise two independent foreground commands with restart on failure, the same 
 ./rain-app jobs worker
 ```
 
-The worker handles all queues by default. Alternatively start one process per queue with `jobs worker QUEUE`. Cover every scheduled queue. SQLite serializes writers. Keep a single web process because socket subscriptions are in memory. There is no shared socket hub.
+The worker handles all queues by default. Alternatively start one process per queue with `jobs worker QUEUE`. Cover every scheduled queue. SQLite serializes writers. Each web process keeps local connections and reads committed invalidations from a shared database.
 
 Terminate TLS at a local proxy. Preserve Host, Origin and WebSocket upgrades and expose only the HTTPS endpoint. Use an exact origin without a trailing slash. A minimal Caddyfile for the example is
 
@@ -67,6 +67,16 @@ chat.example.org {
 ```
 
 Production rejects dev mode and relative database paths. The web server requires an HTTPS origin and marks cookies Secure. Database sessions are the default. For cookie sessions inject RAIN_SESSION_STORE=cookie and a persistent RAIN_SESSION_KEY through a secret manager as described in the README. Do not log keys or cookies. Blood and Rain are pre-alpha and unaudited. Test behind restricted access before considering public traffic.
+
+## Isolate slow transfers
+
+Keep one listener for local development. In a release, mark each upload, completion and download operation with `"x-rain-transfer": true` in web.json. Run `rain views`, then `rain deploy` and inspect deploy/Caddyfile.transfers. All methods on the matching paths use the same pool. Review wildcard matches and keep unrelated routes on the main listener.
+
+Install the generated rain-transfer@.service template alongside rain-web.service. Leave RAIN_PORT and RAIN_HTTP_LIMIT out of the common environment file. After migrating, start `systemctl enable --now rain-transfer@3101 rain-transfer@3102`. Check both listeners and install the reviewed transfer proxy configuration with your public hostname. Keep the same database, storage, session keys, registration policy and public HTTPS origin on every listener. Only expose the proxy. Keep jobs in separate supervised processes.
+
+The proxy sends up to four concurrent requests to each transfer listener. When both reach capacity, the proxy can return 503. Resume multipart uploads at the confirmed offset. Each transfer process accepts up to eight HTTP connections. The default HTTP limit is 256 and RAIN_HTTP_LIMIT accepts 1 through 256. An incoming partial request has a ten-second progress deadline and a one-minute overall deadline. An S3 call has a 15-second total timeout. Download assembly checks elapsed time between parts and stops starting reads after 25 seconds. Each response still buffers the verified original, up to 32 MiB plus copies and protocol buffers. One blocked storage call still stalls other requests on that transfer process.
+
+Each listener accepts up to 256 live peers. Write `live_change(topics,accounts)?` at the end of the application write transaction. The database orders publications with a shared counter. Active hubs poll every 200 ms and retain roughly 2,048 audience batches in the database. A gap triggers an authorized refresh. A socket receives only a change signal. HTTP reads enforce current permissions. Keep the journal private because audience IDs reveal activity. Drain old binaries before migrating to runtime version 2.
 
 ## Monitor and recover
 
@@ -104,7 +114,7 @@ An empty URL, a malformed URL or both database selectors together fail. Check th
 
 In production mode the only accepted query string is `?sslmode=verify-full`. Use a DNS name and trusted certificate. Blood's native PostgreSQL adapter uses pre-alpha SCRAM and TLS code which its authors explicitly warn against using in production. Treat this path as experimental, even when production settings are enabled.
 
-All roles must target the same database. Each process opens its own lazy pool. Budget connections for all processes. Workers claim rows with FOR UPDATE SKIP LOCKED. Each attempt locks its job during execution. One web process still owns live sockets. Multiple workers can share the database. A migration applies the generated schema to the selected database. Moving existing SQLite data requires a separate export, import, sequence reset and verification plan. Never copy schema_migrations across engines. Use one migrator and back up PostgreSQL with your database tooling. Validate restoration on an isolated database before upgrading.
+All roles must target the same database. Each process opens its own lazy pool. Budget connections for all processes. Workers claim rows with FOR UPDATE SKIP LOCKED. Short database handlers lock the claim in their transaction. Image workers renew leases between processing stages. Multiple workers can share the database. A migration applies the generated schema to the selected database. Moving existing SQLite data requires a separate export, import, sequence reset and verification plan. Never copy schema_migrations across engines. Use one migrator and back up PostgreSQL with your database tooling. Validate restoration on an isolated database before upgrading.
 
 ## Probe and investigate
 
@@ -118,7 +128,7 @@ All roles must target the same database. Each process opens its own lazy pool. B
 
 Readiness checks database access and migration history. It cannot detect every manual schema edit or guarantee worker progress. The metrics command stays off the public web interface. Use it from a restricted supervisor account. Alert on rising lag, expired claims and discarded jobs.
 
-Collect stderr from the web service. Each handled HTTP request emits an http.request JSON event with Unix time, request ID, numeric route ID, status and duration_us. Match the X-Request-ID response header to request_id. A 101 event measures the socket handshake only. Job runs include the ID, attempt, time, duration and completion flag. Inline jobs log to stderr and standalone workers use stdout. The runtime omits URLs, headers, SQL parameters, job arguments and message content from those events. Keep proxy logs equally restrictive.
+Collect stderr from the web service. Each handled HTTP request emits an http.request JSON event with Unix time, request ID, numeric route ID, status and through_journal_us. That duration includes the journal write. The duration_us in the recorded request ends before that write. Both exclude socket delivery. Match the X-Request-ID response header to request_id. A 101 event measures the socket handshake only. Job runs include the ID, attempt, time, duration and completion flag. Inline jobs log to stderr and standalone workers use stdout. The runtime omits URLs, headers, SQL parameters, job arguments and message content from those events. Keep proxy logs equally restrictive.
 
 ## Linux deployment files
 
@@ -168,3 +178,7 @@ Include the images queue in worker monitoring. Use the storage timer for local d
 ## Investigate a failed request
 
 Run `./rain-app doctor` with the service environment. Follow [the debugging guide](DEBUGGING.md) to enable temporary recording on web and worker processes, correlate a response with its jobs and test a synthetic reproduction. Production defaults to tracing off. Budget for extra writes and protect the journal like other application data.
+
+## Job ownership
+
+Claims last 60 seconds. A cancelled, superseded or expired attempt cannot renew, complete or report a retry. Keep perform_job short and database-only. For work outside a transaction use the image processor as the example. Call renew_job(job,now) before the lease expires and stop if it returns false. Scope job_effect_key(job) to your deployment and operation at an idempotent receiver. The key survives retries of that job ID. A newly enqueued job receives a different ID. Cancellation cannot undo an external effect. Check queue, worker, attempt and claim_delay_s in each worker report. The delay measures time since the scheduled run time, including time awaiting lease recovery.

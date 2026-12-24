@@ -74,7 +74,7 @@ rain serve
 
 - First get /auth/csrf, then send the returned token in X-CSRF-Token on writes with the same cookies. POST JSON with `name` and `password` to /auth/register or /auth/login. Passwords must be 12–256 bytes. GET /auth/me reads the current principal. POST /auth/logout revokes the session. Send Origin http://127.0.0.1:3000 on writes and WebSocket upgrades. Use the session cookie, and never put credentials in a URL.
 - Web apps **deny model routes by default**. In web_app.blood implement web_allowed for specific operations, web_action for server-owned fields and web_subscribe for each channel. web_registered runs inside the registration transaction. Edit web.json alongside the policy. This document drives both rain routes and the authenticated /openapi.json response. rain inspect also lists internal model operations. Those are distinct from public routes.
-- Connect a browser WebSocket to /live/{topic}. The default policy permits the signed-in user's numeric id. Call Live.publish(topic) after committing changes. A changed event on connection or update means the client should fetch authorized data over HTTP. Notifications can coalesce. The channel handles control frames and only delivers server notifications. Use HTTP for mutations. Clients must reconnect after disconnects.
+- Connect a browser WebSocket to /live/{topic}. The default policy permits the signed-in user's numeric id. Call `live_change([topic],[])?` inside the transaction that writes the change. Each web process polls the shared database every 200 ms while it has connected peers. A changed event on connection or update means the client should fetch authorized data over HTTP. Notifications can coalesce. The channel handles control frames and only delivers server notifications. Use HTTP for mutations. Clients must reconnect after disconnects.
 - Run `rain test --json` and test the live server. The generated CRUD tests exercise model operations in isolation and bypass the web policy. Test access rules separately.
 
 ### Restrict audiences and test policies
@@ -83,7 +83,7 @@ Inside a generated web app, use `can_manage(Access { audience, owner, member })`
 
 `account_set(actor.id, selected)` returns a sorted, distinct vector including the actor, or None for nonpositive ids or over 256 selected entries. Validate the accounts against your database. Encode the result as JSON for a stable unique key and perform lookup and creation inside one write transaction.
 
-For an audience change, call `Live.notify(account_id)` for each affected account after commit. Only that account's authenticated /live/me sockets receive the change event. This channel is separate from numeric topics. Publish to the affected numeric topic as well to recheck its current subscribers.
+For an audience change, call `live_change([topic],affected_accounts)?` within the same write transaction. Each connection may combine up to eight distinct authorized subscriptions. Ember uses `api.subscribe(["me",0,roomId])`. Losing permission for any topic closes that connection. Refetch membership and reconnect with the current set.
 
 ```blood
 test "protected resource" {
@@ -108,7 +108,7 @@ Put trusted HTML in views/*.rain. A file named home.rain containing `<h1>Hello, 
 
 ## Runtime boundaries
 
-The server uses Blood's unaudited Argon2id and WebSocket helpers on plain loopback HTTP. Both session modes use HttpOnly SameSite=Strict cookies and an eight-hour lifetime. Login and registration share a limit of six attempts per name and 60 total per minute in the database. The socket hub supports up to 256 local connections and checks session and topic authorization on updates and periodically. Production requires RAIN_REGISTRATION set to closed, invite or open. Development defaults to open. See [account controls and upgrades](OPERATIONS.md). Use disposable credentials for development. See [operations](OPERATIONS.md) for single-host production configuration with external TLS. Distributed fanout and password recovery are unavailable.
+The server uses Blood's unaudited Argon2id and WebSocket helpers on plain loopback HTTP. Both session modes use HttpOnly SameSite=Strict cookies and an eight-hour lifetime. Login and registration share a limit of six attempts per name and 60 total per minute in the database. The socket hub supports up to 256 local connections and checks session and topic authorization on updates and periodically. Production requires RAIN_REGISTRATION set to closed, invite or open. Development defaults to open. See [account controls and upgrades](OPERATIONS.md). Use disposable credentials for development. See [operations](OPERATIONS.md) for single-host production configuration with external TLS. Password recovery remains unavailable.
 
 See [AGENTS.md](AGENTS.md) for development and verification commands.
 
@@ -118,13 +118,13 @@ Run `rain migrate` to install the runtime tables alongside sessions. They are id
 
 1. Set x-rain-route to true on extra operations in web.json. Authorize the session and topic in `web_allowed`. Implement the handler in `web_action`, document it in web.json and compile with `rain views`.
 2. In the write transaction, call `record_activity(recipient, topic, event_id, actor, targeted, fallback)` for each authorized recipient. Use increasing positive IDs within a topic. The actor is skipped. Delivery is idempotent. Choose everything, mentions (targeted events only) or nothing. The pending table stores IDs and an alert flag. It grows with unread events times recipients.
-3. After commit call `Live.notify(recipient)`. Treat the socket as an invalidation. Fetch `activity(account, topic, fallback)` on connect, change and reconnect. It returns unread, alerts, first_id, latest_id and preference. Derive account from the session. Verify access even when the client already holds a live connection.
+3. Within the transaction call `live_change([],[recipient])?`. Treat the socket as an invalidation. Fetch `activity(account, topic, fallback)` on connect, change and reconnect. It returns unread, alerts, first_id, latest_id and preference. Derive account from the session. Verify access even when the client already holds a live connection.
 4. Validate that the acknowledged event belongs to the topic. In a write transaction call `read_through(account, topic, event_id)`. Earlier acknowledgements cannot erase newer activity. Use `set_preference(account, topic, value)` for future deliveries. Call `forget_activity(account, topic)` in the transaction removing access.
 5. For a dual-format endpoint, branch on `wants_fragment(req)` (HX-Request true or text/html first in Accept). Render a compiled, escaped view for HTML and a typed response for JSON. Wrap both with `private_variant` to set Vary. The listener sends private, no-store. Same-origin SPA clients use the session cookie and fetch JSON. No frontend runtime is required. This is a small opt-in convention, without full media negotiation or an Inertia protocol adapter.
 
 ### Session boundary
 
-A generated web app selects a Blood `Sessions` provider on startup. Both built-in providers use a 30-minute idle timeout and an eight-hour absolute lifetime, a fresh cookie on login and registration, and immediate logout revocation. A provider supplies `issue(id)`, `resolve(raw)` and `revoke(raw)`. To implement another store, provide a layer implementing those operations around `serve_sessions()`. HTTP and live subscriptions use the same resolver. Never log raw cookies or keys.
+A generated web app selects a Blood `Sessions` provider on startup. Both built-in providers use a 30-minute idle timeout and an eight-hour absolute lifetime, a fresh cookie on login and registration, and immediate logout revocation. A provider supplies `issue(id)`, `resolve(raw, refresh)` and `revoke(raw)`. To implement another store, provide a layer implementing those operations around `serve_sessions()`. HTTP and live subscriptions use the same resolver. Only authenticated HTTP activity refreshes idle time, at most once per minute. WebSocket checks and still_authorized(user, req) recheck access without refreshing it. Never log raw cookies or keys.
 
 | RAIN_SESSION_STORE | Cookie | Server state |
 | --- | --- | --- |
@@ -240,7 +240,7 @@ Use Unix seconds for now. Keep application code in models.blood and jobs.blood. 
 
 Leave both database variables unset for SQLite at rain.db. Set RAIN_DB for another SQLite file or inject RAIN_DATABASE_URL for PostgreSQL. Supplying both fails. This chooses a database for the entire process, including sessions, migrations and jobs. It does not move existing data. Use `rain plan` for SQLite SQL and `rain plan --postgres` for PostgreSQL SQL.
 
-Run `rain deploy` in a web app to generate Linux service units and example settings. Run `rain release` on the target platform to check those files, verify generated code, test and build. It prints a JSON manifest. Use `rain ready` and `rain metrics` to inspect a running installation's database. See [operations](OPERATIONS.md) for setup, request events and limits.
+Use `rain runtime --check` for an inventory of generated runtime hashes and app-owned files. Review main.blood separately, as custom entrypoints are allowed. Run `rain deploy` in a web app to generate Linux service units and example settings. Run `rain release` on the target platform to check those files, verify generated code, test and build. It prints a JSON manifest. Use `rain ready` and `rain metrics` to inspect a running installation's database. See [operations](OPERATIONS.md) for setup, request events and limits.
 
 ## Files and full-text search
 
