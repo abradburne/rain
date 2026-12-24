@@ -2,7 +2,7 @@
 
 An agent-first web framework for [Blood](https://github.com/anomalyco/blood). Rain generates typed APIs backed by SQLite (default) or PostgreSQL, a migration history, OpenAPI 3.1 and isolated HTTP tests. The CLI and generated server are written in Blood.
 
-[Preview the developer site](site/README.md) · [Agent reference](site/llms.txt)
+[Developer site](https://bloodrain.dev/) · [Guides](https://bloodrain.dev/docs) · [Agent reference](https://bloodrain.dev/llms.txt) · [Website source](https://github.com/abradburne/rain-website)
 
 ## Start with an API
 
