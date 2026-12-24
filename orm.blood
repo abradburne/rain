@@ -40,7 +40,7 @@ pub struct %M%Query {
     priv terms: Vec<sql.Query> = [],
     priv order: str = "id",
     priv descending: bool = false,
-    priv maximum: i64 = -1,
+    priv maximum: i64 = 9223372036854775807,
     priv skip: i64 = 0,
 }
 
@@ -52,7 +52,7 @@ pub fn %M%Query.page(mut q: %M%Query, size: i64, offset: i64 = 0) fails { sql.Er
 
 pub fn %M%Query.count(q: %M%Query) -> i64 needs { sql.Db } fails { sql.Error } {
     let clauses = filters(q.terms)
-    sql"SELECT count(*) FROM [%T%] $clauses".scalar<i64>()?
+    sql"SELECT count(*) FROM \"%T%\" $clauses".scalar<i64>()?
 }
 
 pub fn %M%Query.all(q: %M%Query) -> Vec<%M%> needs { sql.Db } fails { sql.Error } {
@@ -61,7 +61,7 @@ pub fn %M%Query.all(q: %M%Query) -> Vec<%M%> needs { sql.Db } fails { sql.Error 
     let direction = if q.descending { sql.frag("DESC") } else { sql.frag("ASC") }
     let size = q.maximum
     let offset = q.skip
-    sql"SELECT * FROM [%T%] $clauses ORDER BY $field $direction, id LIMIT $size OFFSET $offset".query_as<%M%>()?
+    sql"SELECT * FROM \"%T%\" $clauses ORDER BY $field $direction, id LIMIT $size OFFSET $offset".query_as<%M%>()?
 }
 
 pub fn %M%Query.first(q: %M%Query) -> Option<%M%> needs { sql.Db } fails { sql.Error } {
@@ -102,7 +102,7 @@ pub fn preload_%T%_%K%(rows: Vec<%M%>) -> Map<i64,%P%> needs { sql.Db } fails { 
         if keys.len() == 400 || i+1 == rows.len() {
             if keys.is_empty() { continue }
             let ids = sql.list(keys.view_of())
-            let parents = sql"SELECT * FROM [%PT%] WHERE id IN $ids".query_as<%P%>()?
+            let parents = sql"SELECT * FROM \"%PT%\" WHERE id IN $ids".query_as<%P%>()?
             for row in parents { loaded.insert(row.id,row.clone()) }
             keys.clear()
         }
@@ -119,7 +119,7 @@ pub fn preload_%T%_by_%K%(parents: Vec<%P%>) -> Map<i64,Vec<%M%>> needs { sql.Db
         if keys.len() == 400 || i+1 == parents.len() {
             if keys.is_empty() { continue }
             let ids = sql.list(keys.view_of())
-            let rows = sql"SELECT * FROM [%T%] WHERE [%K%] IN $ids ORDER BY id".query_as<%M%>()?
+            let rows = sql"SELECT * FROM \"%T%\" WHERE \"%K%\" IN $ids ORDER BY id".query_as<%M%>()?
             for row in rows {
                 let key = row.r#%K%
                 let bucket = groups.remove(key) ?? []
@@ -165,7 +165,7 @@ priv fn orm_source(models: Vec<Model>) -> str {
             for op in ["eq","gt","lt"] {
                 if op != "eq" && ty != "i64" && ty != "f64" { continue }
                 let sign = match op { "eq" => "=", "gt" => ">", _ => "<" }
-                code.push("pub fn $q.${op}_$name(mut q: $q, value: $ty) { q.terms.push(sql\"[$name] $sign $$value\") }\n")
+                code.push("pub fn $q.${op}_$name(mut q: $q, value: $ty) { q.terms.push(sql\"\\\"$name\\\" $sign $$value\") }\n")
             }
         }
         code.push(QUERY_TEXT.replace("input.clone()", "input$copy").replace("%M%",m.name).replace("%T%",table).replace("%CHECKS%",checks))

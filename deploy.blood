@@ -1,0 +1,107 @@
+namespace rain
+
+priv const SERVICE_TEXT: str = r####"[Unit]
+Description=Rain %ROLE%
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=%TYPE%
+User=rain
+Group=rain
+UMask=0077
+WorkingDirectory=/opt/rain/current
+StateDirectory=rain
+StateDirectoryMode=0700
+EnvironmentFile=/etc/rain/app.env
+Environment=RAIN_ENV=production
+%CHECK%ExecStart=/opt/rain/current/rain-app %COMMAND%
+Restart=%RESTART%
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+%INSTALL%"####
+
+priv fn unit(role: str, command: str) -> str {
+    let release = role == "migrate"
+    SERVICE_TEXT.replace("%ROLE%",role)
+        .replace("%COMMAND%",command)
+        .replace("%TYPE%",if release { "oneshot" } else { "simple" })
+        .replace("%CHECK%",if release { "" } else { "ExecStartPre=/opt/rain/current/rain-app ready\n" })
+        .replace("%RESTART%",if release { "no" } else { "on-failure" })
+        .replace("%INSTALL%",if release { "" } else { "\n[Install]\nWantedBy=multi-user.target\n" })
+}
+
+priv const SETTINGS: str = r####"# Copy outside the checkout to /etc/rain/app.env with mode 0600.
+RAIN_ORIGIN=https://chat.example.org
+RAIN_DB=/var/lib/rain/rain.db
+# For PostgreSQL remove RAIN_DB and inject RAIN_DATABASE_URL with ?sslmode=verify-full.
+"####
+
+priv const PROXY: str = r####"chat.example.org {
+	reverse_proxy 127.0.0.1:3000
+}
+"####
+
+priv fn deploy(check: bool, quiet: bool = false) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let files: Vec<str> = ["rain-migrate.service","rain-web.service","rain-worker.service","app.env.example","Caddyfile.example"]
+    let sources: Vec<str> = [unit("migrate","migrate"),unit("web","serve"),unit("worker","jobs worker"),SETTINGS,PROXY]
+    // Verify all files before creating missing ones. Keep operator edits intact.
+    let missing: Vec<str> = []
+    for i in 0..files.len() {
+        let path = "deploy/${files[i]}"
+        if std.sys.Fs.exists(path)? {
+            if std.sys.Fs.read_text(path)? != sources[i] { return reject("Review modified $path")? }
+        } else if check { return reject("Missing $path")? }
+        else { missing.push(path.clone()) }
+    }
+    if !check {
+        std.sys.Fs.make_dir_all("deploy")?
+        for i in 0..files.len() {
+            let path = "deploy/${files[i]}"
+            if missing.contains(path) { std.sys.Fs.write_atomic(path,std.bytes.of_str(sources[i]))? }
+        }
+    }
+    if quiet { return 0 }
+    let created = std.json.encode(missing)
+    let names = std.json.encode(files)
+    emit("{\"ok\":true,\"platform\":\"linux-systemd\",\"directory\":\"deploy\",\"files\":$names,\"created\":$created,\"order\":[\"migrate\",\"ready\",\"serve\",\"jobs worker\"]}")?
+}
+
+test "deployment is repeatable and preserves operator edits" {
+    provide { std.sys.MemFs, std.sys.SystemStdio } {
+        assert deploy(true)? == 1
+        assert deploy(false)? == 0
+        assert deploy(true)? == 0
+        assert deploy(false)? == 0
+        let path = "deploy/rain-web.service"
+        assert std.sys.Fs.read_text(path)?.contains("ExecStartPre=/opt/rain/current/rain-app ready")
+        std.sys.write_text(path,"custom")?
+        assert deploy(false)? == 1
+        assert std.sys.Fs.read_text(path)? == "custom"
+    }
+}
+
+priv fn digest(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+}
+
+priv fn release(count: u64) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists("package.lock")? { return reject("Commit package.lock before release")? }
+    if deploy(true,true)? != 0 || views(true,true)? != 0 { return 1 }
+    if std.sys.Fs.read_text("rain_jobs.blood")? != JOBS_TEXT || std.sys.Fs.read_text("rain_web.blood")? != WEB_RUNTIME_TEXT {
+        return reject("Runtime drift. Compare rain jobs --source and rain web --source")?
+    }
+    if run_blood(["test"],true)? != 0 { return reject("Tests failed. Run rain test --json")? }
+    if run_blood(["check"],true)? != 0 { return reject("Blood check failed")? }
+    if run_blood(["build","-o","rain-app"])? != 0 { return reject("Release build failed")? }
+    let binary = digest("rain-app")?
+    let lock = digest("package.lock")?
+    let api = digest("web.json")?
+    let manifest = "{\"ok\":true,\"schema_version\":1,\"binary\":\"rain-app\",\"sha256\":\"$binary\",\"lock_sha256\":\"$lock\",\"api_sha256\":\"$api\",\"migrations\":$count,\"checks\":[\"deploy\",\"views\",\"runtime\",\"test\",\"check\",\"build\"]}"
+    std.sys.Fs.write_atomic("rain-release.json",std.bytes.of_str("$manifest\n"))?
+    emit(manifest)?
+}

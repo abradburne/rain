@@ -10,9 +10,9 @@ rain test --json
 rain dev
 ```
 
-`rain dev` applies migrations, serves http://127.0.0.1:3000 and processes up to eight jobs per tick on the web loop. Both schedules and retries use the same SQLite tables as release workers. Restart after changing Blood code. For deliberate stepping, run `rain migrate` and `rain serve` instead. In another terminal use `rain jobs schedules`, `rain jobs tick`, `rain jobs list` and `rain jobs run`. The last command claims at most one due job. Check the returned ID (zero means idle) and completed flag.
+`rain dev` applies migrations, serves http://127.0.0.1:3000 and processes up to eight jobs per tick on the web loop. Both schedules and retries use the same database tables as release workers. Restart after changing Blood code. For deliberate stepping, run `rain migrate` and `rain serve` instead. In another terminal use `rain jobs schedules`, `rain jobs tick`, `rain jobs list` and `rain jobs run`. The last command claims at most one due job. Check the returned ID (zero means idle) and completed flag.
 
-## Build and release on one host
+## SQLite release on one host
 
 Build on the target platform. Review the app's permissions, registration policy, dependency versions and secrets first. Plain generated CRUD has no authentication and refuses production serving. Install the web layer before customizing main.blood.
 
@@ -45,7 +45,7 @@ Supervise two independent foreground commands with restart on failure, the same 
 ./rain-app jobs worker
 ```
 
-The worker handles all queues by default. Alternatively start one process per queue with `jobs worker QUEUE`. Cover every scheduled queue. SQLite serializes writers. Keep a single web process because socket subscriptions are in memory. There is no cluster coordination or shared socket hub.
+The worker handles all queues by default. Alternatively start one process per queue with `jobs worker QUEUE`. Cover every scheduled queue. SQLite serializes writers. Keep a single web process because socket subscriptions are in memory. There is no shared socket hub.
 
 Terminate TLS at a local proxy. Preserve Host, Origin and WebSocket upgrades and expose only the HTTPS endpoint. Use an exact origin without a trailing slash. A minimal Caddyfile for the example is
 
@@ -72,4 +72,63 @@ These return JSON without job payloads or deduplication keys. Health exits nonze
 
 Edit jobs.blood. Use distinct schedule names and positive intervals in Unix seconds. Each schedule fires on its first observed interval and coalesces missed intervals. Multiple workers coordinate through a durable tick record. Use JobSpec.run_at for a one-off future time. Calendar cron expressions and time zones are outside this version.
 
-Claims favor lower priorities (0–9), then earlier due times and IDs. A nonempty key deduplicates active work per queue and worker, retaining the original arguments. Pass IDs and reload records. The default is eight attempts with exponential delay and a small ID-based spread. Abandoned claims expire after 60 seconds. A newer attempt invalidates the previous claim. Keep handlers short and idempotent. Rain runs handler database changes and completion under the same writer lock. Failures roll back changes before recording a retry or discard. Avoid network calls and long computations inside this transaction. Delivery is at least once. The starter prunes completed and cancelled jobs after seven days.
+Claims favor lower priorities (0–9), then earlier due times and IDs. A nonempty key deduplicates active work per queue and worker, retaining the original arguments. Pass IDs and reload records. The default is eight attempts with exponential delay and a small ID-based spread. Abandoned claims expire after 60 seconds. A newer attempt invalidates the previous claim. Keep handlers short and idempotent. Rain runs handler database changes and completion in the same transaction. Failures roll back changes before recording a retry or discard. Avoid network calls and long computations inside this transaction. Delivery is at least once. The starter prunes completed and cancelled jobs after seven days.
+
+## PostgreSQL
+
+SQLite stays the default. Use a dedicated PostgreSQL database and a role with permission to create tables and indexes in its current schema. Configure RAIN_DATABASE_URL through a secret manager. The URL shape for an isolated local server is `postgres://USER:PASSWORD@127.0.0.1:5432/DB?sslmode=disable`. Percent-encode credentials. Never pass a live URL as a command argument, check it into Git or log the environment.
+
+```sh
+unset RAIN_DB
+# Inject RAIN_DATABASE_URL before running the following commands.
+rain plan --postgres
+rain status
+rain migrate
+rain ready
+rain jobs schedules
+rain dev
+```
+
+An empty URL, a malformed URL or both database selectors together fail. Check the database field in status before migrating. Use a separate disposable database for integration tests. The generated test suite still uses in-memory SQLite. Exercise your actual PostgreSQL migrations, web requests and two simultaneous workers before promotion.
+
+In production mode the only accepted query string is `?sslmode=verify-full`. Use a DNS name and trusted certificate. Blood's native PostgreSQL adapter uses pre-alpha SCRAM and TLS code which its authors explicitly warn against using in production. Treat this path as experimental, even when production settings are enabled.
+
+All roles must target the same database. Each process opens its own lazy pool. Budget connections for all processes. Workers claim rows with FOR UPDATE SKIP LOCKED. Each attempt locks its job during execution. One web process still owns live sockets. Multiple workers can share the database. A migration applies the generated schema to the selected database. Moving existing SQLite data requires a separate export, import, sequence reset and verification plan. Never copy schema_migrations across engines. Use one migrator and back up PostgreSQL with your database tooling. Validate restoration on an isolated database before upgrading.
+
+## Probe and investigate
+
+| Signal | Meaning |
+| --- | --- |
+| GET /_rain/live | The web loop can answer. Requires the configured Host. |
+| GET /_rain/ready | Returns 200 when the migration ledger matches and queue tables can be queried. Returns 503 on database failure or drift. |
+| ./rain-app ready | Command-line readiness with JSON and nonzero exit on failure. |
+| ./rain-app metrics | JSON snapshot per queue and state, including attempts, due jobs, oldest lag in seconds and expired leases. Counts reflect retained jobs. |
+| ./rain-app jobs health QUEUE | Recent heartbeat for that queue or an all-queues worker. Check every active queue. |
+
+Readiness checks database access and migration history. It cannot detect every manual schema edit or guarantee worker progress. The metrics command stays off the public web interface. Use it from a restricted supervisor account. Alert on rising lag, expired claims and discarded jobs.
+
+Collect stderr from the web service. Each handled HTTP request emits an http.request JSON event with Unix time, request ID, numeric route ID, status and duration_us. Match the X-Request-ID response header to request_id. A 101 event measures the socket handshake only. Job runs include the ID, attempt, time, duration and completion flag. Inline jobs log to stderr and standalone workers use stdout. The runtime omits URLs, headers, SQL parameters, job arguments and message content from those events. Keep proxy logs equally restrictive.
+
+## Linux deployment files
+
+```sh
+rain deploy
+rain deploy --check
+rain release
+```
+
+Generation creates missing files in deploy/ and refuses modified templates. Customize installed copies outside the repository. Release checks the templates, model source, view and client signatures, runtime and lockfile presence. It runs tests, Blood checks and a native build. On success rain-release.json contains SHA-256 hashes of rain-app, package.lock and web.json plus the migration count. Check the command exit code and compare the binary hash after transfer. A manifest is not a signature. Run the release command on a Linux builder matching the target architecture. It never connects to the deployment host.
+
+1. Provision a dedicated rain account. Put each verified release in a separate directory under /opt/rain and point /opt/rain/current to the selected version. Keep binaries and service files read-only to that account.
+2. Install deploy/rain-*.service in /etc/systemd/system. Copy app.env.example to /etc/rain/app.env, mode 0600, owned by root. Replace the example origin and choose one database. Leave RAIN_ENV to the units. Copy and customize Caddyfile.example with the same domain.
+3. Drain traffic, stop both previous processes, back up the database and switch the current symlink. Run the following commands as an administrator, stopping on any error.
+
+```sh
+systemctl daemon-reload
+systemctl start rain-migrate
+systemctl enable --now rain-worker rain-web
+systemctl is-active rain-worker rain-web
+journalctl -u rain-web -u rain-worker -n 50
+```
+
+4. Check both HTTP probes through the proxy, worker health and metrics with the service environment before admitting traffic. If a migration fails, keep the services stopped. Restore a compatible binary and backup together. A release may change the schema in ways an older binary cannot read.

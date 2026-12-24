@@ -125,3 +125,13 @@ test "generated projects separate worker handlers and runtime" {
         assert std.sys.Fs.read_text("studio/models.blood")? == RULES_TEXT
     }
 }
+
+test "PostgreSQL plans preserve quoted names and scalar types without changing SQLite history" {
+    let history: Vec<Model> = [Model { name:"Order",fields:["group:string","total:float","number:integer"] },Model { name:"Order",op:"add",fields:["paid:boolean"] }]
+    let sqlite = plan(history)
+    let pg = plan(history,true)
+    assert sqlite[0].up == "CREATE TABLE [orders] (id INTEGER PRIMARY KEY AUTOINCREMENT, [group] TEXT NOT NULL, [total] REAL NOT NULL, [number] INTEGER NOT NULL)"
+    assert pg[0].up == "CREATE TABLE \"orders\" (id BIGSERIAL PRIMARY KEY, \"group\" TEXT NOT NULL, \"total\" DOUBLE PRECISION NOT NULL, \"number\" BIGINT NOT NULL)"
+    assert pg[1].up.contains("BOOLEAN NOT NULL DEFAULT FALSE")
+    assert sqlite[1].up.contains("INTEGER NOT NULL DEFAULT 0")
+}

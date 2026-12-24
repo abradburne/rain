@@ -64,9 +64,9 @@ priv fn render_model(mut out: Output, m: Model, start: u64) {
         if kind == "string" { copyable = false }
         let copy = if kind == "string" { ".clone()" } else { "" }
         binds.push("    let v_$n = input.r#$n$copy\n")
-        cols.push("[$n]")
+        cols.push("\\\"$n\\\"")
         vals.push("${r"$"}v_$n")
-        updates.push("[$n] = ${r"$"}v_$n")
+        updates.push("\\\"$n\\\" = ${r"$"}v_$n")
         required.push("\"$n\"")
         let extra = if ref { ",\"minimum\":1,\"x-rain-belongs-to\":\"${pair[1]}\"" } else { "" }
         props.push("\"$n\":{\"type\":\"$json\"$extra}")
@@ -158,7 +158,7 @@ priv const RELATION_TEXT: str = r###"pub fn %LOOKUP%(row: %MODEL%) -> Option<%TY
 }
 
 pub fn %FUN%(id: i64) -> Vec<%MODEL%> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT * FROM [%TABLE%] WHERE [%KEY%] = $id ORDER BY id DESC LIMIT 100".query_as<%MODEL%>()?
+    sql"SELECT * FROM \"%TABLE%\" WHERE \"%KEY%\" = $id ORDER BY id DESC LIMIT 100".query_as<%MODEL%>()?
 }
 
 priv fn handle_%LOOKUP%(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {

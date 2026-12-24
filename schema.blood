@@ -13,18 +13,18 @@ priv fn reference(kind: str) -> bool {
     !kind.is_empty() && std.text.is_ascii_upper(kind.byte(0))
 }
 
-priv fn column(field: str, adding: bool) -> str {
+priv fn column(field: str, adding: bool, pg: bool) -> str {
     let parts = field.split(":")
     let n = parts[0].clone()
     let t = parts[1].clone()
-    let db = match t { "string" => "TEXT", "float" => "REAL", _ => "INTEGER" }
+    let db = match t { "string" => "TEXT", "float" => if pg { "DOUBLE PRECISION" } else { "REAL" }, "boolean" => if pg { "BOOLEAN" } else { "INTEGER" }, _ => if pg { "BIGINT" } else { "INTEGER" } }
     let col = "[$n] $db NOT NULL"
     if reference(t) { col.push(" REFERENCES [${table_for(t)}](id) ON DELETE RESTRICT") }
-    if adding { col.push(if t == "string" { " DEFAULT ''" } else { " DEFAULT 0" }) }
+    if adding { col.push(if t == "string" { " DEFAULT ''" } else if pg && t == "boolean" { " DEFAULT FALSE" } else { " DEFAULT 0" }) }
     col
 }
 
-priv fn step(m: Model, version: u64) -> Step {
+priv fn step(m: Model, version: u64, pg: bool = false) -> Step {
     let table = table_for(m.name)
     let cols: Vec<str> = []
     let sql = ""
@@ -32,10 +32,10 @@ priv fn step(m: Model, version: u64) -> Step {
         for f in m.fields { cols.push("[$f]") }
         sql.push("CREATE UNIQUE INDEX [rain_unique_$version] ON [$table] (${std.text.join(cols, ", ")})")
     } else if m.op == "add" {
-        for f in m.fields { cols.push("ALTER TABLE [$table] ADD COLUMN ${column(f, true)}") }
+        for f in m.fields { cols.push("ALTER TABLE [$table] ADD COLUMN ${column(f, true, pg)}") }
         sql.push(std.text.join(cols, "; "))
     } else {
-        for f in m.fields { cols.push(column(f, false)) }
+        for f in m.fields { cols.push(column(f, false, pg)) }
         sql.push("CREATE TABLE [$table] (id INTEGER PRIMARY KEY AUTOINCREMENT, ${std.text.join(cols, ", ")})")
         for f in m.fields {
             let p = f.split(":")
@@ -44,12 +44,13 @@ priv fn step(m: Model, version: u64) -> Step {
             }
         }
     }
+    if pg { sql = sql.replace("INTEGER PRIMARY KEY AUTOINCREMENT","BIGSERIAL PRIMARY KEY").replace("[","\"").replace("]","\"") }
     Step { version, name: "${m.op}_$table", up: move sql }
 }
 
-priv fn plan(history: Vec<Model>) -> Vec<Step> {
+priv fn plan(history: Vec<Model>, pg: bool = false) -> Vec<Step> {
     let steps: Vec<Step> = []
-    for i in 0..history.len() { steps.push(step(history[i], i + 1)) }
+    for i in 0..history.len() { steps.push(step(history[i], i + 1, pg)) }
     steps
 }
 
@@ -98,7 +99,11 @@ priv fn project(history: Vec<Model>) -> Option<Vec<Model>> {
 }
 
 priv fn migration_source(history: Vec<Model>) -> str {
-    let code = "priv fn migrations() -> Vec<sql.Migration> {\n    [\n"
+    let code = "priv fn migrations() -> Vec<sql.Migration> needs { sql.Db } {\n    if sql.Db.dialect() is .Postgres {\n        return [\n"
+    for s in plan(history,true) {
+        code.push("            sql.Migration { version: ${s.version}, name: \"${s.name}\", up: r#\"${s.up}\"# },\n")
+    }
+    code.push("        ]\n    }\n    [\n")
     for s in plan(history) {
         code.push("        sql.Migration { version: ${s.version}, name: \"${s.name}\", up: \"${s.up}\" },\n")
     }
@@ -115,7 +120,9 @@ priv struct RainVersion {
 }
 
 priv fn applied_count() -> u64 needs { sql.Db } fails { sql.Error } {
-    if sql"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_migrations'".scalar<i64>()? == 0 { return 0 }
+    if sql.Db.dialect() is .Postgres {
+        if sql"SELECT count(*) FROM information_schema.tables WHERE table_schema=current_schema() AND table_name='schema_migrations'".scalar<i64>()? == 0 { return 0 }
+    } else if sql"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_migrations'".scalar<i64>()? == 0 { return 0 }
     let rows = sql"SELECT version, name, checksum FROM schema_migrations ORDER BY version".query_as<RainVersion>()?
     let steps = migrations()
     for i in 0..rows.len() {
@@ -124,6 +131,12 @@ priv fn applied_count() -> u64 needs { sql.Db } fails { sql.Error } {
         }
     }
     rows.len()
+}
+
+priv fn infrastructure(ddl: str) needs { sql.Db } fails { sql.Error } {
+    if sql.Db.dialect() is .Postgres {
+        sql.exec_script(ddl.replace("INTEGER PRIMARY KEY AUTOINCREMENT","BIGSERIAL PRIMARY KEY").replace(" INTEGER"," BIGINT"))?
+    } else { sql.exec_script(ddl)? }
 }
 
 priv fn migrate() needs { sql.Db } fails { sql.Error } {

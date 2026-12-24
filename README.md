@@ -1,6 +1,6 @@
 # Rain
 
-An agent-first web framework for [Blood](https://github.com/anomalyco/blood). Rain generates typed SQLite-backed APIs, a migration history, OpenAPI 3.1 and isolated HTTP tests. The CLI and generated server are written in Blood.
+An agent-first web framework for [Blood](https://github.com/anomalyco/blood). Rain generates typed APIs backed by SQLite (default) or PostgreSQL, a migration history, OpenAPI 3.1 and isolated HTTP tests. The CLI and generated server are written in Blood.
 
 ## Start with an API
 
@@ -45,7 +45,7 @@ Use singular PascalCase names. Table and collection names lowercase the model an
 2. Append `--dry-run` to any generator to preview SQL and the resulting API. Apply one change at a time. An identical command is a no-op. Rain rejects conflicting definitions and changes to generated source.
 3. Run `rain plan` for the ordered SQL and `rain status` for applied and pending counts. The first test or database command resolves Blood packages if package.lock is absent. Commit that lockfile.
 4. Run `rain test --json`. Check exit codes before parsing output. Tests use in-memory SQLite and send HTTP through the router. Run `blood check` to cover untested paths.
-5. Back up rain.db before migration. Run one migrator at a time. Each pending version and its checksum commit in one transaction. A failure rolls back that version. Earlier successful versions remain. Migrate again to resume. The server refuses pending migrations.
+5. Back up the selected database before migration. Run one migrator at a time. Each pending version and its checksum commit in one transaction. A failure rolls back that version. Earlier successful versions remain. Migrate again to resume. The server refuses pending migrations.
 6. Edit main.blood or your own files in namespace app. Commit rain_generated.blood intact. Its first line records the change history. Rain regenerates it atomically from that log.
 
 ## Migration limits
@@ -122,8 +122,8 @@ A generated web app selects a Blood `Sessions` provider on startup. Both built-i
 
 | RAIN_SESSION_STORE | Cookie | Server state |
 | --- | --- | --- |
-| database (default) | Random 32-byte token | SHA-256 digest, account and expiry in SQLite |
-| cookie | Authenticated AES-256-GCM envelope containing account ID and expiry | Account lookup and a SQLite denylist of revoked fingerprints until expiry |
+| database (default) | Random 32-byte token | SHA-256 digest, account and expiry in the selected database |
+| cookie | Authenticated AES-256-GCM envelope containing account ID and expiry | Account lookup and a database denylist of revoked fingerprints until expiry |
 
 Cookie mode uses the design of an encrypted cookie store with Rain's own wire format. It is neither Rails wire-compatible nor stateless. On each resolution it checks revocation and loads the current account. Login and logout retire the presented cookie, and active sockets are invalidated. Store changes do not erase existing data. Returning to an earlier store or restoring an old key can re-enable unexpired sessions. Do not reuse retired keys.
 
@@ -229,3 +229,9 @@ sql.tx_write(|mut tx: sql.Tx| {
 ```
 
 Use Unix seconds for now. Keep application code in models.blood and jobs.blood. Compare generated code with `rain models --source` and `rain jobs --source`. See [development, release and queue operations](OPERATIONS.md).
+
+## Databases and releases
+
+Leave both database variables unset for SQLite at rain.db. Set RAIN_DB for another SQLite file or inject RAIN_DATABASE_URL for PostgreSQL. Supplying both fails. This chooses a database for the entire process, including sessions, migrations and jobs. It does not move existing data. Use `rain plan` for SQLite SQL and `rain plan --postgres` for PostgreSQL SQL.
+
+Run `rain deploy` in a web app to generate Linux service units and example settings. Run `rain release` on the target platform to check those files, verify generated code, test and build. It prints a JSON manifest. Use `rain ready` and `rain metrics` to inspect a running installation's database. See [operations](OPERATIONS.md) for setup, request events and limits.
