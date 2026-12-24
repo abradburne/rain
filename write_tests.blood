@@ -12,6 +12,9 @@ test "idempotent JSON writes expose one optional key, operation scope and confli
     assert report.status == 0 && report.body.contains("header:Idempotency-Key")
     assert report.body.contains("x-rain-idempotency") && report.body.contains("idempotencyKey?: WriteKey")
     assert report.body.contains(r#""seconds":86400"#) && report.body.contains("Idempotency-Replayed")
+    for path in ["/auth/register","/auth/login","/auth/logout","/auth/recover"] {
+        assert bindings(spec.replace("/notes",path),true).is_none()
+    }
     assert bindings(spec,false).is_none()
     assert bindings(spec.replace("post","get"),true).is_none()
     assert bindings(spec.replace("application/json","application/octet-stream"),true).is_none()

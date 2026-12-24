@@ -153,7 +153,9 @@ priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings
             if !valid_name(name) || names.contains(name) { return .None }
             names.push(name.clone())
             let keyed = op.get("x-rain-idempotency").is_some()
-            if keyed && (!web || verb != "post" || socket) { return .None }
+            // Built-in account actions dispatch before the application handler
+            // and cannot claim a write receipt.
+            if keyed && (!web || verb != "post" || socket || path == "/auth/register" || path == "/auth/login" || path == "/auth/logout" || path == "/auth/recover") { return .None }
             if socket {
                 let topic = "topic: LiveTopic | readonly LiveTopic[]"
                 if capture { shapes.push(ClientShape { name:name.clone(),path:path.clone(),method:verb.clone(),arguments:topic.clone(),result:"WebSocket",status:"101" }) }
