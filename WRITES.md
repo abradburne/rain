@@ -17,9 +17,20 @@ const send = () => api.create_messages(draft, key)
 await send()
 ```
 
-Call the same `send()` again only if the response is lost and the account, operation and intended fields are unchanged. An intentional second message needs a fresh key, even with identical text. Use HTTPS or localhost for browser randomness. Keep retries in memory and clear them on account changes. Never put keys, CSRF values or message text into logs, URLs or agent prompts.
+Call the same `send()` again only if the response is lost and the account, operation and intended fields are unchanged. An intentional second message needs a fresh key, even with identical text. Use HTTPS or localhost for browser randomness. The generated `WriteKey` is an opaque in-memory handle. Keep the original object for retries. Serializing, cloning or rebuilding it loses the handle. In a reactive UI, keep it outside deep reactive proxies. The first send pins the CSRF token, including concurrent calls. Changing sessions in another tab causes the retry to fail CSRF validation instead of posting as a different user. The client stops retries one minute before the 24-hour limit. Clear pending sends on account changes. Never put keys, CSRF values or message text into logs, URLs or agent prompts.
 
 An HTTP client sends one `Idempotency-Key` header with 16–128 ASCII letters, digits, underscores or hyphens. Use a random UUID. Native forms include `write_field()?` as a trusted hidden field named `_idempotency`, alongside the normal CSRF field. Render a new form after success. Neither key format replaces CSRF or authorization.
+
+For an enhanced form, `Rain.submit(form,button)` takes the key and CSRF token from the form, keeps them out of the JSON body and rotates the hidden key after confirmed success. If the API requires numbers or structured values, pass a typed body and optional abort signal. Ember uses this for message submission.
+
+```js
+await Rain.submit(form, undefined, {
+  body: { room_id: 7, body: 'Meet at noon?' },
+  signal: AbortSignal.timeout(15000)
+})
+```
+
+After a timeout, keep the same form, account and input until delivery is confirmed. If the user deliberately abandons the original intent, render a fresh form or replace the hidden field with a new UUID using `Rain.newWriteKey()`. Only use that raw string for the HTTP header or hidden form field. Use the generated module's opaque `newWriteKey()` with its TypeScript methods.
 
 | Result | What to do |
 | --- | --- |

@@ -148,7 +148,7 @@ priv fn route_context(spec: str, shape: ClientShape, item: RouteItem, web: bool)
     let next = if web { "rain views --check" } else { "rain client --check" }
     let data = "\"route\":${std.json.encode(item)},\"source\":\"$source\",\"flags\":${std.json.encode(flags)},\"security_schemes\":${std.json.encode(security)},\"parameters\":${std.json.encode(params)}"
     if flags.contains("x-rain-idempotency") {
-        data.push(r#","idempotency":{"scope":["account","operationId"],"seconds":86400,"key":"newWriteKey()","replay":"Idempotency-Replayed","conflict":409}"#)
+        data.push(r#","idempotency":{"scope":["account","operationId"],"seconds":86400,"key":"newWriteKey()","binding":"first_session","replay":"Idempotency-Replayed","conflict":409}"#)
     }
     data.push(",\"accepts\":${std.json.encode(formats)},\"statuses\":${std.json.encode(codes)},\"sends\":${std.json.encode(sends)}")
     data.push(",\"client\":{\"args\":${std.json.encode(shape.arguments)},\"result\":${std.json.encode(shape.result)},\"status\":${std.json.encode(shape.status)}},\"next\":\"$next\"")

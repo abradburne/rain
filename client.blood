@@ -186,7 +186,7 @@ priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings
             }
             if op.get("x-rain-idempotency") is .Some(flag) {
                 if !(flag.as_bool() ?? false) || body.is_empty() { return .None }
-                args.push("idempotencyKey?: string")
+                args.push("idempotencyKey?: WriteKey")
                 body = ", body, false, undefined, idempotencyKey"
                 writes.push("    if path == \"$path\" { return .Some(\"$name\") }\n")
             }
@@ -247,10 +247,10 @@ priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings
     }
     let uploads = web && (calls.contains("body: File") || calls.contains("body: Blob"))
     let csrf = if uploads { SCOPED_CSRF_CLIENT.clone() } else if web { CSRF_CLIENT.clone() } else { "" }
-    let key_arg = if writes.is_empty() { "" } else { ", idempotencyKey?: string" }
+    let key_arg = if writes.is_empty() { "" } else { ", idempotencyKey?: WriteKey" }
     let key_header = if writes.is_empty() { "" } else { KEY_HEADER }
     let client = CLIENT_TEXT.replace("%CSRF%",csrf).replace("%KEY_ARG%",key_arg).replace("%KEY_HEADER%",key_header)
-    if !writes.is_empty() { client.push("\nexport function newWriteKey(): string { return crypto.randomUUID() }\n") }
+    if !writes.is_empty() { client.push(WRITE_CLIENT) }
     if windows { client.push(WINDOW_CLIENT) }
     if sockets { client.push(LIVE_CLIENT) }
     if uploads { client.push(UPLOAD_CLIENT) }
@@ -258,11 +258,32 @@ priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings
     .Some(Bindings { client, server, shapes, count: names.len() })
 }
 
-priv const KEY_HEADER: str = r###"  if (idempotencyKey !== undefined) {
-    if (typeof idempotencyKey !== 'string' || !/^[A-Za-z0-9_-]{16,128}$/.test(idempotencyKey)) throw new RangeError('Invalid Idempotency-Key')
-    headers['Idempotency-Key'] = idempotencyKey
-  }
+priv const WRITE_CLIENT: str = r###"
+// Opaque handles keep keys and CSRF tokens out of serialized state. The
+// first send pins the session even when concurrent calls share one handle.
+declare const writeBrand: unique symbol
+export type WriteKey = { readonly [writeBrand]: true }
+const writeScopes = new WeakMap<WriteKey, {value: string; created: number; csrf?: Promise<string>}>()
+export function newWriteKey(): WriteKey {
+  const key = Object.freeze({}) as WriteKey
+  writeScopes.set(key, {value:crypto.randomUUID(), created:Date.now()})
+  return key
+}
 "###
+
+priv const KEY_HEADER: str = r###"  if (idempotencyKey !== undefined) {
+    const scope = writeScopes.get(idempotencyKey)
+    if (!scope) throw new TypeError('Pass a live handle from newWriteKey()')
+    const age = Date.now() - scope.created
+    if (age < 0 || age >= 86340000) throw new RangeError('Retry window expired. Check delivery before resending.')
+    const pending = scope.csrf ??= send<{ token: string }>('GET', '/auth/csrf').then(r => r.token)
+    try { headers['X-CSRF-Token'] = await pending }
+    catch (error) {
+      if (scope.csrf === pending) delete scope.csrf
+      throw error
+    }
+    headers['Idempotency-Key'] = scope.value
+  } else "###
 
 priv const LIVE_CLIENT: str = r###"
 export type LiveTopic = number | 'me'
@@ -385,7 +406,7 @@ function identifier(id: number, min: number): string {
 
 async function send<T>(method: string, url: string, body?: unknown, binary = false, part?: {token: string; offset: number}%KEY_ARG%): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' }
-%KEY_HEADER%  if (binary) headers.Accept = 'application/octet-stream'
+  if (binary) headers.Accept = 'application/octet-stream'
   const file = typeof File !== 'undefined' && body instanceof File ? body : undefined
   if (part) {
     headers['Content-Type'] = 'application/octet-stream'
@@ -395,7 +416,7 @@ async function send<T>(method: string, url: string, body?: unknown, binary = fal
     headers['Content-Type'] = 'application/octet-stream'
     headers['X-Rain-Filename'] = encodeURIComponent(file.name)
   } else if (body !== undefined) headers['Content-Type'] = 'application/json'
-%CSRF%  const result = await fetch(url, { method, headers, credentials: 'same-origin', mode: 'same-origin',
+%KEY_HEADER%%CSRF%  const result = await fetch(url, { method, headers, credentials: 'same-origin', mode: 'same-origin',
     body: part ? body as Blob : file ?? (body === undefined ? undefined : JSON.stringify(body)) })
   const requestId = result.headers.get('X-Request-ID')
   if (binary && result.status === 202) throw new RainError(202, 'Processing', requestId)
