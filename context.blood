@@ -141,12 +141,15 @@ priv fn route_context(spec: str, shape: ClientShape, item: RouteItem, web: bool)
     let sends: Vec<str> = []
     if responses.get(shape.status) is .Some(response) && response.get("content") is .Some(content) { sends = field_names(content) }
     let flags: Vec<str> = []
-    for key in ["x-rain-route","x-rain-window","x-rain-transfer","x-rain-part"] {
+    for key in ["x-rain-route","x-rain-window","x-rain-transfer","x-rain-part","x-rain-idempotency"] {
         if op.get(key) is .Some(flag) && (flag.as_bool() ?? false) { flags.push(key.clone()) }
     }
     let source = if web { "web.json" } else { "rain_generated.blood" }
     let next = if web { "rain views --check" } else { "rain client --check" }
     let data = "\"route\":${std.json.encode(item)},\"source\":\"$source\",\"flags\":${std.json.encode(flags)},\"security_schemes\":${std.json.encode(security)},\"parameters\":${std.json.encode(params)}"
+    if flags.contains("x-rain-idempotency") {
+        data.push(r#","idempotency":{"scope":["account","operationId"],"seconds":86400,"key":"newWriteKey()","replay":"Idempotency-Replayed","conflict":409}"#)
+    }
     data.push(",\"accepts\":${std.json.encode(formats)},\"statuses\":${std.json.encode(codes)},\"sends\":${std.json.encode(sends)}")
     data.push(",\"client\":{\"args\":${std.json.encode(shape.arguments)},\"result\":${std.json.encode(shape.result)},\"status\":${std.json.encode(shape.status)}},\"next\":\"$next\"")
     context_reply("route",data,"rain routes")

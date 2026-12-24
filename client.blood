@@ -85,6 +85,7 @@ priv fn route_path(path: str) -> bool {
 priv fn parameters_ok(path: str, operation: std.json.DocNode, group: std.json.DocNode) -> bool {
     let has_id = path.contains("{id}")
     let found = false
+    let keyed = false
     for source in [group,operation] {
         if source.get("parameters") is .Some(list) {
             if !list.is_array() { return false }
@@ -92,6 +93,13 @@ priv fn parameters_ok(path: str, operation: std.json.DocNode, group: std.json.Do
                 let .Some(param) = list.at(i) else { return false }
                 if property(param,"in") == "query" && property(param,"name") == "cursor" && operation.get("x-rain-window") is .Some(window) && (window.as_bool() ?? false) { continue }
                 if property(param,"in") == "header" && property(param,"name") == "X-CSRF-Token" { continue }
+                if property(param,"in") == "header" && property(param,"name") == "Idempotency-Key" {
+                    let .Some(required) = param.get("required") else { return false }
+                    let .Some(schema) = param.get("schema") else { return false }
+                    if keyed || (required.as_bool() ?? true) || property(schema,"type") != "string" || property(schema,"pattern") != "^[A-Za-z0-9_-]{16,128}$" { return false }
+                    keyed = true
+                    continue
+                }
                 // Only Rain.fragment sends this optional hint. Typed JSON calls omit it.
                 if property(param,"in") == "header" && property(param,"name") == "X-Rain-Fragment" {
                     let .Some(required) = param.get("required") else { return false }
@@ -108,7 +116,7 @@ priv fn parameters_ok(path: str, operation: std.json.DocNode, group: std.json.Do
             }
         }
     }
-    found == has_id
+    found == has_id && keyed == operation.get("x-rain-idempotency").is_some()
 }
 
 priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings> {
@@ -121,6 +129,7 @@ priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings
     let variants = ""
     let cases = ""
     let registrations = ""
+    let writes = ""
     let windows = false
     let sockets = false
     let links = ""
@@ -143,6 +152,8 @@ priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings
             let name = property(op,"operationId")
             if !valid_name(name) || names.contains(name) { return .None }
             names.push(name.clone())
+            let keyed = op.get("x-rain-idempotency").is_some()
+            if keyed && (!web || verb != "post" || socket) { return .None }
             if socket {
                 let topic = "topic: LiveTopic | readonly LiveTopic[]"
                 if capture { shapes.push(ClientShape { name:name.clone(),path:path.clone(),method:verb.clone(),arguments:topic.clone(),result:"WebSocket",status:"101" }) }
@@ -173,6 +184,12 @@ priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings
                 args.push("body: ${payload(root,input)}")
                 body = ", body"
             }
+            if op.get("x-rain-idempotency") is .Some(flag) {
+                if !(flag.as_bool() ?? false) || body.is_empty() { return .None }
+                args.push("idempotencyKey?: string")
+                body = ", body, false, undefined, idempotencyKey"
+                writes.push("    if path == \"$path\" { return .Some(\"$name\") }\n")
+            }
             if op.get("requestBody") is .Some(input) && input.get("content") is .Some(media) && media.get("application/octet-stream").is_some() {
                 if !body.is_empty() || verb != "post" || !web { return .None }
                 if op.get("x-rain-part") is .Some(flag) && (flag.as_bool() ?? false) {
@@ -190,12 +207,13 @@ priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings
             let result = "unknown"
             for status in ["200","201","202","204"] {
                 if responses.get(status) is .Some(response) {
-                    if capture { success = status.clone() }
+                    if capture || keyed { success = status.clone() }
                     result = if status == "204" { "void" } else { payload(root,response) }
                     if response.get("content") is .Some(media) && (media.get("application/octet-stream").is_some() || media.get("image/png").is_some()) { result = "Blob" }
                     break
                 }
             }
+            if keyed && (result == "Blob" || success.is_empty() || responses.get("400").is_none() || responses.get("409").is_none()) { return .None }
             if capture { shapes.push(ClientShape { name:name.clone(),path:path.clone(),method:verb.clone(),arguments:std.text.join(args,", "),result:result.clone(),status:success }) }
             if result == "Blob" { body = ", undefined, true" }
             calls.push("  $name: (${std.text.join(args,", ")}) => send<$result>('${std.text.upper(verb)}', paths.$name($param)$body),\n")
@@ -220,15 +238,31 @@ priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings
     }
     let builder = if registrations.is_empty() { "_b" } else { "b" }
     server.push("\npriv fn contract_routes(mut $builder: http.RouterBuilder) fails { http.RouteConflict } {\n$registrations}\n")
+    if web {
+        if writes.is_empty() {
+            server.push("\npriv fn write_operation(_req: http.Request) -> Option<str> { .None }\n")
+        } else {
+            server.push("\npriv fn write_operation(req: http.Request) -> Option<str> {\n    if req.method() != .Post { return .None }\n    let path = req.route_pattern() ?? return .None\n$writes    .None\n}\n")
+        }
+    }
     let uploads = web && (calls.contains("body: File") || calls.contains("body: Blob"))
     let csrf = if uploads { SCOPED_CSRF_CLIENT.clone() } else if web { CSRF_CLIENT.clone() } else { "" }
-    let client = CLIENT_TEXT.replace("%CSRF%",csrf)
+    let key_arg = if writes.is_empty() { "" } else { ", idempotencyKey?: string" }
+    let key_header = if writes.is_empty() { "" } else { KEY_HEADER }
+    let client = CLIENT_TEXT.replace("%CSRF%",csrf).replace("%KEY_ARG%",key_arg).replace("%KEY_HEADER%",key_header)
+    if !writes.is_empty() { client.push("\nexport function newWriteKey(): string { return crypto.randomUUID() }\n") }
     if windows { client.push(WINDOW_CLIENT) }
     if sockets { client.push(LIVE_CLIENT) }
     if uploads { client.push(UPLOAD_CLIENT) }
     client.push("\nexport const paths = {\n$links} as const\n\nexport const api = {\n$calls} as const\n")
     .Some(Bindings { client, server, shapes, count: names.len() })
 }
+
+priv const KEY_HEADER: str = r###"  if (idempotencyKey !== undefined) {
+    if (typeof idempotencyKey !== 'string' || !/^[A-Za-z0-9_-]{16,128}$/.test(idempotencyKey)) throw new RangeError('Invalid Idempotency-Key')
+    headers['Idempotency-Key'] = idempotencyKey
+  }
+"###
 
 priv const LIVE_CLIENT: str = r###"
 export type LiveTopic = number | 'me'
@@ -349,9 +383,9 @@ function identifier(id: number, min: number): string {
   return String(id)
 }
 
-async function send<T>(method: string, url: string, body?: unknown, binary = false, part?: {token: string; offset: number}): Promise<T> {
+async function send<T>(method: string, url: string, body?: unknown, binary = false, part?: {token: string; offset: number}%KEY_ARG%): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' }
-  if (binary) headers.Accept = 'application/octet-stream'
+%KEY_HEADER%  if (binary) headers.Accept = 'application/octet-stream'
   const file = typeof File !== 'undefined' && body instanceof File ? body : undefined
   if (part) {
     headers['Content-Type'] = 'application/octet-stream'

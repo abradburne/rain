@@ -33,6 +33,10 @@ Read `replayable` and `replay_block` in `rain explain` before requesting a repla
 
 A matching synthetic request can still have a different body, response or database effect. Add application assertions. Binary uploads, real users, exact paths, PostgreSQL behavior and timing races need dedicated fixtures. Test providers isolate Rain's database, sessions and storage. Keep custom handlers and fixtures free of live external effects. Replay executes your application code and is not a sandbox.
 
+## Check a delivery retry
+
+Run `rain explain ID` with the response request ID. `WriteKeyInvalid` identifies malformed or unsupported keys, `WriteConflict` indicates changed input or an unavailable original record, and `WriteReplayed` means the authorized retry returned the existing result. A synthetic `rain replay` runs a fixture in isolation. It has no original write key or request body. See [write receipts](WRITES.md).
+
 ## Instrument an app
 
 Use `Trace.mark(.Validation)` for a known decision and `Trace.link(job_id)` for the ID returned by enqueue. Only successful responses below 400 persist links, up to 32 distinct positive IDs. Mark transaction success after commit. Keep application fixtures in `debug.blood`. Compare the generated implementation with `rain debug --source`.

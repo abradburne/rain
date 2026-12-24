@@ -28,14 +28,14 @@ Use `rain access status ID` or `./rain-app access status ID` against the intende
 
 The count covers database grants for both session stores within their idle and absolute limits. It cannot tell whether a browser still has its cookie or whether the matching key is installed. After revocation, expect zero grants and no pending code until someone signs in or an operator issues a new code. After suspension also check that `suspended` is true. No account name, code, session identifier or fingerprint appears in the report. Limit distribution of account state to authorized operators.
 
-### Upgrade to runtime 3
+### Upgrade to runtime 4
 
-Runtime 3 adds the recovery table independently of model migrations. Check `runtime.pending` in `rain status` even with no new models. Access commands require a current runtime.
+Runtime 4 adds the write receipt table and expiry index independently of model migrations. Runtime 3 introduced recovery codes. For apps using [keyed writes](WRITES.md), schedule `prune_writes` and monitor the maintenance queue. Expiry is enforced after 24 hours even if cleanup is late. Check `runtime.pending` in `rain status` even with no new models. Access commands require a current runtime.
 
 1. Before deployment, review `rain runtime --check` and compare `rain entrypoint --source`, `rain web --source` and `rain debug --source` against your copies. Merge the new recovery operation and form from a fresh web app into web.json and views/signin.rain. Add `Cookies` to the effect lists of handlers using cookie, flash or rendering helpers. Allow native form submissions to /auth/recover in any content-type middleware. Update custom session providers as described in the [session guide](README.md).
 2. Run `rain views`, review the sorted view parameters and run `rain test --json`. Test the browser policy against your templates. Scripts added through runtime Markup need a same-origin file or an explicitly reviewed custom policy.
-3. Drain old listeners and workers. Back up the database and storage. Run `./rain-app migrate` with the new release and production environment, then check `./rain-app status` for installed and required versions of 3, pending false and ready true. Upgrading from 2 preserves accounts and does not rerun web_backfill.
-4. Production cookie names now use the `__Host-` prefix. Ask users to sign in again. A name change does not revoke a copied session at the database. If earlier sessions must be invalidated, run `./rain-app access reset --all` before reopening and replace any needed invitations.
+3. Drain old listeners and workers. Back up the database and storage. Run `./rain-app migrate` with the new release and production environment, then check `./rain-app status` for installed and required versions of 4, pending false and ready true. Upgrading from 2 or 3 preserves accounts and does not rerun web_backfill.
+4. For upgrades from before runtime 3, production cookie names now use the `__Host-` prefix. Ask users to sign in again. A name change does not revoke a copied session at the database. If earlier sessions must be invalidated, run `./rain-app access reset --all` before reopening and replace any needed invitations.
 
 Before reopening a restored installation, run `./rain-app access reset --all` to invalidate restored sessions, invitations and recovery codes. Reconcile suspensions since the backup, restore matching object versions and verify authorized downloads. Configure RAIN_QUEUES with comma-separated queue names for doctor to check worker coverage even while idle. In Ember use chat,images,maintenance.
 

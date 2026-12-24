@@ -25,6 +25,10 @@ These commands read project files. They do not resolve packages, run the app, wr
 
 For example, create_messages accepts room_id and body. The Message model also has creator_id and sent_at. Never infer writable request fields from a database row.
 
+## Decide whether to retry
+
+For a lost POST response, first run `rain context route create_messages` in Ember. Check the idempotency window, scope and optional key argument. Use the same account, key and normalized input. A 409 needs investigation before another attempt. A successful replay carries `Idempotency-Replayed: true`. Inspect `rain explain ID` for `WriteReplayed` or `WriteConflict`. Keep raw keys out of diagnostics. An unkeyed POST has no duplicate protection. See [write receipts](WRITES.md).
+
 ## Preview before writing
 
 `rain generate model Event title:string --dry-run --brief` returns the exact migration. For plain CRUD projects the nested client_comparison describes added, removed or changed generated signatures. The outer ok reports whether the preview succeeded. A false client_comparison.ok flags API impact for review. Check omitted before treating the operation list as complete. Repeat the preview without --brief for the proposed OpenAPI document.

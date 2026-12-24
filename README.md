@@ -232,6 +232,10 @@ if (messages.length) await api.readThrough(7, { message_id: messages[0].id })
 
 The supported OpenAPI subset covers GET, POST, PUT, DELETE, literal path segments, one positive integer {id}, the built-in live topic, JSON objects, required and optional fields, arrays, string enums and local references. For an optional HTML refresh on a JSON route, document `X-Rain-Fragment` as a header with `required: false` and a string schema, plus a 204 response. JSON clients omit it. Keep the header out of logs and URLs. Missing response types become unknown. The client checks path IDs for JS safe integer range. Response types are compile-time declarations. Use server validation for untrusted input. This is a browser client, without a frontend framework dependency or an Inertia protocol implementation.
 
+### Retry writes safely
+
+For JSON POSTs and their native forms, [write receipts](WRITES.md) let you retry a lost response for 24 hours. Inspect `rain context route OPERATION_ID` for `x-rain-idempotency`. A client generates one `newWriteKey()` per intent. The server calls `write_once` inside the authorized transaction. Ember uses this for messages so a retry cannot duplicate search entries, alerts or queued work.
+
 ## Queries, validation and transactional jobs
 
 Run `rain inspect` for the model inventory, relationships and job commands. In the starter schema above, use typed methods with bound values inside a function with sql.Db and sql.Error.

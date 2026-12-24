@@ -1,0 +1,27 @@
+namespace rain
+
+test "idempotent JSON writes expose one optional key, operation scope and conflict contract" {
+    let spec = r#"{"paths":{"/notes":{"post":{"operationId":"createNote","x-rain-route":true,"x-rain-idempotency":true,"parameters":[{"name":"Idempotency-Key","in":"header","required":false,"schema":{"type":"string","pattern":"^[A-Za-z0-9_-]{16,128}$"}}],"requestBody":{"content":{"application/json":{"schema":{"type":"string"}}}},"responses":{"201":{},"400":{},"409":{}}}}}}"#
+    let .Some(out) = bindings(spec,true) else { assert false; return }
+    assert out.client.contains("createNote: (body: string, idempotencyKey?: string)")
+    assert out.client.contains("headers['Idempotency-Key'] = idempotencyKey")
+    assert out.client.contains("export function newWriteKey()")
+    assert out.server.contains(r#"if path == "/notes" { return .Some("createNote") }"#)
+    let report = public_context(spec,true,["context","route","createNote"],[],0)
+    assert report.status == 0 && report.body.contains("header:Idempotency-Key")
+    assert report.body.contains("x-rain-idempotency") && report.body.contains("idempotencyKey?: string")
+    assert report.body.contains(r#""seconds":86400"#) && report.body.contains("Idempotency-Replayed")
+    assert bindings(spec,false).is_none()
+    assert bindings(spec.replace("post","get"),true).is_none()
+    assert bindings(spec.replace("application/json","application/octet-stream"),true).is_none()
+    assert bindings(spec.replace("x-rain-idempotency","x-something-else"),true).is_none()
+    assert bindings(spec.replace("false","true"),true).is_none()
+    assert bindings(spec.replace("16,128","0,9999"),true).is_none()
+    assert bindings(spec.replace("409","429"),true).is_none()
+    assert bindings(spec.replace("400","422"),true).is_none()
+    assert bindings(spec.replace("Idempotency-Key","Unsupported"),true).is_none()
+    let .Some(plain) = bindings(WEB_SPEC,true) else { assert false; return }
+    assert !plain.client.contains("idempotencyKey")
+    assert !plain.client.contains("%KEY_")
+    assert plain.server.contains("write_operation(_req: http.Request)")
+}
