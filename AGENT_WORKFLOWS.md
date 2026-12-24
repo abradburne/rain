@@ -59,7 +59,7 @@ Use the JSON schema_version and ok fields with the process exit code. Brief test
 | invalid_offset | Copy next_offset from the previous page and keep the same filter. |
 | missing_lock | Review dependencies, then run blood pkg lock. |
 | runtime_drift | Run rain runtime --check and inspect the changed files and app-owned hooks. |
-| stale_views or stale_client | Review the contract and regenerate the intended output. Use rain views for web apps. |
+| stale_views or stale_client | Review the contract. In web apps `rain views` refreshes both outputs. Plain CRUD clients use `rain client`. |
 
 For detail use `rain test --json -k TEXT` or `rain test --json`. The default `rain test` streams Blood's usual output. A brief failure suppresses raw test output and assertion values. Test names and source filenames remain visible. Never embed secrets in them. Pass rerun_argv to a process API as literal arguments. Treat next as a suggestion requiring review.
 

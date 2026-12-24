@@ -306,9 +306,9 @@ Edit validate_model in models.blood. Use typed query methods and preload relatio
 
 Install `rain web` before customizing main.blood. Use `rain dev` for local migrations and inline jobs. Mark custom handlers with x-rain-route and dispatch via typed_route. Check web_allowed before web_action. Check subscriptions and current membership before private reads and writes. Record live_change inside the transaction. Clear activity on revocation.
 
-Run `rain views` after changing web.json or views/*.rain. Commit rain_views.blood and rain_client.ts. Compare with `rain client --compare BASELINE.json`. Plain CRUD uses `rain client`. Bind untrusted text with {@name} in HTML text and compiled Markup with {+slot}. Check documents, HX-Request, X-Inertia and forms without JS. Use csrf_field or the generated client. Test access with WebTests and as_user. Raw model tests bypass policy.
+Run `rain views` after changing web.json or views/*.rain. Commit rain_views.blood and rain_client.ts. Compare with `rain client --compare BASELINE.json`. Plain CRUD uses `rain client`. Bind untrusted text with {@name} in HTML text and compiled Markup with {+slot}. Check documents, HX-Request, X-Inertia and forms without JS. For repeated GETs, authorize and render before returning `refresh_fragment(req,content)`. Use `Rain.fragment(path,target,'refresh')` to skip unchanged swaps. Use csrf_field or the generated client. Test access with WebTests and as_user. Raw model tests bypass policy.
 
-Reserve `rain access recover ID` for an operator after private identity verification. Keep its single-use code out of arguments, URLs, logs and transcripts. It expires in 15 minutes.
+Operators can check suspension, grants and pending recovery with `rain access status ID`. Verify identity privately before `rain access recover ID`. Keep its single-use code out of arguments, URLs, logs and transcripts. It expires in 15 minutes.
 
 Scope uploads, downloads, image variants and search results to authorized records before pagination. Bind upload grants to account and parent. Use `rain storage explain` and `rain jobs health images` for failures.
 
