@@ -102,6 +102,7 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
     let header = std.text.split_once(old, "\n") ?? return reject("Invalid generated header")?
     let history = std.json.decode<Vec<Model>>(header.before.replace("// rain 0.0.1 ", "")) ?? return reject("Invalid model metadata")?
     let .Some(models) = project(history) else { return reject("Invalid migration history")? }
+    if args[0] == "verify" { return verify_app(args,history,models)? }
     if args[0] == "debug" && args.len() == 2 && args[1] == "--source" { std.sys.Stdio.write_out(DEBUG_TEXT)?; return 0 }
     if args[0] == "storage" && args.len() == 2 && args[1] == "--source" { std.sys.Stdio.write_out(STORAGE_TEXT)?; return 0 }
     if args[0] == "content" && args.len() == 2 && args[1] == "--source" { std.sys.Stdio.write_out(CONTENT_TEXT)?; return 0 }

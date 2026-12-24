@@ -1,0 +1,74 @@
+namespace rain
+
+// Paths only select static checks. Never execute a path or interpolate it into argv.
+priv fn verification_steps(paths: Vec<str>, web: bool, deployed: bool, client: bool) -> Vec<str> {
+    let full = paths.is_empty()
+    let contract = false
+    let deployment = false
+    let code = false
+    for path in paths {
+        if path.starts_with("deploy/") && !path.contains("..") && web {
+            deployment = true
+        } else if path == "rain_client.ts" {
+            contract = true
+        } else if web && path.starts_with("views/") && path.ends_with(".rain") && !path.contains("..") {
+            contract = true
+            code = true
+        } else {
+            full = true
+        }
+    }
+    let checks: Vec<str> = ["runtime"]
+    if web && (full || contract) { checks.push("views+client") }
+    if !web && (contract || (full && client)) { checks.push("client") }
+    if web && (deployment || (full && deployed)) { checks.push("deploy") }
+    if code || full { checks.push("test"); checks.push("check") }
+    checks
+}
+
+priv fn verify_app(args: Vec<str>, history: Vec<Model>, models: Vec<Model>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed }
+{
+    let dry = args.len() > 1 && args[1] == "--plan"
+    let paths: Vec<str> = []
+    for i in 1..args.len() {
+        if i == 1 && dry { continue }
+        if args[i].starts_with("-") || args[i].is_empty() { return reject("Usage: rain verify [--plan] [relative file paths]")? }
+        paths.push(args[i].clone())
+    }
+    let web = std.sys.Fs.exists("web.json")? || std.sys.Fs.exists("rain_web.blood")?
+    let checks = verification_steps(paths,web,std.sys.Fs.exists("deploy")?,std.sys.Fs.exists("rain_client.ts")?)
+    let scoped = !paths.is_empty()
+    if dry {
+        return emit("{\"schema_version\":1,\"ok\":true,\"scoped\":$scoped,\"planned\":${std.json.encode(checks)},\"ran\":[]}")?
+    }
+    for check in checks {
+        if check == "runtime" {
+            if check_runtime(generate(history),true)? != 0 { return 1 }
+        } else if check == "views+client" {
+            if views(true,true)? != 0 { return 1 }
+        } else if check == "client" {
+            let .Some(routes) = bindings(openapi(render(models)),false) else { return reject("Invalid CRUD contract")? }
+            if write_client(routes.client,true,true,routes.count)? != 0 { return 1 }
+        } else if check == "deploy" {
+            if deploy(true,true)? != 0 { return 1 }
+        } else if check == "test" || check == "check" {
+            if !std.sys.Fs.exists("package.lock")? { return reject("Missing package.lock. Run blood pkg lock")? }
+            if run_blood([check.clone()],true)? != 0 {
+                let next = if check == "test" { "rain test --json" } else { "blood check" }
+                let _ = emit("{\"schema_version\":1,\"ok\":false,\"failed\":\"$check\",\"next\":\"$next\"}")?
+                return 1
+            }
+        } else { return reject("Unknown verification step")? }
+    }
+    emit("{\"schema_version\":1,\"ok\":true,\"scoped\":$scoped,\"ran\":${std.json.encode(checks)}}")?
+}
+
+test "verification narrows only known paths and deduplicates checks" {
+    assert verification_steps([],true,true,true) == ["runtime","views+client","deploy","test","check"]
+    assert verification_steps(["deploy/app.env.example"],true,true,true) == ["runtime","deploy"]
+    assert verification_steps(["rain_client.ts"],false,false,true) == ["runtime","client"]
+    assert verification_steps(["views/chat.rain","views/post.rain"],true,true,true) == ["runtime","views+client","test","check"]
+    assert verification_steps(["deploy/../main.blood"],true,true,true) == verification_steps([],true,true,true)
+    assert verification_steps(["rain_client.ts","web.json"],true,true,true) == verification_steps([],true,true,true)
+}

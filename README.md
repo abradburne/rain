@@ -276,3 +276,16 @@ let rows = sql"SELECT * FROM documents WHERE owner_id=$account AND id IN ($match
 ```
 
 Validate with `search_terms` first. Input is limited to 200 bytes and 16 terms. Words are matched together and operator words are treated as data. SQLite uses FTS5 with external content. PostgreSQL uses a GIN expression index with the simple dictionary. Tokenization and accents can differ between engines. Neither engine extracts text inside binary files. Apps can call `remember_search`, `recent_searches` and `clear_searches` with a session-derived account ID. The ten most recent distinct phrases are kept. Avoid sending search phrases to access logs.
+
+## Verifying a change
+
+Run `rain verify --plan` to see the applicable checks without executing the app or tests. Run `rain verify` before handing off a change. It checks the generated runtime, the web views and client together, installed deploy templates, tests and Blood type checking. Plain CRUD projects check their generated client when present. Commit package.lock first. Full verification runs project tests and uses the Blood build cache. It does not migrate the database, regenerate sources, build a release or start services.
+
+```sh
+rain verify --plan views/chat.rain
+rain verify rain_client.ts
+rain verify deploy/Caddyfile.example
+rain verify
+```
+
+Use project-relative paths. Explicit client or deploy changes can skip compilation. Template changes still run tests and type checking. Unknown paths select the full set. Paths are hints supplied by the caller, never a scan of the Git diff. Inspect the ran array and exit status. The first failure stops the run. Use rain runtime --check for hash details or rain test --json for a full failing test report.
