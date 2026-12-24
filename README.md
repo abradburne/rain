@@ -289,3 +289,11 @@ rain verify
 ```
 
 Use project-relative paths. Explicit client or deploy changes can skip compilation. Template changes still run tests and type checking. Unknown paths select the full set. Paths are hints supplied by the caller, never a scan of the Git diff. Inspect the ran array and exit status. The first failure stops the run. Use rain runtime --check for hash details or rain test --json for a full failing test report.
+
+## Compare a public API before regenerating clients
+
+From a trusted baseline checkout, save `rain routes > before.json`. In the proposed checkout run `rain client --compare before.json` with the baseline file available. This reads the two public OpenAPI contracts, generates their client signatures in memory and reports operation IDs and changed dimensions. No code is written. Follow with `rain client --check` to check the checked-in TypeScript.
+
+Additions alone exit zero. A removed operation or a change to its path, method, argument types, result type or selected success status exits one for review. A rename appears as removal and addition. The report includes counts, up to 32 operations and an omitted count. Use the same Rain version and project type on both sides.
+
+This is a conservative comparison of generated signatures. Reordered properties or enum values may need review. Changes outside those signatures, including permissions, validation constraints, other response statuses, schemas represented as unknown and runtime behavior, need separate tests. Only use trusted project contracts.

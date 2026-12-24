@@ -121,6 +121,10 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
         return views(args.len() == 2, false)?
     }
     let enabled = std.sys.Fs.exists("rain_web.blood")?
+    if args.len() >= 2 && args[0] == "client" && args[1] == "--compare" {
+        let spec = if enabled { std.sys.Fs.read_text("web.json")? } else { openapi(render(models)) }
+        return client_comparison(args,spec,enabled)?
+    }
     if args.len() == 2 && args[0] == "plan" && args[1] == "--postgres" { return emit(std.json.encode(plan(history,true)))? }
     if args.len() == 1 && args[0] == "release" {
         if !enabled { return reject("Install rain web before release")? }

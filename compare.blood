@@ -1,0 +1,104 @@
+namespace rain
+
+// Populate only when comparing. Keep type resolution in the generator.
+priv struct ClientShape {
+    name: str,
+    path: str,
+    method: str,
+    arguments: str,
+    result: str,
+    status: str,
+}
+
+@derive(std.Json)
+priv struct ClientChange { operation: str, changes: Vec<str> }
+
+@derive(std.Json)
+priv struct ClientComparison {
+    schema_version: u64 = 1,
+    scope: str = "generated_client",
+    ok: bool = true,
+    added: u64 = 0,
+    removed: u64 = 0,
+    changed: u64 = 0,
+    omitted: u64 = 0,
+    operations: Vec<ClientChange> = [],
+}
+
+priv fn record_change(mut report: ClientComparison, name: str, move changes: Vec<str>) {
+    if report.operations.len() >= 32 { report.omitted += 1; return }
+    report.operations.push(ClientChange { operation:name.clone(), changes: move changes })
+}
+
+priv fn compare_shapes(before: Vec<ClientShape>, after: Vec<ClientShape>) -> ClientComparison {
+    let report = ClientComparison {}
+    let indices: Map<str,u64> = Map.new()
+    for i in 0..after.len() { let _ = indices.insert(after[i].name.clone(),i) }
+    for old in before {
+        let .Some(i) = indices.remove(old.name) else {
+            report.removed += 1
+            record_change(mut report,old.name,["removed"])
+            continue
+        }
+        let changes: Vec<str> = []
+        if old.path != after[i].path { changes.push("path") }
+        if old.method != after[i].method { changes.push("method") }
+        if old.arguments != after[i].arguments { changes.push("arguments") }
+        if old.result != after[i].result { changes.push("result") }
+        if old.status != after[i].status { changes.push("success_status") }
+        if !changes.is_empty() {
+            report.changed += 1
+            record_change(mut report,old.name,move changes)
+        }
+    }
+    for op in after {
+        if indices.get_view(op.name).is_some() {
+            report.added += 1
+            record_change(mut report,op.name,["added"])
+        }
+    }
+    report.ok = report.changed == 0 && report.removed == 0
+    report
+}
+
+priv fn client_comparison(args: Vec<str>, spec: str, web: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() != 3 { return reject("Usage: rain client --compare BASELINE.json")? }
+    let old = std.sys.Fs.read_text(args[2]) ?? return reject("Cannot read baseline OpenAPI JSON")?
+    let .Some(before) = bindings(old,web,true) else { return reject("Invalid baseline contract")? }
+    let .Some(after) = bindings(spec,web,true) else { return reject("Invalid current contract")? }
+    let report = compare_shapes(before.shapes,after.shapes)
+    let _ = emit(std.json.encode(report))?
+    if report.ok { 0u8 } else { 1u8 }
+}
+
+test "client comparison resolves references and omits doc changes" {
+    let old = r##"{"paths":{"/a":{"get":{"operationId":"read","responses":{"200":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/Reply"}}}}}}}},"components":{"schemas":{"Reply":{"type":"string"}}}}"##
+    let .Some(base) = bindings(old,true,true) else { assert false; return }
+    let .Some(next) = bindings(old.replace("string","integer").replace("/a","/b").replace("200","201"),true,true) else { assert false; return }
+    let report = compare_shapes(base.shapes,next.shapes)
+    assert !report.ok && report.changed == 1
+    assert report.operations[0].changes == ["path","result","success_status"]
+    let .Some(docs) = bindings(old.replace(r#""operationId""#,r#""summary":"example","operationId""#),true,true) else { assert false; return }
+    assert compare_shapes(base.shapes,docs.shapes).ok
+    assert compare_shapes([],base.shapes).ok
+    assert !compare_shapes(base.shapes,[]).ok
+}
+
+test "bound client comparison without hiding a removal" {
+    let rows: Vec<ClientShape> = []
+    for i in 0..48 { rows.push(ClientShape { name:"op$i",path:"/a",method:"get",arguments:"",result:"void",status:"204" }) }
+    let report = compare_shapes(rows,[])
+    assert !report.ok && report.removed == 48 && report.omitted == 16 && report.operations.len() == 32
+}
+
+test "client comparison flags method path and JSON arguments without changing generated output" {
+    let old = r#"{"paths":{"/messages":{"post":{"operationId":"send","requestBody":{"content":{"application/json":{"schema":{"type":"integer"}}}},"responses":{"201":{}}}}}}"#
+    let .Some(base) = bindings(old,true,true) else { assert false; return }
+    let .Some(next) = bindings(old.replace("integer","string").replace("post","put").replace("/messages","/posts"),true,true) else { assert false; return }
+    let delta = compare_shapes(base.shapes,next.shapes)
+    assert delta.changed == 1 && !delta.ok
+    assert delta.operations[0].changes == ["path","method","arguments"]
+    let .Some(copy) = bindings(old,true) else { assert false; return }
+    assert copy.shapes.is_empty()
+    assert base.server == copy.server && base.client == copy.client
+}

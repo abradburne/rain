@@ -5,6 +5,7 @@ priv struct Bindings {
     client: str,
     server: str,
     count: u64,
+    shapes: Vec<ClientShape>,
 }
 
 priv fn property(n: std.json.DocNode, key: str) -> str {
@@ -103,11 +104,12 @@ priv fn parameters_ok(path: str, operation: std.json.DocNode, group: std.json.Do
     found == has_id
 }
 
-priv fn bindings(spec: str, web: bool) -> Option<Bindings> {
+priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings> {
     let doc = std.json.Doc.parse(spec) ?? return .None
     let root = doc.root()
     let .Some(paths) = root.get("paths") else { return .None }
     if !paths.is_object() { return .None }
+    let shapes: Vec<ClientShape> = []
     let names: Vec<str> = []
     let variants = ""
     let cases = ""
@@ -135,6 +137,7 @@ priv fn bindings(spec: str, web: bool) -> Option<Bindings> {
             if !valid_name(name) || names.contains(name) { return .None }
             names.push(name.clone())
             if socket {
+                if capture { shapes.push(ClientShape { name:name.clone(),path:path.clone(),method:verb.clone(),arguments:"topic",result:"WebSocket",status:"101" }) }
                 sockets = true
                 if verb != "get" { return .None }
                 links.push("  $name: (topic: LiveTopic | readonly LiveTopic[]) => '/live/' + liveTopics(topic),\n")
@@ -175,14 +178,17 @@ priv fn bindings(spec: str, web: bool) -> Option<Bindings> {
                 }
             }
             let .Some(responses) = op.get("responses") else { return .None }
+            let success = ""
             let result = "unknown"
             for status in ["200","201","202","204"] {
                 if responses.get(status) is .Some(response) {
+                    if capture { success = status.clone() }
                     result = if status == "204" { "void" } else { payload(root,response) }
                     if response.get("content") is .Some(media) && (media.get("application/octet-stream").is_some() || media.get("image/png").is_some()) { result = "Blob" }
                     break
                 }
             }
+            if capture { shapes.push(ClientShape { name:name.clone(),path:path.clone(),method:verb.clone(),arguments:std.text.join(args,", "),result:result.clone(),status:success }) }
             if result == "Blob" { body = ", undefined, true" }
             calls.push("  $name: (${std.text.join(args,", ")}) => send<$result>('${std.text.upper(verb)}', paths.$name($param)$body),\n")
             let variant = "Op_$name"
@@ -213,7 +219,7 @@ priv fn bindings(spec: str, web: bool) -> Option<Bindings> {
     if sockets { client.push(LIVE_CLIENT) }
     if uploads { client.push(UPLOAD_CLIENT) }
     client.push("\nexport const paths = {\n$links} as const\n\nexport const api = {\n$calls} as const\n")
-    .Some(Bindings { client, server, count: names.len() })
+    .Some(Bindings { client, server, shapes, count: names.len() })
 }
 
 priv const LIVE_CLIENT: str = r###"
