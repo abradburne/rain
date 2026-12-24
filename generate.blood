@@ -2,6 +2,7 @@ namespace rain
 
 @derive(std.Json)
 priv struct Model {
+    op: str = "create",
     name: str,
     fields: Vec<str>,
 }
@@ -16,14 +17,14 @@ priv fn valid_name(s: str) -> bool {
 
 priv fn valid(m: Model) -> bool {
     if !valid_name(m.name) || !std.text.is_ascii_upper(m.name.byte(0)) || m.fields.is_empty() || m.fields.len() > 32 { return false }
-    let reserved: Vec<str> = ["RainApp", "Option", "Vec", "Result", "Map", "Set", "Self", "Some", "None"]
+    let reserved: Vec<str> = ["RainApp", "RainVersion", "Option", "Vec", "Result", "Map", "Set", "Self", "Some", "None"]
     if reserved.contains(m.name) || m.name.starts_with("Draft") || m.name.contains("_") { return false }
     let seen: Vec<str> = ["id"]
     let types: Vec<str> = ["integer", "string", "boolean", "float"]
     for f in m.fields {
         let pair = f.split(":")
         if pair.len() != 2 || !valid_name(pair[0]) || std.text.lower(pair[0]) != pair[0] || seen.contains(pair[0]) { return false }
-        if !types.contains(pair[1]) { return false }
+        if !types.contains(pair[1]) && !reference(pair[1]) { return false }
         seen.push(pair[0].clone())
     }
     true
@@ -31,7 +32,8 @@ priv fn valid(m: Model) -> bool {
 
 priv struct Output {
     code: str = "",
-    ddl: str = "",
+    fixtures: str = "",
+    relations: Vec<str> = [],
     links: str = "",
     paths: Vec<str> = [],
     routes: str = "",
@@ -42,38 +44,42 @@ priv fn render_model(mut out: Output, m: Model, start: u64) {
     let table = "${std.text.lower(m.name)}s"
     let fields = ""
     let binds = ""
+    let copyable = m.fields.len() < 8
     let cols: Vec<str> = []
     let vals: Vec<str> = []
     let updates: Vec<str> = []
     let props: Vec<str> = []
     let examples: Vec<str> = []
     let required: Vec<str> = []
-    out.ddl.push("    sql.exec_script(\"CREATE TABLE IF NOT EXISTS [$table] (id INTEGER PRIMARY KEY AUTOINCREMENT")
     for f in m.fields {
         let pair = f.split(":")
         let n = pair[0].clone()
-        let kind = pair[1].clone()
+        let ref = reference(pair[1])
+        let kind = if ref { "integer" } else { pair[1].clone() }
         let ty = match kind { "integer" => "i64", "boolean" => "bool", "float" => "f64", _ => "str" }
-        let db = match kind { "string" => "TEXT", "float" => "REAL", _ => "INTEGER" }
+
         let json = if kind == "float" { "number" } else { kind.clone() }
-        let sample = match kind { "string" => "\"Rain\"", "boolean" => "true", "float" => "1.5", _ => "42" }
+        let sample = if ref { "1" } else { match kind { "string" => "\"Rain\"", "boolean" => "true", "float" => "1.5", _ => "42" } }
         fields.push("    pub r#$n: $ty,\n")
+        if kind == "string" { copyable = false }
         let copy = if kind == "string" { ".clone()" } else { "" }
         binds.push("    let v_$n = input.r#$n$copy\n")
-        out.ddl.push(", [$n] $db NOT NULL")
         cols.push("[$n]")
         vals.push("${r"$"}v_$n")
         updates.push("[$n] = ${r"$"}v_$n")
         required.push("\"$n\"")
-        props.push("\"$n\":{\"type\":\"$json\"}")
+        let extra = if ref { ",\"minimum\":1,\"x-rain-belongs-to\":\"${pair[1]}\"" } else { "" }
+        props.push("\"$n\":{\"type\":\"$json\"$extra}")
         examples.push("\"$n\":$sample")
     }
-    out.ddl.push(")\")?\n")
     let format = std.text.join(m.fields, ", ")
     let example = "{${std.text.join(examples, ",")}}"
     let source = MODEL_TEXT.replace("%MODEL%", m.name).replace("%TABLE%", table)
+    if copyable { source = source.replace("@derive(std.Json", "@derive(Copy, std.Json") }
     source = source.replace("%FIELDS%", fields).replace("%BIND%", binds).replace("%FORMAT%", format)
     source = source.replace("%COLS%", std.text.join(cols, ", ")).replace("%VALUES%", std.text.join(vals, ", "))
+    source = source.replace("%SEED%", out.fixtures)
+    out.fixtures.push("            assert request(router, \"POST\", \"/$table\", r#\"$example\"#).contains(\" 201 \")\n")
     out.code.push(source.replace("%SET%", std.text.join(updates, ", ")).replace("%EXAMPLE%", example))
     out.links.push("<article><a href=\"/$table\">/$table ↗</a><code>$format</code></article>")
     let names = std.text.join(required, ",")
@@ -93,18 +99,20 @@ priv fn render_model(mut out: Output, m: Model, start: u64) {
 priv fn render(models: Vec<Model>) -> Output {
     let out = Output {}
     for i in 0..models.len() { render_model(mut out, models[i], 2 + 5 * i) }
+    for m in models { relate(mut out, m, 2 + 5 * models.len()) }
     out
 }
 
 priv fn openapi(out: Output) -> str {
     let paths = std.text.join(out.paths, ",")
-    "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"Rain\",\"version\":\"0.1.0\"},\"paths\":{$paths}}"
+    "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"Rain\",\"version\":\"0.2.0\"},\"paths\":{$paths}}"
 }
 
-priv fn generate(models: Vec<Model>) -> str {
+priv fn generate(history: Vec<Model>) -> str {
+    let models = project(history) ?? return ""
     let out = render(models)
-    let code = "// rain 0.1.0 ${std.json.encode(models)}\nnamespace app\n\n"
-    code.push("priv fn migrate() needs { sql.Db } fails { sql.Error } {\n${out.ddl}}\n\n")
+    let code = "// rain 0.2.0 ${std.json.encode(history)}\nnamespace app\n\n"
+    code.push(migration_source(history))
     code.push("priv fn endpoints() -> Vec<http.Endpoint> {\n    [http.get_route(\"/\"), http.get_route(\"/openapi.json\"),\n${out.routes}    ]\n}\n\n")
     code.push("priv fn dispatch(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {\n")
     if !models.is_empty() { code.push("    let route = req.route_id()\n") }
@@ -118,3 +126,59 @@ priv fn generate(models: Vec<Model>) -> str {
     code
 }
 
+
+priv fn relate(mut out: Output, m: Model, base: u64) {
+    let table = table_for(m.name)
+    let seen: Vec<str> = []
+    for f in m.fields {
+        let pair = f.split(":")
+        if !reference(pair[1]) { continue }
+        let key = pair[0].clone()
+        let parent = table_for(pair[1])
+        let path = "/$parent/{id}/$table"
+        if seen.contains(parent) { path.push("/by_$key") }
+        seen.push(parent.clone())
+        let route = base + 2 * out.relations.len()
+        let parent_path = "/$table/{id}/relationships/$key"
+        let lookup = "parent_${table}_$key"
+        let fun = "${table}_by_$key"
+        out.relations.push("{\"from\":\"${m.name}\",\"field\":\"$key\",\"to\":\"${pair[1]}\",\"has_many\":\"$path\",\"query\":\"$fun\",\"lookup\":\"$lookup\",\"belongs_to\":\"$parent_path\"}")
+        out.routes.push("        http.get_route(\"$path\"), http.get_route(\"$parent_path\"),\n")
+        out.code.push(RELATION_TEXT.replace("%FUN%", fun).replace("%MODEL%", m.name).replace("%TABLE%", table).replace("%KEY%", key).replace("%PARENT%", parent).replace("%TYPE%", pair[1]).replace("%LOOKUP%", lookup))
+        out.handlers.push("    if route == $route { return handle_$fun(req)? }\n")
+        out.handlers.push("    if route == ${route + 1} { return handle_$lookup(req)? }\n")
+        out.paths.push(PARENT_SPEC.replace("%PATH%", parent_path).replace("%LOOKUP%", lookup).replace("%PARENT%", parent))
+        out.paths.push(RELATION_SPEC.replace("%PATH%", path).replace("%FUN%", fun).replace("%TABLE%", table))
+    }
+}
+
+priv const RELATION_TEXT: str = r###"pub fn %LOOKUP%(row: %MODEL%) -> Option<%TYPE%> needs { sql.Db } fails { sql.Error } {
+    find_%PARENT%(row.r#%KEY%)?
+}
+
+pub fn %FUN%(id: i64) -> Vec<%MODEL%> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM [%TABLE%] WHERE [%KEY%] = $id ORDER BY id DESC LIMIT 100".query_as<%MODEL%>()?
+}
+
+priv fn handle_%LOOKUP%(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(raw) = req.param(0) else { return bad_id() }
+    let id = std.num.parse_i64(raw) ?? 0
+    if id <= 0 { return bad_id() }
+    let .Some(row) = find_%TABLE%(id)? else { return missing() }
+    let .Some(parent) = %LOOKUP%(row)? else { return missing() }
+    http.Response.json(200, parent)
+}
+
+priv fn handle_%FUN%(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(raw) = req.param(0) else { return bad_id() }
+    let id = std.num.parse_i64(raw) ?? 0
+    if id <= 0 { return bad_id() }
+    if find_%PARENT%(id)?.is_none() { return missing() }
+    http.Response.json(200, %FUN%(id)?)
+}
+
+"###
+
+priv const RELATION_SPEC: str = r###""%PATH%":{"get":{"operationId":"%FUN%","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Newest 100 related rows","content":{"application/json":{"schema":{"$ref":"#/paths/~1%TABLE%/get/responses/200/content/application~1json/schema"}}}},"404":{"description":"Parent missing"}}}}"###
+
+priv const PARENT_SPEC: str = r###""%PATH%":{"get":{"operationId":"%LOOKUP%","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Related parent","content":{"application/json":{"schema":{"$ref":"#/paths/~1%PARENT%/get/responses/200/content/application~1json/schema/items"}}}},"404":{"description":"Record missing"}}}}"###

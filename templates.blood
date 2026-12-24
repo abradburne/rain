@@ -35,8 +35,17 @@ priv layer RainApp: http.App needs { sql.Db } {
         if req.route_id() == 1 {
             return http.Response.text(200, contract()).with_content_type("application/json")
         }
-        dispatch(req) ?? http.Response.error_json(500, "database_error", "Query failed")
+        dispatch(req) catch {
+            sql.Error.ForeignKeyViolation => http.Response.error_json(409, "foreign_key", "Missing parent or dependent records"),
+            sql.Error.UniqueViolation => http.Response.error_json(409, "unique", "Record already exists"),
+            sql.Error.Constraint => http.Response.error_json(409, "constraint", "Constraint violation"),
+            err => database_error(err),
+        }
     }
+}
+
+priv fn database_error(_err: sql.Error) -> http.Response {
+    http.Response.error_json(500, "database_error", "Query failed")
 }
 
 pub fn main() -> u8 {
@@ -44,9 +53,15 @@ pub fn main() -> u8 {
         let args = std.os.args()
         let code: u8 = try {
             provide { sql.sqlite.Open("rain.db", .{}) } {
-                if args.len() == 1 && args[0] == "migrate" {
-                    migrate()?
-                    std.sys.Stdio.eprintln("Rain • schema ready")
+                let before = applied_count()?
+                let total = migrations().len()
+                if args.len() == 1 && (args[0] == "migrate" || args[0] == "status") {
+                    if args[0] == "migrate" { migrate()? }
+                    let current = applied_count()?
+                    std.sys.Stdio.write_out("{\"ok\":true,\"applied\":$current,\"pending\":${total - current},\"changed\":${current - before}}\n") ?? return 1u8
+                } else if before != total {
+                    std.sys.Stdio.eprintln("Pending migrations. Run rain migrate")
+                    return 1u8
                 } else {
                     provide { RainApp } {
                         std.sys.Stdio.eprintln("Rain • http://127.0.0.1:3000")
@@ -66,7 +81,7 @@ pub fn main() -> u8 {
             }
         } catch {
             err => {
-                std.sys.Stdio.eprintln("Rain • ${std.text.show(err)}")
+                std.sys.Stdio.write_out("{\"ok\":false,\"error\":${std.json.encode(std.text.show(err))}}\n") ?? return 1u8
                 1u8
             }
         }
@@ -86,22 +101,22 @@ pub struct Draft%MODEL% {
 
 // Domain operations have no HTTP dependency.
 pub fn list_%TABLE%() -> Vec<%MODEL%> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT * FROM %TABLE% ORDER BY id LIMIT 100".query_as<%MODEL%>()?
+    sql"SELECT * FROM [%TABLE%] ORDER BY id LIMIT 100".query_as<%MODEL%>()?
 }
 
 pub fn find_%TABLE%(id: i64) -> Option<%MODEL%> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT * FROM %TABLE% WHERE id = $id".query_opt<%MODEL%>()?
+    sql"SELECT * FROM [%TABLE%] WHERE id = $id".query_opt<%MODEL%>()?
 }
 
 pub fn save_%TABLE%(id: Option<i64>, input: Draft%MODEL%) -> Option<%MODEL%> needs { sql.Db } fails { sql.Error } {
 %BIND%    if id is .Some(key) {
-        return sql"UPDATE %TABLE% SET %SET% WHERE id = $key RETURNING *".returning_opt<%MODEL%>()?
+        return sql"UPDATE [%TABLE%] SET %SET% WHERE id = $key RETURNING *".returning_opt<%MODEL%>()?
     }
-    .Some(sql"INSERT INTO %TABLE%(%COLS%) VALUES(%VALUES%) RETURNING *".returning_one<%MODEL%>()?)
+    .Some(sql"INSERT INTO [%TABLE%](%COLS%) VALUES(%VALUES%) RETURNING *".returning_one<%MODEL%>()?)
 }
 
 pub fn delete_%TABLE%(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"DELETE FROM %TABLE% WHERE id = $id".exec()? > 0
+    sql"DELETE FROM [%TABLE%] WHERE id = $id".exec()? > 0
 }
 
 priv fn handle_%TABLE%(req: http.Request, action: u32) -> http.Response
@@ -135,7 +150,7 @@ test "%MODEL% resource lifecycle" {
         migrate()?
         let router = http.Router.compile(endpoints().view_of())?
         provide { RainApp } {
-            let body = r#"%EXAMPLE%"#
+%SEED%            let body = r#"%EXAMPLE%"#
             assert request(router, "POST", "/%TABLE%", "{}").contains(" 400 ")
             assert request(router, "POST", "/%TABLE%", body).contains(" 201 ")
             assert request(router, "GET", "/%TABLE%", "").contains(r#""id":1"#)
@@ -176,19 +191,21 @@ test "contract is available offline" {
 }
 "####
 
-priv const SPEC_TEXT: str = r####""/%TABLE%":{"get":{"operationId":"list%MODEL%","responses":{"200":{"description":"First 100 by id","content":{"application/json":{"schema":{"type":"array","items":%ROW%}}}}}},"post":{"operationId":"create%MODEL%","requestBody":%BODY%,"responses":{"201":%OK%,"400":{"description":"Invalid input"}}}},"/%TABLE%/{id}":{"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"integer","minimum":1}}],"get":{"operationId":"get%MODEL%","responses":{"200":%OK%,"404":{"description":"Missing"}}},"put":{"operationId":"replace%MODEL%","requestBody":%BODY%,"responses":{"200":%OK%,"400":{"description":"Invalid input"},"404":{"description":"Missing"}}},"delete":{"operationId":"delete%MODEL%","responses":{"204":{"description":"Deleted"},"404":{"description":"Missing"}}}}"####
+priv const SPEC_TEXT: str = r####""/%TABLE%":{"get":{"operationId":"list%MODEL%","responses":{"200":{"description":"First 100 by id","content":{"application/json":{"schema":{"type":"array","items":%ROW%}}}}}},"post":{"operationId":"create%MODEL%","requestBody":%BODY%,"responses":{"201":%OK%,"409":{"description":"Constraint conflict"},"400":{"description":"Invalid input"}}}},"/%TABLE%/{id}":{"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"integer","minimum":1}}],"get":{"operationId":"get%MODEL%","responses":{"200":%OK%,"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"put":{"operationId":"replace%MODEL%","requestBody":%BODY%,"responses":{"200":%OK%,"400":{"description":"Invalid input"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"delete":{"operationId":"delete%MODEL%","responses":{"204":{"description":"Deleted"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}}}"####
 
-priv const GUIDE_TEXT: str = r####"# Rain 0.1.0 • Blood 0.0.22
+priv const GUIDE_TEXT: str = r####"# Rain 0.2.0 • Blood 0.0.22
 
 Run `rain help` for JSON discovery. Run `rain inspect` before edits and `rain routes` for the OpenAPI document. Use the local rain skill under .agents/skills/rain.
 
 1. Preview with `rain generate model Restaurant name:string seats:integer open:boolean --dry-run`.
 2. Remove --dry-run to write rain_generated.blood atomically. Repeat identical commands safely. Model names are singular PascalCase. URLs use the lowercase name plus s. All fields are required. PUT replaces a whole draft.
-3. Run `rain test --json` for isolated in-memory HTTP tests. Run `rain migrate` to create missing tables in rain.db and `rain serve` for localhost port 3000. First run resolves dependencies with Blood.
+3. Run `rain test --json` for isolated in-memory HTTP tests. Run `rain migrate` to apply pending versions to rain.db and `rain serve` for localhost port 3000. First run resolves dependencies with Blood.
 4. Edit main.blood or add your own Blood files in namespace app. Call list_restaurants, find_restaurants, save_restaurants and delete_restaurants from domain code. Keep custom logic outside rain_generated.blood. Commit package.lock.
-5. No schema alterations, authentication or public deployments in this version. Never delete a database to resolve drift.
+5. Inspect `rain plan` (offline SQL history) and `rain status` (database counts) before `rain migrate`. Append changes with `rain generate add Restaurant seats:integer --dry-run` or `rain generate unique Restaurant name`. Added columns default to zero or empty string. Back up first. Forward only, one migrator at a time. Stop on drift.
+6. Generate parents first, then `rain generate model Review restaurant_id:Restaurant body:string`. Inspect relationships for the nested path and typed query. Foreign keys restrict deletion. Unique and reference conflicts return 409.
+7. Local development only. Chat profiles are selectable, with no authentication or private rooms. Never expose this server publicly.
 "####
 
-priv const HELP_TEXT: str = r####"{"name":"rain","version":"0.1.0","schema_version":1,"commands":{"new NAME":"create an app in a new directory","inspect":"show model schema","generate model NAME FIELD:TYPE... [--dry-run]":"add resource, SQL, routes, tests and OpenAPI","routes":"print OpenAPI 3.1","test [--json]":"exercise routes with in-memory SQLite","migrate":"create missing tables in rain.db","serve":"run on 127.0.0.1:3000"},"types":["string","integer","boolean","float"],"example":"rain generate model Restaurant name:string seats:integer --dry-run"}"####
+priv const HELP_TEXT: str = r####"{"name":"rain","version":"0.2.0","schema_version":1,"commands":{"new NAME [--chat]":"create an app or local room chat starter","plan":"ordered SQL migrations","status":"applied and pending counts","generate add MODEL FIELD:TYPE... [--dry-run]":"append scalar columns","generate unique MODEL FIELD... [--dry-run]":"append a unique index","inspect":"show model schema","generate model NAME FIELD:TYPE... [--dry-run]":"add resource, SQL, routes, tests and OpenAPI","routes":"print OpenAPI 3.1","test [--json]":"exercise routes with in-memory SQLite","migrate":"apply checksummed migrations to rain.db","serve":"run on 127.0.0.1:3000"},"types":["string","integer","boolean","float","parent_id:Parent"],"example":"rain generate model Restaurant name:string seats:integer --dry-run"}"####
 
 priv const PAGE_TEXT: str = r####"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Rain / Resources</title><style>body{margin:10vh auto;padding:0 6vw;max-width:780px;background:#0b1220;color:#ebf4ff;font:17px system-ui}header,article{display:flex;align-items:center;justify-content:space-between;gap:1em;flex-wrap:wrap;border-bottom:1px solid #293547;padding:24px 0}b{font-size:25px}i,a{color:#72dbfb}a{text-underline-offset:5px}h1{font-size:clamp(46px,8vw,78px);letter-spacing:-.06em;margin:1em 0 .2em}code,p{color:#abbdd4;line-height:1.7;overflow-wrap:anywhere}code{font-size:14px}</style><header><b><i>///</i> Rain</b><a href="/openapi.json">OpenAPI ↗</a></header><h1>Resources</h1><p>Local development · SQLite</p>%LINKS%</html>"####

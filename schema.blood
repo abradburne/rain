@@ -1,0 +1,134 @@
+namespace rain
+
+@derive(std.Json)
+priv struct Step {
+    version: u64,
+    name: str,
+    up: str,
+}
+
+priv fn table_for(name: str) -> str { "${std.text.lower(name)}s" }
+
+priv fn reference(kind: str) -> bool {
+    !kind.is_empty() && std.text.is_ascii_upper(kind.byte(0))
+}
+
+priv fn column(field: str, adding: bool) -> str {
+    let parts = field.split(":")
+    let n = parts[0].clone()
+    let t = parts[1].clone()
+    let db = match t { "string" => "TEXT", "float" => "REAL", _ => "INTEGER" }
+    let col = "[$n] $db NOT NULL"
+    if reference(t) { col.push(" REFERENCES [${table_for(t)}](id) ON DELETE RESTRICT") }
+    if adding { col.push(if t == "string" { " DEFAULT ''" } else { " DEFAULT 0" }) }
+    col
+}
+
+priv fn step(m: Model, version: u64) -> Step {
+    let table = table_for(m.name)
+    let cols: Vec<str> = []
+    let sql = ""
+    if m.op == "unique" {
+        for f in m.fields { cols.push("[$f]") }
+        sql.push("CREATE UNIQUE INDEX [rain_unique_$version] ON [$table] (${std.text.join(cols, ", ")})")
+    } else if m.op == "add" {
+        for f in m.fields { cols.push("ALTER TABLE [$table] ADD COLUMN ${column(f, true)}") }
+        sql.push(std.text.join(cols, "; "))
+    } else {
+        for f in m.fields { cols.push(column(f, false)) }
+        sql.push("CREATE TABLE [$table] (id INTEGER PRIMARY KEY AUTOINCREMENT, ${std.text.join(cols, ", ")})")
+        for f in m.fields {
+            let p = f.split(":")
+            if reference(p[1]) {
+                sql.push("; CREATE INDEX [rain_${version}_${p[0]}] ON [$table] ([${p[0]}])")
+            }
+        }
+    }
+    Step { version, name: "${m.op}_$table", up: move sql }
+}
+
+priv fn plan(history: Vec<Model>) -> Vec<Step> {
+    let steps: Vec<Step> = []
+    for i in 0..history.len() { steps.push(step(history[i], i + 1)) }
+    steps
+}
+
+// Replay the append-only log. New columns never change earlier SQL.
+priv fn project(history: Vec<Model>) -> Option<Vec<Model>> {
+    let models: Vec<Model> = []
+    for change in history {
+        let idx = models.len()
+        for i in 0..models.len() {
+            if table_for(models[i].name) == table_for(change.name) { idx = i }
+        }
+        if change.op == "create" {
+            if idx != models.len() || !valid(change) { return .None }
+            for field in change.fields {
+                let parts = field.split(":")
+                if reference(parts[1]) {
+                    let found = false
+                    for parent in models { if parent.name == parts[1] { found = true } }
+                    if !found || !parts[0].ends_with("_id") { return .None }
+                }
+            }
+            models.push(change.clone())
+        } else {
+            if idx == models.len() || models[idx].name != change.name || change.fields.is_empty() { return .None }
+            if change.op == "add" {
+                let updated = models[idx].clone()
+                for f in change.fields {
+                    let parts = f.split(":")
+                    if parts.len() != 2 || reference(parts[1]) { return .None }
+                    updated.fields.push(f.clone())
+                }
+                if !valid(updated) { return .None }
+                let _ = models.replace(idx, move updated) ?? return .None
+            } else if change.op == "unique" {
+                let keys: Vec<str> = []
+                for col in change.fields {
+                    let found = false
+                    for f in models[idx].fields { if f.split(":")[0] == col { found = true } }
+                    if !found || keys.contains(col) { return .None }
+                    keys.push(col.clone())
+                }
+            } else { return .None }
+        }
+    }
+    .Some(move models)
+}
+
+priv fn migration_source(history: Vec<Model>) -> str {
+    let code = "priv fn migrations() -> Vec<sql.Migration> {\n    [\n"
+    for s in plan(history) {
+        code.push("        sql.Migration { version: ${s.version}, name: \"${s.name}\", up: \"${s.up}\" },\n")
+    }
+    code.push("    ]\n}\n\n")
+    code.push(MIGRATION_TEXT)
+    code
+}
+
+priv const MIGRATION_TEXT: str = r###"@derive(sql.Row)
+priv struct RainVersion {
+    version: i64,
+    name: str,
+    checksum: str,
+}
+
+priv fn applied_count() -> u64 needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_migrations'".scalar<i64>()? == 0 { return 0 }
+    let rows = sql"SELECT version, name, checksum FROM schema_migrations ORDER BY version".query_as<RainVersion>()?
+    let steps = migrations()
+    for i in 0..rows.len() {
+        if i >= steps.len() || rows[i].version != steps[i].version || rows[i].name != steps[i].name || rows[i].checksum != sql.Migration.checksum(steps[i].up) {
+            fail sql.Error.MigrationMismatch { version: rows[i].version }
+        }
+    }
+    rows.len()
+}
+
+priv fn migrate() needs { sql.Db } fails { sql.Error } {
+    let _ = applied_count()?
+    let _ = sql.migrate(migrations())?
+}
+
+"###

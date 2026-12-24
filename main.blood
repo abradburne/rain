@@ -12,12 +12,19 @@ priv fn reject(message: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoErr
     1
 }
 
-priv fn create(name: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn create(name: str, chat: bool = false) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     if !valid_name(name) || std.sys.Fs.exists(name)? { return reject("Use a new app directory with a simple identifier")? }
     std.sys.Fs.make_dir_all("$name/.agents/skills/rain")?
     std.sys.write_text("$name/package.blood", MANIFEST_TEXT.replace("APPNAME", name))?
-    std.sys.write_text("$name/main.blood", MAIN_TEXT)?
-    std.sys.write_text("$name/$FILE", generate([]))?
+    let history: Vec<Model> = []
+    if chat {
+        history = chat_history()
+        std.sys.write_text("$name/chat.blood", CHAT_TEXT)?
+        std.sys.write_text("$name/main.blood", MAIN_TEXT.replace("index_page()", "chat_page()"))?
+    } else {
+        std.sys.write_text("$name/main.blood", MAIN_TEXT)?
+    }
+    std.sys.write_text("$name/$FILE", generate(history))?
     std.sys.write_text("$name/.gitignore", ".blood/\nrain.db*\n")?
     std.sys.write_text("$name/AGENTS.md", GUIDE_TEXT)?
     std.sys.write_text("$name/CLAUDE.md", "@AGENTS.md\n")?
@@ -39,20 +46,23 @@ priv fn run_blood(args: Vec<str>) -> u8 needs { std.sys.Process } fails { std.sy
 
 priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
     if args.is_empty() || args[0] == "help" || args[0] == "--help" { return emit(HELP_TEXT)? }
+    if args[0] == "new" && args.len() == 3 && args[2] == "--chat" { return create(args[1], true)? }
     if args[0] == "new" && args.len() == 2 { return create(args[1])? }
     if !std.sys.Fs.exists(FILE)? { return reject("Run from a Rain app root. See rain help")? }
     let old = std.sys.Fs.read_text(FILE)?
+    if !old.starts_with("// rain 0.2.0 ") { return reject("Expected Rain 0.2.0. Preserve this app and database. Generate a new app in a separate directory")? }
     let header = std.text.split_once(old, "\n") ?? return reject("Invalid generated header")?
-    let models = std.json.decode<Vec<Model>>(header.before.replace("// rain 0.1.0 ", "")) ?? return reject("Invalid model metadata")?
-    for m in models {
-        if !valid(m) { return reject("Invalid model metadata")? }
-    }
-    if generate(models) != old { return reject("Generated code differs. Review and restore rain_generated.blood before continuing")? }
+    let history = std.json.decode<Vec<Model>>(header.before.replace("// rain 0.2.0 ", "")) ?? return reject("Invalid model metadata")?
+    let .Some(models) = project(history) else { return reject("Invalid migration history")? }
+    if generate(history) != old { return reject("Generated code differs. Review and restore rain_generated.blood before continuing")? }
     let json_test = args.len() == 2 && args[0] == "test" && args[1] == "--json"
     if args.len() == 1 || json_test {
-        if args[0] == "inspect" { return emit("{\"version\":\"0.1.0\",\"models\":${std.json.encode(models)}}")? }
+        if args[0] == "plan" { return emit(std.json.encode(plan(history)))? }
+        if args[0] == "inspect" {
+            let links = std.text.join(render(models).relations, ",")
+            return emit("{\"version\":\"0.2.0\",\"models\":${std.json.encode(models)},\"relationships\":[$links],\"version_count\":${history.len()}}")? }
         if args[0] == "routes" { return emit(openapi(render(models)))? }
-        if args[0] == "serve" || args[0] == "migrate" || args[0] == "test" {
+        if args[0] == "serve" || args[0] == "status" || args[0] == "migrate" || args[0] == "test" {
             if !std.sys.Fs.exists("package.lock")? {
                 let rc = run_blood(["pkg", "lock"])?
                 if rc != 0 { return reject("Dependency resolution failed. Run blood pkg lock for details")? }
@@ -62,28 +72,36 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
             return run_blood(["run", "--dev", "--", args[0].clone()])?
         }
     }
-    if args.len() < 4 || args[0] != "generate" || args[1] != "model" { return reject("Invalid command. See rain help")? }
+    if args.len() < 4 || args[0] != "generate"  { return reject("Invalid command. See rain help")? }
     let dry = args[args.len() - 1] == "--dry-run"
     let end = if dry { args.len() - 1 } else { args.len() }
-    let m = Model { name: args[2].clone(), fields: args.slice(3, end) }
-    if !valid(m) { return reject("Expected PascalCase model and distinct lowercase name:type fields. id is reserved. See rain help")? }
-    for existing in models {
-        if std.text.lower(existing.name) == std.text.lower(m.name) {
-            if std.json.encode(existing) == std.json.encode(m) { return emit(r#"{"ok":true,"changed":false}"#)? }
-            return reject("Model already exists with a different definition")?
-        }
+    let op = match args[1] {
+        "model" => "create",
+        "add" => "add",
+        "unique" => "unique",
+        _ => return reject("Choose model, add or unique. See rain help")?,
     }
-    let table = "${std.text.lower(m.name)}s"
+    let m = Model { op, name: args[2].clone(), fields: args.slice(3, end) }
     let info = std.json.encode(m)
-    if dry {
-        let preview = Output {}
-        render_model(mut preview, m, 2 + 5 * models.len())
-        let plan = std.json.encode(preview.ddl.trim())
-        return emit("{\"ok\":true,\"dry_run\":true,\"model\":$info,\"file\":\"$FILE\",\"migration\":$plan,\"contract\":${openapi(preview)}}")?
+    for existing in history {
+        if std.json.encode(existing) == info { return emit(r#"{"ok":true,"changed":false}"#)? }
     }
-    models.push(move m)
-    std.sys.Fs.write_atomic(FILE, std.bytes.of_str(generate(models)))?
-    emit("{\"ok\":true,\"dry_run\":$dry,\"model\":$info,\"file\":\"$FILE\",\"path\":\"/$table\",\"next\":\"rain test\"}")?
+    let next = step_if_valid(history, m) ?? return reject("Invalid change. Check duplicate fields, existing models, parent names and _id suffixes. See rain help")?
+    history.push(move m)
+    let after = project(history) ?? return reject("Invalid schema")?
+    if dry {
+        let preview = render(after)
+        return emit("{\"ok\":true,\"dry_run\":true,\"change\":$info,\"file\":\"$FILE\",\"migration\":${std.json.encode(next)},\"contract\":${openapi(preview)}}")?
+    }
+    std.sys.Fs.write_atomic(FILE, std.bytes.of_str(generate(history)))?
+    emit("{\"ok\":true,\"changed\":true,\"migration\":${std.json.encode(next)},\"file\":\"$FILE\",\"next\":\"rain test --json\"}")?
+}
+
+priv fn step_if_valid(history: Vec<Model>, m: Model) -> Option<Step> {
+    let proposed = history.clone()
+    proposed.push(m.clone())
+    if project(proposed).is_none() { return .None }
+    .Some(step(m, proposed.len()))
 }
 
 pub fn main() -> u8 {
@@ -94,4 +112,3 @@ pub fn main() -> u8 {
         }
     }
 }
-
