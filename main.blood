@@ -17,8 +17,11 @@ priv fn create(name: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.
     std.sys.Fs.make_dir_all("$name/.agents/skills/rain")?
     std.sys.write_text("$name/package.blood", MANIFEST_TEXT.replace("APPNAME", name))?
     std.sys.write_text("$name/main.blood", MAIN_TEXT)?
+    std.sys.write_text("$name/rain_jobs.blood", JOBS_TEXT)?
+    std.sys.write_text("$name/jobs.blood", WORKERS_TEXT)?
+    std.sys.write_text("$name/models.blood", RULES_TEXT)?
     std.sys.write_text("$name/$FILE", generate([]))?
-    std.sys.write_text("$name/.gitignore", ".blood/\nrain.db*\n")?
+    std.sys.write_text("$name/.gitignore", ".blood/\nrain.db*\nrain-app\n")?
     std.sys.write_text("$name/AGENTS.md", GUIDE_TEXT)?
     std.sys.write_text("$name/CLAUDE.md", "@AGENTS.md\n")?
     std.sys.write_text("$name/.agents/skills/rain/SKILL.md", "---\nname: rain\ndescription: Generate, inspect and test Rain models and HTTP routes.\n---\n\n$GUIDE_TEXT")?
@@ -29,7 +32,7 @@ priv fn run_blood(args: Vec<str>) -> u8 needs { std.sys.Process } fails { std.sy
     let argv: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str("blood"))]
     for arg in args { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(arg))) }
     // Keep the first test report parseable when Blood creates package.lock.
-    let stream: std.sys.Stream = if args[0] == "pkg" { .Null } else { .Inherit }
+    let stream: std.sys.Stream = if args[0] == "pkg" || args[0] == "build" { .Null } else { .Inherit }
     let status = std.sys.run_raw_inherit(std.sys.RawCommand.new(move argv), std.sys.SpawnOptions {
         stdin: .Null, stdout: move stream, stderr: .Inherit, own_group: false, reset_sigpipe: false,
     })?
@@ -46,6 +49,8 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
     let header = std.text.split_once(old, "\n") ?? return reject("Invalid generated header")?
     let history = std.json.decode<Vec<Model>>(header.before.replace("// rain 0.2.0 ", "")) ?? return reject("Invalid model metadata")?
     let .Some(models) = project(history) else { return reject("Invalid migration history")? }
+    if args[0] == "jobs" && args.len() == 2 && args[1] == "--source" { std.sys.Stdio.write_out(JOBS_TEXT)?; return 0 }
+    if args[0] == "models" && args.len() == 2 && args[1] == "--source" { std.sys.Stdio.write_out(generate(history))?; return 0 }
     if generate(history) != old { return reject("Generated code differs. Review and restore rain_generated.blood before continuing")? }
     if args[0] == "web" && args.len() == 2 && args[1] == "--source" {
         std.sys.Stdio.write_out(WEB_RUNTIME_TEXT)?
@@ -61,13 +66,28 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
         let .Some(out) = bindings(spec,enabled) else { return reject("Invalid Rain contract. Check paths, methods and unique operationIds")? }
         return write_client(out.client,args.len() == 2,false,out.count)?
     }
+    if args[0] == "jobs" || (args.len() == 1 && (args[0] == "dev" || args[0] == "build")) {
+        if !enabled && args[0] == "dev" { return reject("Install rain web before starting dev")? }
+        if enabled && views(false,true)? != 0 { return 1 }
+        if !std.sys.Fs.exists("package.lock")? && run_blood(["pkg","lock"])? != 0 { return reject("Dependency resolution failed")? }
+        if args[0] == "build" {
+            let status = run_blood(["build","-o","rain-app"])?
+            if status != 0 { return status }
+            return emit(r#"{"ok":true,"binary":"rain-app"}"#)?
+        }
+        let run: Vec<str> = ["run","--dev","--"]
+        for a in args { run.push(a.clone()) }
+        return run_blood(run)?
+    }
     let json_test = args.len() == 2 && args[0] == "test" && args[1] == "--json"
     if args.len() == 1 || json_test {
         if args[0] == "plan" { return emit(std.json.encode(plan(history)))? }
         if args[0] == "inspect" {
             let web = if enabled { WEB_INFO_TEXT } else { "null" }
+            let data = r#"{"query":"ModelQuery","methods":["eq_FIELD","gt_NUMBER","lt_NUMBER","order_FIELD","page","all","first","count"],"validation":"models.blood","transaction":"sql.tx_write + sql.InTx","batch":400}"#
+            let jobs = r#"{"runtime":"rain_jobs.blood","registry":"jobs.blood","commands":["status","health","list","schedules","tick","run","worker","cancel","retry"],"lease_seconds":60,"clock":"unix seconds","dev":"rain dev","release":"rain build"}"#
             let links = std.text.join(render(models).relations, ",")
-            return emit("{\"version\":\"0.2.0\",\"web\":$web,\"models\":${std.json.encode(models)},\"relationships\":[$links],\"version_count\":${history.len()}}")? }
+            return emit("{\"version\":\"0.2.0\",\"web\":$web,\"orm\":$data,\"jobs\":$jobs,\"models\":${std.json.encode(models)},\"relationships\":[$links],\"version_count\":${history.len()}}")? }
         if args[0] == "routes" {
             if enabled {
                 let spec = std.sys.Fs.read_text("web.json")?

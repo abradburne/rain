@@ -16,8 +16,8 @@ priv fn valid_name(s: str) -> bool {
 }
 
 priv fn valid(m: Model) -> bool {
-    if !valid_name(m.name) || !std.text.is_ascii_upper(m.name.byte(0)) || m.fields.is_empty() || m.fields.len() > 32 { return false }
-    let reserved: Vec<str> = ["RainApp", "RainVersion", "Option", "Vec", "Result", "Map", "Set", "Self", "Some", "None"]
+    if m.name.ends_with("Query") || !valid_name(m.name) || !std.text.is_ascii_upper(m.name.byte(0)) || m.fields.is_empty() || m.fields.len() > 32 { return false }
+    let reserved: Vec<str> = ["Change", "Job", "JobSpec", "Schedule", "Validation", "FieldError", "InvalidFields", "RainApp", "RainVersion", "Option", "Vec", "Result", "Map", "Set", "Self", "Some", "None"]
     if reserved.contains(m.name) || m.name.starts_with("Draft") || m.name.contains("_") { return false }
     let seen: Vec<str> = ["id"]
     let types: Vec<str> = ["integer", "string", "boolean", "float"]
@@ -121,6 +121,7 @@ priv fn generate(history: Vec<Model>) -> str {
     let page = PAGE_TEXT.replace("%LINKS%", links)
     code.push("priv fn index_page() -> str { r##\"$page\"## }\n")
     code.push("priv fn contract() -> str { r##\"${openapi(out)}\"## }\n\n")
+    code.push(orm_source(models))
     code.push(out.code)
     code.push(HELPERS_TEXT)
     code
@@ -142,7 +143,7 @@ priv fn relate(mut out: Output, m: Model, base: u64) {
         let parent_path = "/$table/{id}/relationships/$key"
         let lookup = "parent_${table}_$key"
         let fun = "${table}_by_$key"
-        out.relations.push("{\"from\":\"${m.name}\",\"field\":\"$key\",\"to\":\"${pair[1]}\",\"has_many\":\"$path\",\"query\":\"$fun\",\"lookup\":\"$lookup\",\"belongs_to\":\"$parent_path\"}")
+        out.relations.push("{\"from\":\"${m.name}\",\"field\":\"$key\",\"to\":\"${pair[1]}\",\"has_many\":\"$path\",\"query\":\"$fun\",\"lookup\":\"$lookup\",\"preload_parent\":\"preload_${table}_$key\",\"preload_children\":\"preload_${table}_by_$key\",\"belongs_to\":\"$parent_path\"}")
         out.routes.push("        http.get_route(\"$path\"), http.get_route(\"$parent_path\"),\n")
         out.code.push(RELATION_TEXT.replace("%FUN%", fun).replace("%MODEL%", m.name).replace("%TABLE%", table).replace("%KEY%", key).replace("%PARENT%", parent).replace("%TYPE%", pair[1]).replace("%LOOKUP%", lookup))
         out.handlers.push("    if route == $route { return handle_$fun(req)? }\n")

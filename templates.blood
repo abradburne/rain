@@ -51,8 +51,21 @@ priv fn database_error(_err: sql.Error) -> http.Response {
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
+        let env = std.sys.Env.var("RAIN_ENV") ?? "development"
+        let production = env == "production"
+        let dev = args.len() == 1 && args[0] == "dev"
+        let path = std.sys.Env.var("RAIN_DB") ?? "rain.db"
+        if (env != "development" && !production) || path.is_empty() || (production && (dev || !path.starts_with("/"))) {
+            std.sys.Stdio.eprintln("Set RAIN_ENV to development or production. Production requires an absolute RAIN_DB and separate serve and jobs worker processes.")
+            return 1u8
+        }
+        if !args.is_empty() && args[0] != "jobs" && (args.len() != 1 || (args[0] != "serve" && args[0] != "dev" && args[0] != "migrate" && args[0] != "status")) {
+            std.sys.Stdio.eprintln("Expected dev, serve, status, migrate or jobs")
+            return 1u8
+        }
         let code: u8 = try {
-            provide { sql.sqlite.Open("rain.db", .{}) } {
+            provide { sql.sqlite.Open(path, .{}) } {
+                if dev { migrate()? }
                 let before = applied_count()?
                 let total = migrations().len()
                 if args.len() == 1 && (args[0] == "migrate" || args[0] == "status") {
@@ -62,9 +75,15 @@ pub fn main() -> u8 {
                 } else if before != total {
                     std.sys.Stdio.eprintln("Pending migrations. Run rain migrate")
                     return 1u8
+                } else if !args.is_empty() && args[0] == "jobs" {
+                    return jobs_command(args)?
                 } else {
                     provide { RainApp } {
                         std.sys.Stdio.eprintln("Rain • http://127.0.0.1:3000")
+                        if production {
+                            std.sys.Stdio.eprintln("Plain CRUD has no access policy. Install rain web for production.")
+                            return 1u8
+                        }
                         http.serve(3000) catch {
                             std.sys.IoError { .. } => {
                                 std.sys.Stdio.eprintln("Rain • Cannot serve on 127.0.0.1:3000")
@@ -109,6 +128,7 @@ pub fn find_%TABLE%(id: i64) -> Option<%MODEL%> needs { sql.Db } fails { sql.Err
 }
 
 pub fn save_%TABLE%(id: Option<i64>, input: Draft%MODEL%) -> Option<%MODEL%> needs { sql.Db } fails { sql.Error } {
+    if !input.validate().errors.is_empty() { fail sql.Error.Constraint }
 %BIND%    if id is .Some(key) {
         return sql"UPDATE [%TABLE%] SET %SET% WHERE id = $key RETURNING *".returning_opt<%MODEL%>()?
     }
@@ -139,6 +159,8 @@ priv fn handle_%TABLE%(req: http.Request, action: u32) -> http.Response
     }
     let input = std.json.decode_bytes<Draft%MODEL%>(req.body_bytes())
         ?? return http.Response.error_json(400, "invalid_body", "Expected %FORMAT%")
+    let errors = input.validate()
+    if !errors.errors.is_empty() { return errors.response() }
     let key: Option<i64> = if action == 1 { .None } else { .Some(id) }
     let .Some(saved) = save_%TABLE%(key, input)? else { return missing() }
     http.Response.json(if action == 1 { 201 } else { 200 }, saved)
@@ -211,9 +233,12 @@ Run `rain help` for JSON discovery. Run `rain inspect` before edits and `rain ro
 12. JSON writes require a GET /auth/csrf token in X-CSRF-Token. The generated api and as_user handle it. Use web_before and web_after for middleware and Validation for field errors. Database sessions are default. Cookie mode requires RAIN_SESSION_STORE=cookie and a dedicated RAIN_SESSION_KEY (32 random bytes, hex). Never print secrets.
 13. Each view returns Markup. Compose {+slot} with other compiled views. Use {@text} for untrusted text. rain views --check returns typed signatures and a version. Edit layout.rain for the shell. Keep rain-page and rain-flash IDs and the runtime slot.
 14. Use render_page for documents and X-Inertia visits. Pass only public props. Use fragment_response for HX-Request. Check session and policy before all variants. Use Rain.visit, Rain.fragment, Rain.page and data-rain-form. Native URL-encoded forms need a csrf_field in the _csrf body field. Use set_flash(flash_key(req),message) before a 303 redirect.
-15. Local development only. Never expose this server publicly.
+15. Use rain dev after rain web for migrations, HTTP and inline jobs. Use rain serve alone for controlled testing. Keep plain CRUD private.
+16. Use ModelQuery with typed eq_FIELD, order_FIELD, page and all. Check rain inspect for relationships. Preload before iterating. Edit validate_model in models.blood. Wrap writes and enqueue in sql.tx_write with sql.InTx.
+17. Edit schedules and perform_job in jobs.blood. Keep handlers short and idempotent. Pass IDs only. Inspect rain jobs schedules, status and list before a manual tick, run, retry or cancel.
+18. Run rain build for one rain-app executable. Set RAIN_ENV=production, absolute RAIN_DB and HTTPS RAIN_ORIGIN. Back up SQLite, run ./rain-app migrate once, supervise ./rain-app serve and ./rain-app jobs worker separately behind a local TLS proxy. Check ./rain-app jobs health per queue. See Rain OPERATIONS.md before deployment.
 "####
 
-priv const HELP_TEXT: str = r####"{"name":"rain","version":"0.2.0","schema_version":1,"commands":{"new NAME":"create a local app","client [--check]":"generate or verify rain_client.ts from the public contract","web --source":"emit the current runtime for review and diff","web":"install sessions, CSRF, validation, middleware, typed routes, client, sockets and views","views [--check]":"compile or verify layouts, components and client, emit signatures and version","plan":"ordered SQL migrations","status":"applied and pending counts","generate add MODEL FIELD:TYPE... [--dry-run]":"append scalar columns","generate unique MODEL FIELD... [--dry-run]":"append a unique index","inspect":"show model schema","generate model NAME FIELD:TYPE... [--dry-run]":"add resource, SQL, routes, tests and OpenAPI","routes":"print OpenAPI 3.1","test [--json]":"exercise routes with in-memory SQLite","migrate":"apply checksummed migrations to rain.db","serve":"run on 127.0.0.1:3000"},"types":["string","integer","boolean","float","parent_id:Parent"],"example":"rain generate model Restaurant name:string seats:integer --dry-run"}"####
+priv const HELP_TEXT: str = r####"{"name":"rain","version":"0.2.0","schema_version":1,"commands":{"dev":"migrate and run the web app with local jobs","build":"compile a release rain-app binary","jobs [status|health|list|schedules|tick|run|worker] [QUEUE]":"inspect, schedule or process durable jobs","jobs retry|cancel ID":"recover or cancel a job","jobs --source":"print the queue runtime","models --source":"rebuild model source from its migration header for review","new NAME":"create a local app","client [--check]":"generate or verify rain_client.ts from the public contract","web --source":"emit the current runtime for review and diff","web":"install sessions, CSRF, validation, middleware, typed routes, client, sockets and views","views [--check]":"compile or verify layouts, components and client, emit signatures and version","plan":"ordered SQL migrations","status":"applied and pending counts","generate add MODEL FIELD:TYPE... [--dry-run]":"append scalar columns","generate unique MODEL FIELD... [--dry-run]":"append a unique index","inspect":"show model schema","generate model NAME FIELD:TYPE... [--dry-run]":"add resource, SQL, routes, tests and OpenAPI","routes":"print OpenAPI 3.1","test [--json]":"exercise routes with in-memory SQLite","migrate":"apply checksummed migrations to rain.db","serve":"run on 127.0.0.1:3000"},"types":["string","integer","boolean","float","parent_id:Parent"],"example":"rain generate model Restaurant name:string seats:integer --dry-run"}"####
 
 priv const PAGE_TEXT: str = r####"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Rain / Resources</title><style>body{margin:10vh auto;padding:0 6vw;max-width:780px;background:#0b1220;color:#ebf4ff;font:17px system-ui}header,article{display:flex;align-items:center;justify-content:space-between;gap:1em;flex-wrap:wrap;border-bottom:1px solid #293547;padding:24px 0}b{font-size:25px}i,a{color:#72dbfb}a{text-underline-offset:5px}h1{font-size:clamp(46px,8vw,78px);letter-spacing:-.06em;margin:1em 0 .2em}code,p{color:#abbdd4;line-height:1.7;overflow-wrap:anywhere}code{font-size:14px}</style><header><b><i>///</i> Rain</b><a href="/openapi.json">OpenAPI ↗</a></header><h1>Resources</h1><p>Local development · SQLite</p>%LINKS%</html>"####

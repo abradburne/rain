@@ -129,6 +129,7 @@ priv fn applied_count() -> u64 needs { sql.Db } fails { sql.Error } {
 priv fn migrate() needs { sql.Db } fails { sql.Error } {
     let _ = applied_count()?
     let _ = sql.migrate(migrations())?
+    job_schema()?
 }
 
 "###

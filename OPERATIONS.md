@@ -1,0 +1,75 @@
+# Operating Rain 0.2
+
+## Development
+
+Run these from a generated web project. Back up existing data first.
+
+```sh
+rain inspect
+rain test --json
+rain dev
+```
+
+`rain dev` applies migrations, serves http://127.0.0.1:3000 and processes up to eight jobs per tick on the web loop. Both schedules and retries use the same SQLite tables as release workers. Restart after changing Blood code. For deliberate stepping, run `rain migrate` and `rain serve` instead. In another terminal use `rain jobs schedules`, `rain jobs tick`, `rain jobs list` and `rain jobs run`. The last command claims at most one due job. Check the returned ID (zero means idle) and completed flag.
+
+## Build and release on one host
+
+Build on the target platform. Review the app's permissions, registration policy, dependency versions and secrets first. Plain generated CRUD has no authentication and refuses production serving. Install the web layer before customizing main.blood.
+
+```sh
+rain views --check
+rain client --check
+rain test --json
+blood check
+rain build
+```
+
+Ship the resulting rain-app binary. Use a dedicated unprivileged user and a persistent private directory on local disk, writable by both processes. Keep database sidecars together. Supply the same environment to all commands through the supervisor.
+
+```sh
+export RAIN_ENV=production
+export RAIN_DB=/var/lib/chat/rain.db
+export RAIN_ORIGIN=https://chat.example.org
+umask 077
+./rain-app status
+./rain-app migrate
+./rain-app status
+```
+
+Before an upgrade, stop traffic and workers, save the previous binary and make a SQLite backup, e.g. `sqlite3 "$RAIN_DB" ".backup '/secure/backup/pre-release.db'"` with a fresh private destination. Verify the backup with `PRAGMA integrity_check`. Run one migrator even if pending is zero, since infrastructure tables are provisioned separately. Do not start services on errors. Migrations are forward only. For rollback, stop both services, preserve the failed database, restore the backup to a fresh path and use the previous binary. Restoring loses writes since the backup.
+
+Supervise two independent foreground commands with restart on failure, the same environment and separate logs.
+
+```sh
+./rain-app serve
+./rain-app jobs worker
+```
+
+The worker handles all queues by default. Alternatively start one process per queue with `jobs worker QUEUE`. Cover every scheduled queue. SQLite serializes writers. Keep a single web process because socket subscriptions are in memory. There is no cluster coordination or shared socket hub.
+
+Terminate TLS at a local proxy. Preserve Host, Origin and WebSocket upgrades and expose only the HTTPS endpoint. Use an exact origin without a trailing slash. A minimal Caddyfile for the example is
+
+```caddyfile
+chat.example.org {
+    reverse_proxy 127.0.0.1:3000
+}
+```
+
+Production rejects dev mode and relative database paths. The web server requires an HTTPS origin and marks cookies Secure. Database sessions are the default. For cookie sessions inject RAIN_SESSION_STORE=cookie and a persistent RAIN_SESSION_KEY through a secret manager as described in the README. Do not log keys or cookies. Blood and Rain are pre-alpha and unaudited. Test behind restricted access before considering public traffic.
+
+## Monitor and recover
+
+```sh
+./rain-app jobs schedules
+./rain-app jobs health maintenance
+./rain-app jobs status
+./rain-app jobs list maintenance
+```
+
+These return JSON without job payloads or deduplication keys. Health exits nonzero without a heartbeat in 30 seconds. Check each queue separately since a global check sees any worker. A heartbeat alone cannot prove progress. Monitor oldest_due against now for waiting work, expired leases and growing discarded counts. List returns the latest 100 jobs. For a known ID, `jobs cancel ID` stops pending work or invalidates a claim before its transaction. It cannot undo a committed job. Fix the cause before `jobs retry ID` on cancelled, discarded or retryable work.
+
+## Handler contract
+
+Edit jobs.blood. Use distinct schedule names and positive intervals in Unix seconds. Each schedule fires on its first observed interval and coalesces missed intervals. Multiple workers coordinate through a durable tick record. Use JobSpec.run_at for a one-off future time. Calendar cron expressions and time zones are outside this version.
+
+Claims favor lower priorities (0–9), then earlier due times and IDs. A nonempty key deduplicates active work per queue and worker, retaining the original arguments. Pass IDs and reload records. The default is eight attempts with exponential delay and a small ID-based spread. Abandoned claims expire after 60 seconds. A newer attempt invalidates the previous claim. Keep handlers short and idempotent. Rain runs handler database changes and completion under the same writer lock. Failures roll back changes before recording a retry or discard. Avoid network calls and long computations inside this transaction. Delivery is at least once. The starter prunes completed and cancelled jobs after seven days.

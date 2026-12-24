@@ -1,0 +1,174 @@
+namespace rain
+
+priv const DATA_TEXT: str = r######"
+priv fn filters(terms: Vec<sql.Query>) -> sql.Query {
+    let q = sql.begin(terms.len(),32)
+    for i in 0..terms.len() {
+        q.lit(if i == 0 { " WHERE " } else { " AND " })
+        q.push_query(terms[i])
+    }
+    q.finish()
+}
+
+@derive(std.Json)
+pub struct FieldError { pub field: str, pub code: str }
+
+@derive(std.Json)
+pub struct Validation { pub errors: Vec<FieldError> = [] }
+
+pub fn Validation.require(mut v: Validation, field: str, valid: bool, code: str) {
+    if !valid { v.errors.push(FieldError { field: field.clone(), code: code.clone() }) }
+}
+
+pub fn Validation.length(mut v: Validation, field: str, value: str, min: u64, max: u64) {
+    if value.len() < min { v.require(field,false,"too_short") }
+    if value.len() > max { v.require(field,false,"too_long") }
+}
+
+@derive(std.Json)
+priv struct InvalidFields { code: str, message: str, errors: Vec<FieldError> }
+
+pub fn Validation.response(v: Validation) -> http.Response {
+    http.Response.json(422,InvalidFields { code: "validation", message: "Check the request fields", errors: v.errors.clone() })
+}
+
+
+"######
+
+priv const QUERY_TEXT: str = r######"
+pub struct %M%Query {
+    priv terms: Vec<sql.Query> = [],
+    priv order: str = "id",
+    priv descending: bool = false,
+    priv maximum: i64 = -1,
+    priv skip: i64 = 0,
+}
+
+pub fn %M%Query.page(mut q: %M%Query, size: i64, offset: i64 = 0) fails { sql.Error } {
+    if size < 1 || size > 1000 || offset < 0 { fail sql.Error.Usage }
+    q.maximum = size
+    q.skip = offset
+}
+
+pub fn %M%Query.count(q: %M%Query) -> i64 needs { sql.Db } fails { sql.Error } {
+    let clauses = filters(q.terms)
+    sql"SELECT count(*) FROM [%T%] $clauses".scalar<i64>()?
+}
+
+pub fn %M%Query.all(q: %M%Query) -> Vec<%M%> needs { sql.Db } fails { sql.Error } {
+    let clauses = filters(q.terms)
+    let field = sql.ident(q.order)
+    let direction = if q.descending { sql.frag("DESC") } else { sql.frag("ASC") }
+    let size = q.maximum
+    let offset = q.skip
+    sql"SELECT * FROM [%T%] $clauses ORDER BY $field $direction, id LIMIT $size OFFSET $offset".query_as<%M%>()?
+}
+
+pub fn %M%Query.first(q: %M%Query) -> Option<%M%> needs { sql.Db } fails { sql.Error } {
+    let one = q.clone()
+    one.page(1,q.skip)?
+    one.all()?.get_cloned(0)
+}
+
+// Standalone atomic inserts. A validation or database error rolls back the entire batch.
+pub fn insert_all_%T%(drafts: Vec<Draft%M%>) -> Vec<%M%> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> Vec<%M%> {
+        provide { sql.InTx(tx.id()) } {
+            let rows: Vec<%M%> = []
+            for draft in drafts {
+                let .Some(saved) = save_%T%(.None,draft)? else { fail sql.Error.Internal }
+                rows.push(move saved)
+            }
+            rows
+        }
+    })?
+}
+
+pub fn Draft%M%.validate(input: Draft%M%) -> Validation {
+    let errors = Validation {}
+%CHECKS%    validate_model(Change.For%M%(input.clone()),mut errors)
+    errors
+}
+"######
+
+priv const PRELOAD_TEXT: str = r######"
+// One bound IN query per batch. The caller retains row ordering and duplicate keys.
+pub fn preload_%T%_%K%(rows: Vec<%M%>) -> Map<i64,%P%> needs { sql.Db } fails { sql.Error } {
+    let loaded: Map<i64,%P%> = Map.new()
+    let keys: Vec<i64> = []
+    for i in 0..rows.len() {
+        let id = rows[i].r#%K%
+        if !loaded.contains(id) { keys.push(id) }
+        if keys.len() == 400 || i+1 == rows.len() {
+            if keys.is_empty() { continue }
+            let ids = sql.list(keys.view_of())
+            let parents = sql"SELECT * FROM [%PT%] WHERE id IN $ids".query_as<%P%>()?
+            for row in parents { loaded.insert(row.id,row.clone()) }
+            keys.clear()
+        }
+    }
+    loaded
+}
+
+pub fn preload_%T%_by_%K%(parents: Vec<%P%>) -> Map<i64,Vec<%M%>> needs { sql.Db } fails { sql.Error } {
+    let groups: Map<i64,Vec<%M%>> = Map.new()
+    let keys: Vec<i64> = []
+    for i in 0..parents.len() {
+        let id = parents[i].id
+        if !groups.contains(id) { groups.insert(id,[]); keys.push(id) }
+        if keys.len() == 400 || i+1 == parents.len() {
+            if keys.is_empty() { continue }
+            let ids = sql.list(keys.view_of())
+            let rows = sql"SELECT * FROM [%T%] WHERE [%K%] IN $ids ORDER BY id".query_as<%M%>()?
+            for row in rows {
+                let key = row.r#%K%
+                let bucket = groups.remove(key) ?? []
+                bucket.push(row.clone())
+                groups.insert(key,move bucket)
+            }
+            keys.clear()
+        }
+    }
+    groups
+}
+"######
+
+priv fn model_copies(m: Model) -> bool {
+    if m.fields.len() >= 8 { return false }
+    for field in m.fields { if field.ends_with(":string") { return false } }
+    true
+}
+
+priv fn orm_source(models: Vec<Model>) -> str {
+    let code = DATA_TEXT.clone()
+    code.push("\npub enum Change {\n    Empty,\n")
+    for m in models { code.push("    For${m.name}(Draft${m.name}),\n") }
+    code.push("}\n")
+    for m in models {
+        let table = table_for(m.name)
+        let checks = ""
+        let copy = if model_copies(m) { "" } else { ".clone()" }
+        let fields = m.fields.clone()
+        fields.push("id:integer")
+        for f in fields {
+            let pair = f.split(":")
+            let name = pair[0].clone()
+            let ty = match pair[1] { "string" => "str", "boolean" => "bool", "float" => "f64", _ => "i64" }
+            if reference(pair[1]) {
+                checks.push("    errors.require(\"$name\",input.r#$name > 0,\"positive\")\n")
+                let parent_copy = ".clone()"
+                for p in models { if p.name == pair[1] && model_copies(p) { parent_copy = "" } }
+                code.push(PRELOAD_TEXT.replace("row.id,row.clone()", "row.id,row$parent_copy").replace("bucket.push(row.clone())","bucket.push(row$copy)").replace("%M%",m.name).replace("%K%",name).replace("%T%",table).replace("%P%",pair[1]).replace("%PT%",table_for(pair[1])))
+            }
+            let q = "${m.name}Query"
+            code.push("pub fn $q.order_$name(mut q: $q, descending: bool = false) { q.order = \"$name\"; q.descending = descending }\n")
+            for op in ["eq","gt","lt"] {
+                if op != "eq" && ty != "i64" && ty != "f64" { continue }
+                let sign = match op { "eq" => "=", "gt" => ">", _ => "<" }
+                code.push("pub fn $q.${op}_$name(mut q: $q, value: $ty) { q.terms.push(sql\"[$name] $sign $$value\") }\n")
+            }
+        }
+        code.push(QUERY_TEXT.replace("input.clone()", "input$copy").replace("%M%",m.name).replace("%T%",table).replace("%CHECKS%",checks))
+    }
+    code
+}

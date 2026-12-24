@@ -104,3 +104,24 @@ test "client checks fail on drift and preserve hand-written files" {
         assert std.sys.Fs.read_text(path)? == "mine"
     }
 }
+
+test "models emit typed filters, atomic inserts and both preload directions" {
+    let models: Vec<Model> = [Model {name:"Team",fields:["name:string"]},Model {name:"Seat",fields:["team_id:Team","active:boolean","cost:float"]}]
+    let code = generate(models)
+    assert code.contains("SeatQuery.eq_active(mut q: SeatQuery, value: bool)")
+    assert !code.contains("SeatQuery.gt_active")
+    assert code.contains("SeatQuery.lt_cost")
+    assert code.contains("preload_seats_team_id")
+    assert code.contains("preload_seats_by_team_id")
+    assert code.contains("insert_all_seats")
+    assert code.contains("Change.ForSeat")
+}
+
+test "generated projects separate worker handlers and runtime" {
+    provide { std.sys.MemFs, std.sys.SystemStdio } {
+        assert create("studio")? == 0
+        assert std.sys.Fs.read_text("studio/rain_jobs.blood")? == JOBS_TEXT
+        assert std.sys.Fs.read_text("studio/jobs.blood")? == WORKERS_TEXT
+        assert std.sys.Fs.read_text("studio/models.blood")? == RULES_TEXT
+    }
+}

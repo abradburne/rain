@@ -100,9 +100,9 @@ Put trusted HTML in views/*.rain. A file named home.rain containing `<h1>Hello, 
 
 `rain views` writes rain_views.blood and rain_client.ts. `rain views --check` reports stale files without rewriting them. Test and serve refresh the generated file. Commit the sources and output together. This is a small context scanner, not a full HTML parser. Inspired by [Herb](https://herb-tools.dev/) and [HEEx](https://hexdocs.pm/phoenix_live_view/Phoenix.Component.html).
 
-## Local development boundary
+## Runtime boundaries
 
-The server uses Blood's unaudited Argon2id and WebSocket helpers on plain loopback HTTP. Both session modes use HttpOnly SameSite=Strict cookies and an eight-hour lifetime. Login and registration share a limit of 30 attempts per process per minute. The socket hub supports up to 256 local connections and checks session and topic authorization on updates and periodically. No TLS, distributed fanout, password recovery or production hardening. Use disposable credentials and keep the server local.
+The server uses Blood's unaudited Argon2id and WebSocket helpers on plain loopback HTTP. Both session modes use HttpOnly SameSite=Strict cookies and an eight-hour lifetime. Login and registration share a limit of 30 attempts per process per minute. The socket hub supports up to 256 local connections and checks session and topic authorization on updates and periodically. Use disposable credentials for development. See [operations](OPERATIONS.md) for single-host production configuration with external TLS. Distributed fanout and password recovery are unavailable.
 
 See [AGENTS.md](AGENTS.md) for development and verification commands.
 
@@ -133,7 +133,7 @@ Set `RAIN_SESSION_STORE=cookie` and inject a dedicated random 32-byte key encode
 RAIN_SESSION_STORE=cookie RAIN_SESSION_KEY="$(openssl rand -hex 32)" rain serve
 ```
 
-A missing or malformed key in cookie mode or an unknown store prevents startup. Changing the key signs everyone out. There is no multi-key rotation window. Use only disposable local credentials. Both modes use HttpOnly, SameSite=Strict and Path=/ on loopback HTTP. This omits Secure. Blood's cryptography is unaudited. There is no production mode.
+A missing or malformed key in cookie mode or an unknown store prevents startup. Changing the key signs everyone out. There is no multi-key rotation window. Both modes use HttpOnly, SameSite=Strict and Path=/. Production adds Secure behind a local HTTPS proxy. Blood cryptography is unaudited.
 
 ### Request pipeline
 
@@ -196,3 +196,36 @@ if (messages.length) await api.readThrough(7, { message_id: messages[0].id })
 ```
 
 The supported OpenAPI subset covers GET, POST, PUT, DELETE, literal path segments, one positive integer {id}, the built-in live topic, JSON objects, required and optional fields, arrays, string enums and local references. Missing response types become unknown. The client checks path IDs for JS safe integer range. Response types are compile-time declarations. Use server validation for untrusted input. This is a browser client, without a frontend framework dependency or an Inertia protocol implementation.
+
+## Queries, validation and transactional jobs
+
+Run `rain inspect` for the model inventory, relationships and job commands. In the starter schema above, use typed methods with bound values inside a function with sql.Db and sql.Error.
+
+```blood
+let q = TaskQuery {}
+q.eq_project_id(project_id)
+q.order_id(true)
+q.page(50)?
+let total = q.count()?
+let tasks = q.all()?
+let creators = preload_tasks_creator_id(tasks)?
+```
+
+Filters combine with AND. Numeric fields also support gt and lt. Count ignores pagination. First respects offset. Pages accept 1–1000 rows. Use `preload_tasks_by_project_id(projects)` for grouped children. Both directions use bound IN queries in batches of 400. Scope the input and authorize related records before serialization.
+
+Edit `validate_model` in models.blood. Match `.ForTask(draft)` and call `errors.length("body",draft.body.trim(),1,4096)` or `errors.require`. Draft validation feeds generated saves and field-level HTTP 422 errors. Preserve database constraints for race safety. Use `insert_all_tasks` for a standalone atomic batch.
+
+To make a write and job indivisible, use Blood's transaction provider. Define the corresponding handler in jobs.blood before enqueueing.
+
+```blood
+sql.tx_write(|mut tx: sql.Tx| {
+    provide { sql.InTx(tx.id()) } {
+        let .Some(task) = save_tasks(.None,draft)? else { fail sql.Error.Internal }
+        let _ = enqueue(JobSpec {
+            worker:"index_task", key:std.text.show(task.id), args:std.json.encode(task.id),
+        },now)?
+    }
+})?
+```
+
+Use Unix seconds for now. Keep application code in models.blood and jobs.blood. Compare generated code with `rain models --source` and `rain jobs --source`. See [development, release and queue operations](OPERATIONS.md).
