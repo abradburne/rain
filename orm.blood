@@ -55,13 +55,27 @@ pub fn %M%Query.count(q: %M%Query) -> i64 needs { sql.Db } fails { sql.Error } {
     sql"SELECT count(*) FROM \"%T%\" $clauses".scalar<i64>()?
 }
 
-pub fn %M%Query.all(q: %M%Query) -> Vec<%M%> needs { sql.Db } fails { sql.Error } {
+/// Add a parenthesized predicate. Bind all input through the SQL template.
+pub fn %M%Query.filter(mut q: %M%Query, predicate: sql.Query) {
+    q.terms.push(sql"($predicate)")
+}
+
+/// Compose the filtered page into a larger statement without fetching any rows.
+pub fn %M%Query.select(q: %M%Query) -> sql.Query {
     let clauses = filters(q.terms)
-    let field = sql.ident(q.order)
     let direction = if q.descending { sql.frag("DESC") } else { sql.frag("ASC") }
     let size = q.maximum
     let offset = q.skip
-    sql"SELECT * FROM \"%T%\" $clauses ORDER BY $field $direction, id LIMIT $size OFFSET $offset".query_as<%M%>()?
+    // id is already unique. A redundant tie-breaker can force a full sort.
+    if q.order == "id" {
+        return sql"SELECT * FROM \"%T%\" $clauses ORDER BY id $direction LIMIT $size OFFSET $offset"
+    }
+    let field = sql.ident(q.order)
+    sql"SELECT * FROM \"%T%\" $clauses ORDER BY $field $direction, id LIMIT $size OFFSET $offset"
+}
+
+pub fn %M%Query.all(q: %M%Query) -> Vec<%M%> needs { sql.Db } fails { sql.Error } {
+    q.select().query_as<%M%>()?
 }
 
 pub fn %M%Query.first(q: %M%Query) -> Option<%M%> needs { sql.Db } fails { sql.Error } {

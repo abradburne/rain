@@ -9,7 +9,9 @@ pub struct Markup { pub html: str = "" }
 pub fn Markup.append(mut output: Markup, child: Markup) { output.html.push(child.html) }
 
 priv fn view_escape(value: str) -> str {
-    value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+    let output = http.HtmlBuf.with_capacity(value.len())
+    output.text(value)
+    output.finish().into_str()
 }
 
 "####
@@ -37,7 +39,9 @@ priv fn compile_template(name: str, src: str, mut scripts: Vec<str>) -> Option<s
     if !valid_name(name) || src.contains("\"#####") { return .None }
     let lower = std.text.ascii_lower_str(src)
     let args: Vec<str> = []
-    let code = "    let html = \"\"\n"
+    let code = ""
+    let capacity = ""
+    let literals = 0u64
     let start: u64 = 0
     let i: u64 = 0
     while i < src.len() {
@@ -79,19 +83,38 @@ priv fn compile_template(name: str, src: str, mut scripts: Vec<str>) -> Option<s
             if args.contains("v_$key: Markup") && !slot { return .None }
             if args.contains("v_$key: str") && slot { return .None }
             if !args.contains(arg) { args.push(move arg) }
-            code.push("    html.push(r#####\"${src[start..i]}\"#####)\n")
-            if slot { code.push("    html.push(v_$key.html)\n") }
-            else { code.push("    html.push(view_escape(v_$key))\n") }
+            literals += i-start
+            if start < i { code.push("    html.raw(r#####\"${src[start..i]}\"#####)\n") }
+            if slot {
+                capacity.push(" + v_$key.html.len()")
+                code.push("    html.raw(v_$key.html)\n")
+            } else {
+                capacity.push(" + v_$key.len()")
+                code.push("    html.text(v_$key)\n")
+            }
             i = end + 1
             start = i
             continue
         }
         i += 1
     }
-    code.push("    html.push(r#####\"${src[start..]}\"#####)\n    Markup { html }\n}\n\n")
+    literals += src.len()-start
+    if start < src.len() { code.push("    html.raw(r#####\"${src[start..]}\"#####)\n") }
     // Bindings are canonical by name, independent of template layout.
     args.sort()
-    .Some("priv fn view_$name(${std.text.join(args, ", ")}) -> Markup {\n$code")
+    let declaration = std.text.join(args,", ")
+    let formals = if args.is_empty() { "" } else { ", $declaration" }
+    let values = ""
+    for arg in args {
+        let binding = std.text.split_once(arg,":") ?? return .None
+        values.push(", ${binding.before}")
+    }
+    let text = "priv fn view_$name($declaration) -> Markup {\n"
+    text.push("    let html = http.HtmlBuf.with_capacity(${literals}u64$capacity)\n")
+    text.push("    append_view_$name(mut html$values)\n")
+    text.push("    Markup { html:html.finish().into_str() }\n}\n\n")
+    text.push("priv fn append_view_$name(mut html: http.HtmlBuf$formals) {\n$code}\n\n")
+    .Some(move text)
 }
 
 priv fn views(check: bool, quiet: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
@@ -143,7 +166,8 @@ priv fn views(check: bool, quiet: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio 
 test "views escape repeated text and reject unsafe contexts" {
     let code = compile_view("hello", "<p>{@name}</p><b>{@name}</b>") ?? ""
     assert code.contains("view_hello(v_name: str)")
-    assert code.contains("view_escape(v_name)")
+    assert code.contains("html.text(v_name)")
+    assert code.contains("with_capacity(14u64 + v_name.len() + v_name.len())")
     for src in ["<a href='{@url}'>", "<SCRIPT>{@js}</SCRIPT>", "<style>{@css}</style>", "<!-- {@text} -->", "{@x()", "<p>{@a.b}</p>"] {
         assert compile_view("invalid",src).is_none()
     }
@@ -151,7 +175,11 @@ test "views escape repeated text and reject unsafe contexts" {
 test "typed slots preserve compiled markup and reject unsafe contexts" {
     let code = compile_view("frame","<main>{+body}</main>{@title}") ?? ""
     assert code.contains("v_body: Markup")
-    assert code.contains("html.push(v_body.html)")
+    assert code.contains("html.raw(v_body.html)")
+    assert code.contains("append_view_frame(mut html, v_body, v_title)")
+    assert code.contains("append_view_frame(mut html: http.HtmlBuf, v_body: Markup, v_title: str)")
+    let empty = compile_view("separator","<hr>") ?? ""
+    assert empty.contains("append_view_separator(mut html)")
     for bad in ["<a href='{+x}'>","<script>{+x}</script>","<!-- {+x} -->","{+x}{@x}","{+foo()}"] {
         assert compile_view("frame",bad).is_none()
     }

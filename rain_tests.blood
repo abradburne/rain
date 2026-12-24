@@ -84,6 +84,14 @@ test "references require earlier parents and unique indexes require actual colum
     assert step_if_valid(history, Model { op: "unique", name: "Post", fields: ["missing"] }).is_none()
     assert step_if_valid(history, Model { op: "unique", name: "Post", fields: ["title", "title"] }).is_none()
     assert step_if_valid(history, Model { op: "unique", name: "Post", fields: ["author_id", "title"] }).is_some()
+    assert step_if_valid(history, Model { op: "index", name: "Post", fields: ["missing"] }).is_none()
+    assert step_if_valid(history, Model { op: "index", name: "Post", fields: ["title", "title"] }).is_none()
+    assert step_if_valid(history, Model { op: "index", name: "Post", fields: ["id] DESC"] }).is_none()
+    let index = Model { op: "index", name: "Post", fields: ["author_id", "id"] }
+    assert step_if_valid(history,index).is_some()
+    assert step(index,3).up == "CREATE INDEX [rain_index_3] ON [posts] ([author_id], [id])"
+    assert step(index,3,true).up == r#"CREATE INDEX "rain_index_3" ON "posts" ("author_id", "id")"#
+    assert step(Model { op: "unique", name: "Post", fields: ["title"] },2).up == "CREATE UNIQUE INDEX [rain_unique_2] ON [posts] ([title])"
 }
 
 test "public operations produce typed path matching and same-origin clients" {
@@ -123,6 +131,10 @@ test "models emit typed filters, atomic inserts and both preload directions" {
     assert code.contains("SeatQuery.eq_active(mut q: SeatQuery, value: bool)")
     assert !code.contains("SeatQuery.gt_active")
     assert code.contains("SeatQuery.lt_cost")
+    assert code.contains("SeatQuery.filter(mut q: SeatQuery, predicate: sql.Query)")
+    assert code.contains("SeatQuery.select(q: SeatQuery) -> sql.Query")
+    assert code.contains(r"ORDER BY id $direction LIMIT $size")
+    assert code.contains(r"ORDER BY $field $direction, id LIMIT $size")
     assert code.contains("preload_seats_team_id")
     assert code.contains("preload_seats_by_team_id")
     assert code.contains("insert_all_seats")

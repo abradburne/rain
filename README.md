@@ -71,7 +71,7 @@ Read [Agent workflows](AGENT_WORKFLOWS.md) for paging, failure handling, coverag
 
 ## Migration limits
 
-Rain 0.0.1 supports forward-only table creation, scalar column additions and unique indexes. Added columns backfill with zero or an empty string. Define required references when creating a table. Review uniqueness against existing data first. No automatic down migrations, arbitrary SQL editing or schema introspection. Checksums verify migration history, not manual changes to live tables.
+Rain 0.0.1 supports forward-only table creation, scalar column additions, indexes and unique constraints via unique indexes. Added columns backfill with zero or an empty string. Define required references when creating a table. Review uniqueness against existing data first. No automatic down migrations, arbitrary SQL editing or schema introspection. Checksums verify migration history, not manual changes to live tables.
 
 ## Accounts, authorization and WebSockets
 
@@ -117,7 +117,7 @@ WebTests uses in-memory SQLite and the same cookie lookup, routes and applicatio
 
 ## Views
 
-Put trusted HTML in views/*.rain. A file named home.rain containing `<h1>Hello, {@name}</h1>` compiles to `view_home(name)`. Each distinct text binding becomes a string parameter in order of first appearance. Rain escapes values in text nodes. Bindings inside tags, comments, script and style are rejected. Use Blood functions for logic. There is no arbitrary expression evaluation or raw insertion from user input.
+Put trusted HTML in views/*.rain. A file named home.rain containing `<h1>Hello, {@name}</h1>` compiles to `view_home(name)`. Each distinct text binding becomes a string parameter sorted by binding name. Rain escapes values in text nodes. Bindings inside tags, comments, script and style are rejected. Use Blood functions for logic. There is no arbitrary expression evaluation or raw insertion from user input.
 
 `rain views` writes rain_views.blood and rain_client.ts. `rain views --check` reports stale files without rewriting them. Test and serve refresh the generated file. Commit the sources and output together. This is a small context scanner, not a full HTML parser. Inspired by [Herb](https://herb-tools.dev/) and [HEEx](https://hexdocs.pm/phoenix_live_view/Phoenix.Component.html).
 
@@ -170,7 +170,7 @@ For validation, collect failures in `let fields = Validation {}` with `fields.le
 
 Run `rain views --check` to get the compiled function signatures and asset version as JSON. A stale client, template or contract makes the check fail. Regenerate with `rain views` and run `blood check` to verify the calling code. The version covers the installed runtime, templates and public contract. Run `rain migrate` for the flash table even if no application migrations are pending.
 
-Each template returns `Markup`. Bind a string with `{@title}` and a rendered component with `{+body}`. Parameter order follows the first use of each binding. A component can compose another component or accumulate children with `Markup.append`. For example, save the following as views/card.rain.
+Each template returns `Markup`. Bind a string with `{@title}` and a rendered component with `{+body}`. A component can compose another component or accumulate children with `Markup.append`. For example, save the following as views/card.rain.
 
 ```html
 <section><h2>{@title}</h2>{+body}</section>
@@ -178,7 +178,15 @@ Each template returns `Markup`. Bind a string with `{@title}` and a rendered com
 
 Pass a compiled component with `view_card(view_logout(csrf), "Account")`. Arguments follow generated binding names in sorted order, so moving a binding preserves its position in the function signature. The compiler rejects mixed text and slot names, malformed bindings and interpolation in tags, comments, scripts and styles. Templates and manually constructed Markup are trusted source. Never wrap request data in a Markup literal. Compose text through escaped bindings.
 
-The default layout takes title, flash text, content and runtime in order. Keep the rain-page and rain-flash IDs and place the runtime slot after the page. Register persistent listeners in the layout. Scripts in swapped content are not initialized automatically.
+For a list of cards, write each one into the same HTML buffer. The generated `append_view_card` takes the buffer first and uses the same escaping and slot types as `view_card`.
+
+```blood
+let cards = http.HtmlBuf.new()
+for task in tasks { append_view_card(mut cards,Markup {},task.body) }
+let content = Markup { html:cards.finish().into_str() }
+```
+
+The default layout takes content, flash text, runtime and title in order. Keep the rain-page and rain-flash IDs and place the runtime slot after the page. Register persistent listeners in the layout. Scripts in swapped content are not initialized automatically.
 
 Use `render_page(req,component,title,props,content)` after authorization. Only pass client-visible props. The same renderer handles these requests.
 
@@ -196,7 +204,7 @@ For a JSON resource offering an optional HTML representation use `wants_fragment
 - `<a href="/projects" data-rain-target="#list">Refresh</a>` or `Rain.fragment('/projects','#list')` requests HTML. Choose replace, append or prepend with data-mode or a third argument. The newest request for a target wins. A fourth argument can check whether the result is still current. A successful update emits rain:fragment.
 - Use a native POST form with a compiled csrf_field slot. Parse URL-encoded fields with `form_fields(req)` and use `form_value(pairs, name)` for a scalar. It returns `.None` for missing or repeated values. Validate each field and derive identities from the session. Return a 303 to an application-owned URL on success. Keep same-origin referrers enabled for native posts.
 - Add data-rain-form when the action also accepts JSON. Rain.submit sends a fresh CSRF header and flat string fields. Use data-redirect for full navigation or data-visit for an in-page visit. Handle rain:success or rain:error for custom behavior. The default handler marks invalid controls and fills the form's role=alert. Files, repeated names and nested JSON require a custom handler.
-- Set a one-time message with `set_flash(flash_key(req),message)?` before redirecting. The latest message wins per session or guest seed. The next page GET or visit consumes it. Messages expire in five minutes and are limited to 1024 bytes. `Rain.announce(message)` displays local feedback without persistence.
+- Set a one-time message with `set_flash(flash_key(req),message)?` before redirecting. The latest message wins per session or guest seed. On SQLite a missing flash needs only a read. Consuming an existing message still uses an atomic delete. The next page GET or visit consumes it. Messages expire in five minutes and are limited to 1024 bytes. `Rain.announce(message)` displays local feedback without persistence.
 
 ### Typed routing and clients
 
@@ -235,6 +243,20 @@ let creators = preload_tasks_creator_id(tasks)?
 ```
 
 Filters combine with AND. Numeric fields also support gt and lt. Count ignores pagination. First respects offset. Pages accept 1–1000 rows. Use `preload_tasks_by_project_id(projects)` for grouped children. Both directions use bound IN queries in batches of 400. Scope the input and authorize related records before serialization.
+
+Use `filter` for a bound SQL predicate. Rain groups it in parentheses before combining it with other filters. Use `select` to embed the query in a larger statement without a separate fetch. For example, given an authorized project and a cursor, this query gets its newest matching tasks before joining the creators.
+
+```blood
+let q = TaskQuery {}
+q.eq_project_id(project_id)
+q.filter(sql"id < $cursor")
+q.order_id(true)
+q.page(50)?
+let page = q.select()
+let creators = sql"SELECT u.* FROM ($page) t JOIN users u ON u.id=t.creator_id ORDER BY t.id DESC".query_as<User>()?
+```
+
+Keep authorization predicates inside the page query, bind request values through SQL templates and specify the final order on the outer query. For frequent latest-by-project reads, preview `rain generate index Task project_id id --dry-run --brief`. Remove both flags to append the non-unique index, review `rain plan` and run `rain migrate`. Indexes cost disk space and extra work on writes. Measure before adding one.
 
 Edit `validate_model` in models.blood. Match `.ForTask(draft)` and call `errors.length("body",draft.body.trim(),1,4096)` or `errors.require`. Draft validation feeds generated saves and field-level HTTP 422 errors. Preserve database constraints for race safety. Use `insert_all_tasks` for a standalone atomic batch.
 

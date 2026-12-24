@@ -165,6 +165,18 @@ test "unique indexes leave the CRUD OpenAPI contract unchanged" {
     }
 }
 
+test "a regular index preview leaves the contract and migration history alone" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+        let models: Vec<Model> = [Model { name:"Book",fields:["title:string"] }]
+        let source = generate(models)
+        std.sys.write_text(FILE,source)?
+        assert cli(["generate","index","Book","title","id","--dry-run","--brief"])? == 0
+        let preview = std.sys.Stdio.Capture.stdout_text()?
+        assert preview.contains("\"public_routes_changed\":false") && preview.contains("\"changed\":0")
+        assert preview.contains("CREATE INDEX") && std.sys.Fs.read_text(FILE)? == source
+    }
+}
+
 test "socket reports use the same argument signature as the generated client" {
     let spec = r#"{"paths":{"/live/{topic}":{"get":{"operationId":"watch","responses":{"101":{}}}}}}"#
     let .Some(bound) = bindings(spec,true,true) else { assert false; return }

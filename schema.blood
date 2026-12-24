@@ -28,9 +28,10 @@ priv fn step(m: Model, version: u64, pg: bool = false) -> Step {
     let table = table_for(m.name)
     let cols: Vec<str> = []
     let sql = ""
-    if m.op == "unique" {
+    if m.op == "unique" || m.op == "index" {
         for f in m.fields { cols.push("[$f]") }
-        sql.push("CREATE UNIQUE INDEX [rain_unique_$version] ON [$table] (${std.text.join(cols, ", ")})")
+        let kind = if m.op == "unique" { "UNIQUE INDEX" } else { "INDEX" }
+        sql.push("CREATE $kind [rain_${m.op}_$version] ON [$table] (${std.text.join(cols, ", ")})")
     } else if m.op == "add" {
         for f in m.fields { cols.push("ALTER TABLE [$table] ADD COLUMN ${column(f, true, pg)}") }
         sql.push(std.text.join(cols, "; "))
@@ -84,10 +85,10 @@ priv fn project(history: Vec<Model>) -> Option<Vec<Model>> {
                 }
                 if !valid(updated) { return .None }
                 let _ = models.replace(idx, move updated) ?? return .None
-            } else if change.op == "unique" {
+            } else if change.op == "unique" || change.op == "index" {
                 let keys: Vec<str> = []
                 for col in change.fields {
-                    let found = false
+                    let found = change.op == "index" && col == "id"
                     for f in models[idx].fields { if f.split(":")[0] == col { found = true } }
                     if !found || keys.contains(col) { return .None }
                     keys.push(col.clone())

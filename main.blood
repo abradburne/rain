@@ -190,7 +190,7 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
         if args[0] == "inspect" {
             let content = if enabled { CONTENT_INFO.clone() } else { "null" }
             let web = if enabled { WEB_INFO_TEXT } else { "null" }
-            let data = r#"{"query":"ModelQuery","methods":["eq_FIELD","gt_NUMBER","lt_NUMBER","order_FIELD","page","all","first","count"],"validation":"models.blood","transaction":"sql.tx_write + sql.InTx","batch":400}"#
+            let data = r#"{"query":"ModelQuery","methods":["eq_FIELD","gt_NUMBER","lt_NUMBER","order_FIELD","filter","page","select","all","first","count"],"validation":"models.blood","transaction":"sql.tx_write + sql.InTx","batch":400}"#
             let jobs = r#"{"runtime":"rain_jobs.blood","registry":"jobs.blood","commands":["status","health","list","schedules","tick","run","worker","cancel","retry"],"lease_seconds":60,"clock":"unix seconds","dev":"rain dev","release":"rain build"}"#
             let links = std.text.join(render(models).relations, ",")
             return emit("{\"version\":\"0.0.1\",\"database\":{\"default\":\"sqlite\",\"sqlite\":\"RAIN_DB\",\"checkpoint_pages\":{\"env\":\"RAIN_SQLITE_CHECKPOINT_PAGES\",\"min\":1,\"max\":65536,\"sqlite_only\":true},\"postgres\":\"RAIN_DATABASE_URL\"},\"operations\":[\"metrics\",\"ready\",\"deploy --check\",\"release\"],\"content\":$content,\"web\":$web,\"orm\":$data,\"jobs\":$jobs,\"models\":${std.json.encode(models)},\"relationships\":[$links],\"version_count\":${history.len()}}")? }
@@ -225,9 +225,10 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
         "model" => "create",
         "add" => "add",
         "unique" => "unique",
-        _ => return reject("Choose model, add or unique. See rain help","generator_usage","rain help generate")?,
+        "index" => "index",
+        _ => return reject("Choose model, add, index or unique. See rain help","generator_usage","rain help generate")?,
     }
-    let changed = !enabled && op != "unique"
+    let changed = !enabled && op != "unique" && op != "index"
     let m = Model { op, name: args[2].clone(), fields: args.slice(3, end) }
     let info = std.json.encode(m)
     for existing in history {
