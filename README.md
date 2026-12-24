@@ -105,3 +105,17 @@ Put trusted HTML in views/*.rain. A file named home.rain containing `<h1>Hello, 
 The server uses Blood's unaudited Argon2id and WebSocket helpers on plain loopback HTTP. Sessions use 32 random bytes, hashed storage, HttpOnly SameSite=Strict cookies and an eight-hour lifetime. Login and registration share a limit of 30 attempts per process per minute. The socket hub supports up to 256 local connections and checks session and topic authorization on updates and periodically. No TLS, distributed fanout, password recovery or production hardening. Use disposable credentials and keep the server local.
 
 See [AGENTS.md](AGENTS.md) for development and verification commands.
+
+## Activity and notification delivery
+
+Run `rain migrate` to install the runtime tables alongside sessions. They are idempotent web infrastructure outside the app migration count. Use the same application service for server-rendered pages and JSON clients.
+
+1. Register extra endpoints in `web_routes(mut b)` using unique route IDs from 1000000. Authorize the session and topic in `web_allowed`. Implement the handler in `web_action`, document it in web.json and compile with `rain views`.
+2. In the write transaction, call `record_activity(recipient, topic, event_id, actor, targeted, fallback)` for each authorized recipient. Use increasing positive IDs within a topic. The actor is skipped. Delivery is idempotent. Choose everything, mentions (targeted events only) or nothing. The pending table stores IDs and an alert flag. It grows with unread events times recipients.
+3. After commit call `Live.notify(recipient)`. Treat the socket as an invalidation. Fetch `activity(account, topic, fallback)` on connect, change and reconnect. It returns unread, alerts, first_id, latest_id and preference. Derive account from the session. Verify access even when the client already holds a live connection.
+4. Validate that the acknowledged event belongs to the topic. In a write transaction call `read_through(account, topic, event_id)`. Earlier acknowledgements cannot erase newer activity. Use `set_preference(account, topic, value)` for future deliveries. Call `forget_activity(account, topic)` in the transaction removing access.
+5. For a dual-format endpoint, branch on `wants_fragment(req)` (HX-Request true or text/html first in Accept). Render a compiled, escaped view for HTML and a typed response for JSON. Wrap both with `private_variant` to set Vary. The listener sends private, no-store. Same-origin SPA clients use the session cookie and fetch JSON. No frontend runtime is required. This is a small opt-in convention, without full media negotiation or an Inertia protocol adapter.
+
+### Session boundary
+
+An opaque cookie identifies a server-side SQLite row. Every sign-in issues a fresh token and invalidates the previous browser session. Logout deletes the row and disconnects matching peers. Only the SHA-256 digest of the token is stored. The cookie is a bearer credential. Keep it out of client storage, logs and URLs. Local HTTP omits Secure. Production use requires a reviewed HTTPS deployment and cookie, origin, CSRF, expiry and rate-limit policies. The runtime has no production mode.
