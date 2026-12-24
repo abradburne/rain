@@ -141,6 +141,7 @@ test "binary contracts emit upload bounds and typed file and blob methods" {
     let .Some(out) = bindings(spec,true) else { assert false; return }
     assert out.server.contains(".with_max_body(UPLOAD_LIMIT)")
     assert out.client.contains("upload: (body: File)")
+    assert out.client.contains("export async function uploadFile<T>")
     assert out.client.contains("download: () => send<Blob>")
     assert out.client.contains("X-Rain-Filename")
 }

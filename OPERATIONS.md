@@ -132,3 +132,9 @@ journalctl -u rain-web -u rain-worker -n 50
 ```
 
 4. Check both HTTP probes through the proxy, worker health and metrics with the service environment before admitting traffic. If a migration fails, keep the services stopped. Restore a compatible binary and backup together. A release may change the schema in ways an older binary cannot read.
+
+## External file storage
+
+Follow [Storage](STORAGE.md) before accepting uploads. With the same environment as the service, run `./rain-app storage check` and inspect `./rain-app storage`. Include original objects in backups. Pause cleanup during recovery.
+
+For remote storage install deploy/rain-storage.timer alongside rain-storage.service, reload systemd and run `systemctl enable --now rain-storage.timer` after migration. This runs `./rain-app storage prune` hourly with jitter. Monitor the service journal and cleanup_due. A growing backlog may require more frequent runs.

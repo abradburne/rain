@@ -242,18 +242,21 @@ Install `rain web` and run `rain migrate`. The web layer creates file storage, r
 
 ### Attach a file
 
+Files live in the application database by default. See [Storage](STORAGE.md) for custom adapters, private S3 buckets, direct browser uploads, image variants and cleanup.
+
 Give a custom POST operation in web.json an application/octet-stream request body and a required X-Rain-Filename header. Use the percent-encoded UTF-8 basename. The generated TypeScript method accepts a browser File and adds the filename and CSRF headers. Give the download GET operation an application/octet-stream response for a typed Blob result. Run `rain views` to regenerate server bindings and client. Check the authenticated user's right to write before saving.
 
 ```blood
 let name = upload_name(req) ?? return http.Response.empty(422)
-// Inside the same sql.InTx scope that creates the authorized record
-attach("documents",record.id,name,req.body_bytes())?
+let file = prepare_file(name,req.body_bytes())?
+// Inside sql.InTx, recheck permission and create the parent record before attaching
+attach("documents",record.id,file)?
 index_text("documents",record.id,name)?
 ```
 
-Use a stable app-defined space and a positive record ID. One file fits each space and ID pair. The body is raw bytes. This buffered transport supports 1 byte through 2 MiB per file. Empty names, dot-prefixed names, path separators, ASCII control characters and names over 180 bytes are rejected. Set storage quotas and abuse controls before opening uploads to strangers. There is no content scanning, public bucket, remote object store, multipart parser or streaming backend.
+Use a stable app-defined space and a positive record ID. One file fits each space and ID pair. The body is raw bytes. This buffered transport supports 1 byte through 2 MiB per file. Empty names, dot-prefixed names, path separators, ASCII control characters and names over 180 bytes are rejected. Set storage quotas and abuse controls before opening uploads to strangers. There is no content scanning, multipart parser or streaming backend.
 
-Check read access to the parent record on every request. `download("documents",id)?` verifies SHA-256 before returning an attachment with its encoded filename. The filename and MIME type are untrusted. Never use a client filename as a filesystem path or render its contents as trusted HTML. Use `detach` and `unindex` in your deletion transaction. Backups now contain file bytes, indexed text and search history.
+Check read access to the parent record on every request. `download("documents",id)?` verifies SHA-256 before returning an attachment with its encoded filename. The filename and MIME type are untrusted. Never use a client filename as a filesystem path or render its contents as trusted HTML. Use `detach` and `unindex` in your deletion transaction. Back up the database and any external originals together.
 
 ### Search within policy
 

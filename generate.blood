@@ -17,7 +17,7 @@ priv fn valid_name(s: str) -> bool {
 
 priv fn valid(m: Model) -> bool {
     if m.name.ends_with("Query") || !valid_name(m.name) || !std.text.is_ascii_upper(m.name.byte(0)) || m.fields.is_empty() || m.fields.len() > 32 { return false }
-    let reserved: Vec<str> = ["Change", "Job", "JobSpec", "Schedule", "Validation", "FieldError", "InvalidFields", "RainApp", "RainVersion", "Option", "Vec", "Result", "Map", "Set", "Self", "Some", "None"]
+    let reserved: Vec<str> = ["Storage", "StorageSource", "S3Config", "DatabaseStorage", "S3Storage", "FixtureStorage", "UploadRequest", "UploadGrant", "PendingFile", "Ticket", "ExternalObject", "Variant", "StoredFile", "RecentSearch", "Change", "Job", "JobSpec", "Schedule", "Validation", "FieldError", "InvalidFields", "RainApp", "RainVersion", "Option", "Vec", "Result", "Map", "Set", "Self", "Some", "None"]
     if reserved.contains(m.name) || m.name.starts_with("Draft") || m.name.contains("_") { return false }
     let seen: Vec<str> = ["id"]
     let types: Vec<str> = ["integer", "string", "boolean", "float"]
