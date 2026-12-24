@@ -156,7 +156,9 @@ priv fn execute_transaction(job: Job, now: i64, start: u64) -> bool needs { sql.
             let active = sql"UPDATE rain_jobs SET updated_at=$now WHERE id=$id AND attempt=$attempt AND state='executing' AND lease_until>$now".exec()? == 1
             if active {
                 perform_job(job,now)?
-                if !finish_job(job,now+((std.sys.Clock.now()-start)/1000000000).to_i64(),"")? { fail sql.Error.Internal }
+                let end = job_clock()
+                let finish_at = if end > now { end } else { now }
+                if !finish_job(job,finish_at,"")? { fail sql.Error.Internal }
             }
             active
         }
@@ -171,7 +173,9 @@ priv fn run_one(queue: str, now: i64) -> RunReport needs { sql.Db, std.sys.Clock
     let .Some(job) = claim_job(queue,now)? else { return RunReport { id:0,attempt:0,completed:false,at:now,duration_us:0 } }
     let done = execute_job(job,now) catch {
         err => {
-            let _ = finish_job(job,now+((std.sys.Clock.now()-start)/1000000000).to_i64(),std.text.show(err))?
+            let end = job_clock()
+            let finish_at = if end > now { end } else { now }
+            let _ = finish_job(job,finish_at,std.text.show(err))?
             false
         },
     }
@@ -199,7 +203,7 @@ priv struct ScheduleInfo { name: str, interval: i64, queue: str, worker: str }
 
 priv fn modify_job(id: i64, action: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
     if action == "cancel" {
-        return sql"UPDATE rain_jobs SET state='cancelled',updated_at=$now,lease_until=0 WHERE id=$id AND state IN ('scheduled','available','retryable','executing')".exec()? == 1
+        return sql"UPDATE rain_jobs SET state='cancelled',updated_at=$now,lease_until=0 WHERE id=$id AND state IN ('scheduled','available','retryable','executing','discarded')".exec()? == 1
     }
     if action == "retry" {
         return sql"UPDATE rain_jobs SET state='available',updated_at=$now,run_at=$now,max_attempts=CASE WHEN attempt>=max_attempts THEN attempt+1 ELSE max_attempts END WHERE id=$id AND state IN ('discarded','retryable','cancelled')".exec()? == 1
@@ -213,13 +217,16 @@ priv fn jobs_command(args: Vec<str>) -> u8 needs { sql.Db, std.sys.Clock, std.sy
     let action = if args.len() >= 2 { args[1].clone() } else { "status" }
     let value = if args.len() == 3 { args[2].clone() } else { "" }
     let now = job_clock()
-    if args.len() > 3 { fail sql.Error.Usage }
+    if args.len() > 3 {
+        std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":false,\"code\":\"jobs_usage\",\"error\":\"Expected jobs status|health|schedules|list|run|tick|worker [queue] or retry|cancel ID\",\"next\":\"rain help jobs\"}\n") ?? return 1u8
+        return 1u8
+    }
     let result = ""
     if action == "status" || action == "health" {
         let seen = sql"SELECT coalesce(max(seen_at),0) FROM rain_workers WHERE $value='' OR queue='' OR queue=$value".scalar<i64>()?
         let healthy = seen > 0 && seen >= now - 30
         let counts = sql"SELECT queue,state,count(*) AS total,min(run_at) AS oldest_due FROM rain_jobs WHERE $value='' OR queue=$value GROUP BY queue,state ORDER BY queue,state".query_as<QueueCount>()?
-        result = "{\"healthy\":$healthy,\"last_seen\":$seen,\"now\":$now,\"counts\":${std.json.encode(counts)}}"
+        result = "{\"schema_version\":1,\"ok\":$healthy,\"healthy\":$healthy,\"last_seen\":$seen,\"now\":$now,\"counts\":${std.json.encode(counts)}}"
         if action == "health" && !healthy { std.sys.Stdio.write_out("$result\n") ?? return 1u8; return 1u8 }
     } else if action == "schedules" {
         let plans: Vec<ScheduleInfo> = []
@@ -232,9 +239,16 @@ priv fn jobs_command(args: Vec<str>) -> u8 needs { sql.Db, std.sys.Clock, std.sy
     } else if action == "list" {
         result = std.json.encode(sql"SELECT id,queue,worker,state,priority,run_at,attempt,max_attempts,lease_until,error,updated_at FROM rain_jobs WHERE $value='' OR queue=$value ORDER BY id DESC LIMIT 100".query_as<JobInfo>()?)
     } else if action == "retry" || action == "cancel" {
-        let id = std.num.parse_i64(value) ?? fail sql.Error.Usage
-        if !modify_job(id,action,now)? { fail sql.Error.Usage }
-        result = "{\"ok\":true,\"id\":$id}"
+        let id = std.num.parse_i64(value) ?? 0
+        if id <= 0 {
+            std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":false,\"code\":\"jobs_usage\",\"error\":\"Expected a positive job ID\",\"next\":\"rain jobs list\"}\n") ?? return 1u8
+            return 1u8
+        }
+        if !modify_job(id,action,now)? {
+            std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":false,\"code\":\"job_not_modifiable\",\"error\":\"Job $id is missing or cannot be updated in its current state\",\"next\":\"rain jobs list\"}\n") ?? return 1u8
+            return 1u8
+        }
+        result = "{\"schema_version\":1,\"ok\":true,\"id\":$id}"
     } else if action == "run" {
         result = std.json.encode(run_one(value,now)?)
     } else if action == "tick" {
@@ -242,12 +256,12 @@ priv fn jobs_command(args: Vec<str>) -> u8 needs { sql.Db, std.sys.Clock, std.sy
         for item in schedules() {
             if (value.is_empty() || item.spec.queue == value) && schedule_tick(item,now)? { queued += 1 }
         }
-        result = "{\"ok\":true,\"scheduled\":$queued}"
+        result = "{\"schema_version\":1,\"ok\":true,\"scheduled\":$queued}"
     } else if action == "worker" {
         let last = 0i64
         loop {
             let at = job_clock()
-            if at != last {
+            if at - last >= 5 {
                 heartbeat(value,at) catch {
                     sql.Error.Busy => { std.sys.Clock.sleep(std.time.millis(50)); continue },
                     err => fail err,
@@ -265,7 +279,10 @@ priv fn jobs_command(args: Vec<str>) -> u8 needs { sql.Db, std.sys.Clock, std.sy
                 if !(sql.Db.dialect() is .Postgres) { std.sys.Clock.sleep(std.time.millis(1)) }
             }
         }
-    } else { fail sql.Error.Usage }
+    } else {
+        std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":false,\"code\":\"jobs_usage\",\"error\":\"Unknown jobs subcommand\",\"next\":\"rain help jobs\"}\n") ?? return 1u8
+        return 1u8
+    }
     std.sys.Stdio.write_out("$result\n") ?? return 1u8
     0
 }

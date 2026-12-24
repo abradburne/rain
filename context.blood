@@ -25,7 +25,7 @@ priv fn context_reply(kind: str, data: str, fallback: str) -> AgentReport {
 }
 
 priv fn context_usage() -> AgentReport {
-    agent_error("context_usage","Expected context [find TEXT [OFFSET]|models [OFFSET]|model NAME|routes [OFFSET]|route OPERATION_ID]","rain context")
+    agent_error("context_usage","Expected context [find TEXT [OFFSET]|models [OFFSET]|model NAME|routes [OFFSET]|route OPERATION_ID|views [OFFSET]]","rain context")
 }
 
 priv fn bad_contract() -> AgentReport {
@@ -163,7 +163,8 @@ priv fn public_context(spec: str, web: bool, args: Vec<str>, models: Vec<Model>,
         if web { for f in ["web.json","web_app.blood","views/","storage.blood","debug.blood"] { edit.push(f.clone()) } }
         let names: Vec<str> = []
         for model in models { if names.len() == CONTEXT_PAGE { break }; names.push(model.name.clone()) }
-        let data = "\"mode\":\"$mode\",\"version_count\":$versions,\"model_count\":${models.len()},\"models\":${std.json.encode(names)},\"operation_count\":${bound.count},\"edit\":${std.json.encode(edit)},\"lookups\":[\"rain context find TEXT\",\"rain context models\",\"rain context model NAME\",\"rain context routes\",\"rain context route OPERATION_ID\"],\"checks\":[\"rain verify\",\"rain test --brief\"]"
+        let truncated = models.len() > CONTEXT_PAGE
+        let data = "\"mode\":\"$mode\",\"version_count\":$versions,\"model_count\":${models.len()},\"models\":${std.json.encode(names)},\"models_truncated\":$truncated,\"operation_count\":${bound.count},\"edit\":${std.json.encode(edit)},\"lookups\":[\"rain context find TEXT\",\"rain context models\",\"rain context model NAME\",\"rain context routes\",\"rain context route OPERATION_ID\",\"rain context views\"],\"checks\":[\"rain verify\",\"rain test --brief\"]"
         return context_reply("overview",data,"rain inspect")
     }
     let items: Vec<str> = []
@@ -195,6 +196,25 @@ priv fn context(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -> Agen
             let names: Vec<str> = []
             for m in models { names.push(std.json.encode(m.name)) }
             return context_page("models",names,args,"rain inspect")
+        }
+        if args[1] == "views" && args.len() <= 3 {
+            if !std.sys.Fs.exists("views")? { return context_page("views",[],args,"rain views --check") }
+            let files: Vec<str> = []
+            for entry in std.sys.Fs.list("views")? {
+                if entry.name.ends_with(".rain") { files.push(entry.name.clone()) }
+            }
+            files.sort()
+            let items: Vec<str> = []
+            for file in files {
+                let src = std.sys.Fs.read_text("views/$file")?
+                let name = file[0..file.len()-5].clone()
+                let sig = match compile_view(name,src) {
+                    .Some(fn_text) => if (try std.text.split_once(fn_text," {")) is .Ok(pair) { pair.before.clone() } else { "" },
+                    .None => "invalid",
+                }
+                items.push("{\"file\":${std.json.encode("views/$file")},\"signature\":${std.json.encode(sig)}}")
+            }
+            return context_page("views",items,args,"rain views --check")
         }
         if args[1] == "find" {
             if args.len() < 3 || args.len() > 4 || args[2].len() > 128 || args[2].trim().is_empty() { return context_usage() }

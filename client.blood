@@ -217,7 +217,11 @@ priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings
             }
             if keyed && (result == "Blob" || success.is_empty() || responses.get("400").is_none() || responses.get("409").is_none()) { return .None }
             if capture { shapes.push(ClientShape { name:name.clone(),path:path.clone(),method:verb.clone(),arguments:std.text.join(args,", "),result:result.clone(),status:success }) }
-            if result == "Blob" { body = ", undefined, true" }
+            if result == "Blob" {
+                if body.is_empty() { body = ", undefined, true" }
+                else if body == ", body" { body = ", body, true" }
+                else if body.starts_with(", body, false") { body = body.replace(", body, false", ", body, true") }
+            }
             calls.push("  $name: (${std.text.join(args,", ")}) => send<$result>('${std.text.upper(verb)}', paths.$name($param)$body),\n")
             let variant = "Op_$name"
             let suffix = if has_id { "(i64)" } else { "" }
@@ -443,5 +447,5 @@ priv fn write_client(code: str, check: bool, quiet: bool, count: u64) -> u8 need
     }
     if changed { std.sys.Fs.write_atomic(path,std.bytes.of_str(code))? }
     if quiet { return 0 }
-    emit("{\"ok\":true,\"file\":\"rain_client.ts\",\"operations\":$count,\"changed\":$changed}")?
+    emit("{\"schema_version\":1,\"ok\":true,\"file\":\"rain_client.ts\",\"operations\":$count,\"changed\":$changed}")?
 }

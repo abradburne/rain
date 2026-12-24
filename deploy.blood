@@ -22,6 +22,12 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
 %INSTALL%"####
 
 priv fn unit(role: str, command: str) -> str {
@@ -123,7 +129,7 @@ priv fn deploy(check: bool, quiet: bool = false) -> u8 needs { std.sys.Fs, std.s
     if quiet { return 0 }
     let created = std.json.encode(missing)
     let names = std.json.encode(files)
-    emit("{\"ok\":true,\"platform\":\"linux-systemd\",\"directory\":\"deploy\",\"files\":$names,\"created\":$created,\"order\":[\"migrate\",\"ready\",\"serve\",\"jobs worker\"]}")?
+    emit("{\"schema_version\":1,\"ok\":true,\"platform\":\"linux-systemd\",\"directory\":\"deploy\",\"files\":$names,\"created\":$created,\"order\":[\"migrate\",\"ready\",\"serve\",\"jobs worker\"]}")?
 }
 
 test "deployment is repeatable and preserves operator edits" {

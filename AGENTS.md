@@ -4,6 +4,7 @@ Rain is a standalone Blood 0.0.22 application. Work from this checkout, outside 
 
 - Run `blood test` after edits. Finish with `blood check`, `blood lint` and `blood build -o /tmp/rain`.
 - Use a new temporary directory outside this repository for each generated app. Check `rain new demo`, then run `rain test --json`, `rain status`, `rain migrate` twice, `blood check` and `blood lint main.blood rain_generated.blood` inside it.
+- Run `scripts/test-apps.sh` to do these steps in fresh CRUD and web apps. The runtimes are embedded as text, so `blood test` in this repository does not compile or test them. Pass `crud` or `web` to run one app. A failed run keeps its apps and logs.
 - Keep help, the generated skill and the OpenAPI contract in sync with behavior. Emit machine-readable stdout for discovery and changes. Treat CLI exit codes as authoritative.
 - Generate SQL identifiers only from validated names. Bind request data. Preserve committed migration SQL and forward order. Never delete a database to work around a failing migration.
 - Keep the CLI in Blood.

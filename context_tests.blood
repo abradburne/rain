@@ -147,7 +147,7 @@ test "scoped verification fails on generated drift with a small recovery command
         assert cli(["verify","rain_client.ts"])? == 1
         let report = std.sys.Stdio.Capture.stdout_text()?
         assert report.contains("runtime_drift") && report.contains("rain_jobs.blood")
-        assert report.contains("rain runtime --check") && !report.contains("sha256")
+        assert report.contains("rain upgrade") && !report.contains("sha256")
         assert std.sys.Fs.read_text("rain_jobs.blood")? == "modified"
         assert !std.sys.Fs.exists("rain_client.ts")?
     }

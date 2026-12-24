@@ -40,7 +40,7 @@ pub struct %M%Query {
     priv terms: Vec<sql.Query> = [],
     priv order: str = "id",
     priv descending: bool = false,
-    priv maximum: i64 = 9223372036854775807,
+    priv maximum: i64 = 1000,
     priv skip: i64 = 0,
 }
 
@@ -112,7 +112,7 @@ pub fn preload_%T%_%K%(rows: Vec<%M%>) -> Map<i64,%P%> needs { sql.Db } fails { 
     let keys: Vec<i64> = []
     for i in 0..rows.len() {
         let id = rows[i].r#%K%
-        if !loaded.contains(id) { keys.push(id) }
+        if !loaded.contains(id) && !keys.contains(id) { keys.push(id) }
         if keys.len() == 400 || i+1 == rows.len() {
             if keys.is_empty() { continue }
             let ids = sql.list(keys.view_of())
@@ -168,6 +168,9 @@ priv fn orm_source(models: Vec<Model>) -> str {
             let pair = f.split(":")
             let name = pair[0].clone()
             let ty = match pair[1] { "string" => "str", "boolean" => "bool", "float" => "f64", _ => "i64" }
+            if ty == "f64" {
+                checks.push("    errors.require(\"$name\",input.r#$name - input.r#$name == 0.0,\"finite\")\n")
+            }
             if reference(pair[1]) {
                 checks.push("    errors.require(\"$name\",input.r#$name > 0,\"positive\")\n")
                 let parent_copy = ".clone()"

@@ -7,18 +7,30 @@ priv fn test_filter(value: str) -> bool {
     true
 }
 
+priv fn has_arg(args: Vec<str>, flag: str) -> bool {
+    for i in 1..args.len() { if args[i] == flag { return true } }
+    false
+}
+
 priv fn test_argv(args: Vec<str>) -> Option<Vec<str>> {
-    let words: Vec<str> = ["blood"]
+    let mode = ""
+    let filter = ""
     let i = 1u64
-    if args.len() > 1 && (args[1] == "--brief" || args[1] == "--json") {
-        words.push("--json")
-        i += 1
+    while i < args.len() {
+        if args[i] == "--brief" || args[i] == "--json" {
+            if !mode.is_empty() { return .None }
+            mode = args[i].clone()
+            i += 1
+        } else if args[i] == "-k" {
+            if !filter.is_empty() || i + 1 >= args.len() || !test_filter(args[i+1]) { return .None }
+            filter = args[i+1].clone()
+            i += 2
+        } else { return .None }
     }
+    let words: Vec<str> = ["blood"]
+    if !mode.is_empty() { words.push("--json") }
     words.push("test")
-    if i == args.len() { return .Some(move words) }
-    if i + 2 != args.len() || args[i] != "-k" || !test_filter(args[i+1]) { return .None }
-    words.push("-k")
-    words.push(args[i+1].clone())
+    if !filter.is_empty() { words.push("-k"); words.push(move filter) }
     .Some(move words)
 }
 
@@ -121,13 +133,14 @@ priv fn summarize_tests(raw: str, status: u8) -> AgentReport {
 priv fn brief_tests(argv: Vec<str>) -> AgentReport needs { std.sys.Process } {
     let command = std.sys.argv_command(argv)
     command.stdout = .Capture
+    command.stderr = .Capture
     let output = std.sys.Process.run_status(command) ?? return agent_error("test_runner_failed","Could not run or capture Blood tests.","rain test --json")
     if output.status is .Code { code } { return summarize_tests(output.stdout,code) }
     agent_error("test_interrupted","Blood exited abnormally.","rain test --json")
 }
 
 priv fn run_tests(args: Vec<str>, argv: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
-    if args.len() < 2 || args[1] != "--brief" { return run_blood(argv.slice(1,argv.len()))? }
+    if !has_arg(args,"--brief") { return run_blood(argv.slice(1,argv.len()))? }
     write_agent(brief_tests(argv))?
 }
 
@@ -155,22 +168,42 @@ priv fn test_names(raw: str, status: u8, args: Vec<str>, index: u64) -> AgentRep
 }
 
 priv fn list_tests(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
-    let filtered = args.len() > 2 && args[2] == "-k"
-    let index = if filtered { 4u64 } else { 2u64 }
-    if args.len() == index+1 {
-        let n: Option<u64> = try std.num.parse_u64(args[index])
-        if n.is_none() { return reject("Expected numeric test offset","test_usage","rain help test")? }
+    let listed = false
+    let filter = ""
+    let offset = ""
+    let i = 1u64
+    while i < args.len() {
+        if args[i] == "--list" {
+            if listed { return reject("Expected rain test --list [-k TEXT] [OFFSET]","test_usage","rain help test")? }
+            listed = true
+            i += 1
+        } else if args[i] == "-k" {
+            if !filter.is_empty() || i + 1 >= args.len() || !test_filter(args[i+1]) {
+                return reject("Expected rain test --list [-k TEXT] [OFFSET]","test_usage","rain help test")?
+            }
+            filter = args[i+1].clone()
+            i += 2
+        } else if offset.is_empty() {
+            let n: Option<u64> = try std.num.parse_u64(args[i])
+            if n.is_none() { return reject("Expected numeric test offset","test_usage","rain help test")? }
+            offset = args[i].clone()
+            i += 1
+        } else {
+            return reject("Expected rain test --list [-k TEXT] [OFFSET]","test_usage","rain help test")?
+        }
     }
-    if args.len() < index || args.len() > index+1 || (filtered && !test_filter(args[3])) {
-        return reject("Expected rain test --list [-k TEXT] [OFFSET]","test_usage","rain help test")?
-    }
+    let normalized: Vec<str> = ["test","--list"]
+    if !filter.is_empty() { normalized.push("-k"); normalized.push(filter.clone()) }
+    let index = normalized.len()
+    if !offset.is_empty() { normalized.push(offset) }
     if !std.sys.Fs.exists("package.lock")? { return reject("Missing package.lock. Run blood pkg lock","missing_lock","blood pkg lock")? }
     if std.sys.Fs.exists("views")? && views(true,true)? != 0 { return 1 }
     let argv: Vec<str> = ["blood","--json","test","--list"]
-    if filtered { argv.push("-k"); argv.push(args[3].clone()) }
+    if !filter.is_empty() { argv.push("-k"); argv.push(filter) }
     let command = std.sys.argv_command(argv)
     command.stdout = .Capture
+    command.stderr = .Capture
     let output = std.sys.Process.run_status(command) ?? return reject("Could not list Blood tests.","test_runner_failed","blood test --list")?
-    if output.status is .Code { code } { return write_agent(test_names(output.stdout,code,args,index))? }
+    if output.status is .Code { code } { return write_agent(test_names(output.stdout,code,normalized,index))? }
     reject("Blood exited abnormally.","test_interrupted","blood test --list")?
 }

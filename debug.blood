@@ -167,8 +167,8 @@ priv fn events_after(cursor: i64, trace: str, errors: bool, route: i64, ceiling:
     sql"SELECT seq,at,event,request_id,method,pattern,route,status,duration_us,stages,job_id,attempt FROM rain_events WHERE seq>$cursor AND seq<=$ceiling AND ($trace='' OR request_id=$trace OR job_id IN (SELECT l.job_id FROM rain_trace_jobs l JOIN rain_events e ON e.seq=l.seq WHERE e.request_id=$trace)) AND ($route<0 OR route=$route) AND (status>=$threshold OR stages='Unsuccessful') ORDER BY seq LIMIT 100".query_as<Event>()?
 }
 
-priv fn debug_error(message: str) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":false,\"error\":${std.json.encode(message)}}\n") ?? return 1u8
+priv fn debug_error(message: str, code: str = "debug_error", next: str = "rain doctor") -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":false,\"code\":${std.json.encode(code)},\"error\":${std.json.encode(message)},\"next\":${std.json.encode(next)}}\n") ?? return 1u8
     1u8
 }
 
@@ -399,8 +399,10 @@ priv fn replay_http(row: ReplayCase, method: http.Method, cookie: str, body: str
         let seed = fingerprint("synthetic replay")
         if cookie.is_empty() { req = req.header("Cookie","rain_csrf=$seed") }
         let token = csrf_token(cookie_value(cookie,"rain_session"),seed)
-        if keyed && row.status == 303 {
-            return req.header("Content-Type","application/x-www-form-urlencoded").body_text("_csrf=$token&_idempotency=synthetic-replay-key&$body")
+        if row.status == 303 {
+            let prefix = if keyed { "_csrf=$token&_idempotency=synthetic-replay-key" } else { "_csrf=$token" }
+            let form_body = if body.is_empty() { prefix } else { "$prefix&$body" }
+            return req.header("Content-Type","application/x-www-form-urlencoded").body_text(form_body)
         }
         req = req.header("X-CSRF-Token",token)
         if keyed { req = req.header("Idempotency-Key","synthetic-replay-key") }
@@ -412,8 +414,7 @@ priv fn replay_http(row: ReplayCase, method: http.Method, cookie: str, body: str
 
 // main closes the source database before providing the isolated WebTests layers.
 priv fn replay_request(row: ReplayCase) -> ReplayResult needs { http.App, Trace, sql.Db, Sessions, std.sys.Random } fails { sql.Error } {
-    migrate()?
-    web_schema()?
+    install_runtime()?
     let method: http.Method = match row.method {
         "GET" => .Get, "POST" => .Post, "DELETE" => .Delete, "PUT" => .Put, "HEAD" => .Head,
         _ => fail sql.Error.Usage,

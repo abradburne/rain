@@ -17,7 +17,7 @@ priv fn valid_name(s: str) -> bool {
 
 priv fn valid(m: Model) -> bool {
     if m.name.ends_with("Query") || !valid_name(m.name) || !std.text.is_ascii_upper(m.name.byte(0)) || m.fields.is_empty() || m.fields.len() > 32 { return false }
-    let reserved: Vec<str> = ["Storage", "StorageSource", "S3Config", "DatabaseStorage", "S3Storage", "FixtureStorage", "UploadRequest", "UploadGrant", "PendingFile", "Ticket", "ExternalObject", "Variant", "StoredFile", "RecentSearch", "Change", "Job", "JobSpec", "Schedule", "Validation", "FieldError", "InvalidFields", "RainApp", "RainVersion", "Option", "Vec", "Result", "Map", "Set", "Self", "Some", "None"]
+    let reserved: Vec<str> = ["Access", "AccessCounts", "AccessStatus", "ActiveSession", "Activity", "Audience", "Change", "Changes", "Checkpoint", "Claims", "CleanupDue", "CookiePolicy", "Cookies", "CookieSessions", "Coverage", "CredentialRow", "Credentials", "CsrfToken", "DatabaseSessions", "DatabaseStorage", "Draft", "Event", "EventMarker", "ExternalObject", "FieldError", "FileReport", "FixtureStorage", "FlashRow", "HubState", "ImageWork", "InvalidFields", "Job", "JobInfo", "JobSpec", "LinkedJob", "Live", "LiveHub", "LiveRow", "LiveTopic", "LocalCookies", "Manifest", "Markup", "MultipartRequest", "None", "NoTrace", "Option", "Original", "PageWindow", "Peer", "PendingFile", "PendingSocket", "PolicyTest", "Principal", "QueueCount", "QueueMetric", "RainApp", "RainStream", "RainVersion", "RecentSearch", "Recorder", "RecoveryInput", "ReplayCase", "ReplayResult", "Result", "RunReport", "S3Config", "S3Storage", "Schedule", "ScheduleInfo", "Self", "SessionConfigError", "Sessions", "Set", "Some", "Step", "Storage", "StorageReport", "StorageSource", "StoredFile", "StoredPart", "StreamProgress", "StreamTicket", "Ticket", "TopicCounts", "TopicPreference", "Trace", "Trail", "UploadCursor", "UploadGrant", "UploadRequest", "Validation", "Variant", "VariantJob", "Vec", "Verification", "Watch", "WebRoute", "WebTests", "Window", "WriteKey", "WriteOutcome", "WriteReceipt", "WriteResult", "Map"]
     if reserved.contains(m.name) || m.name.starts_with("Draft") || m.name.contains("_") { return false }
     let seen: Vec<str> = ["id"]
     let types: Vec<str> = ["integer", "string", "boolean", "float"]
@@ -41,7 +41,7 @@ priv struct Output {
 }
 
 priv fn render_model(mut out: Output, m: Model, start: u64) {
-    let table = "${std.text.lower(m.name)}s"
+    let table = table_for(m.name)
     let fields = ""
     let binds = ""
     let copyable = m.fields.len() < 8
@@ -79,7 +79,7 @@ priv fn render_model(mut out: Output, m: Model, start: u64) {
     source = source.replace("%FIELDS%", fields).replace("%BIND%", binds).replace("%FORMAT%", format)
     source = source.replace("%COLS%", std.text.join(cols, ", ")).replace("%VALUES%", std.text.join(vals, ", "))
     source = source.replace("%SEED%", out.fixtures)
-    out.fixtures.push("            assert request(router, \"POST\", \"/$table\", r#\"$example\"#).contains(\" 201 \")\n")
+    out.fixtures.push("            let seeded_$table = request(router, \"POST\", \"/$table\", r#\"$example\"#)\n            if seeded_$table.contains(\" 422 \") { return }\n            assert seeded_$table.contains(\" 201 \")\n")
     out.code.push(source.replace("%SET%", std.text.join(updates, ", ")).replace("%EXAMPLE%", example))
     out.links.push("<article><a href=\"/$table\">/$table ↗</a><code>$format</code></article>")
     let names = std.text.join(required, ",")

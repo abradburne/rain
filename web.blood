@@ -227,7 +227,7 @@ priv fn access_command(args: Vec<str>) -> u8 needs { sql.Db, std.sys.Random, std
         let now = web_now()
         let expires = now+RECOVERY_TTL
         if !grant_recovery(id,fingerprint(raw),now)? { return debug_error("Account is unavailable for recovery") }
-        std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":true,\"account_id\":$id,\"recovery_code\":\"$raw\",\"expires\":$expires}\n") ?? return 1u8
+        std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":true,\"contains_secret\":true,\"account_id\":$id,\"recovery_code\":\"$raw\",\"expires\":$expires}\n") ?? return 1u8
         return 0u8
     }
     if args.len() == 2 && args[1] == "invite" {
@@ -237,7 +237,7 @@ priv fn access_command(args: Vec<str>) -> u8 needs { sql.Db, std.sys.Random, std
         let expires = now+86400
         let _ = sql"DELETE FROM rain_invites WHERE expires<=$now".exec()?
         let _ = sql"INSERT INTO rain_invites(token,expires) VALUES($token,$expires)".exec()?
-        std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":true,\"invite\":\"$raw\",\"expires\":$expires}\n") ?? return 1u8
+        std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":true,\"contains_secret\":true,\"invite\":\"$raw\",\"expires\":$expires}\n") ?? return 1u8
         return 0u8
     }
     if args.len() != 3 { return debug_error("Expected access status ID, invite, recover ID, suspend ID, resume ID, revoke ID or reset --all") }
@@ -254,14 +254,40 @@ priv fn access_command(args: Vec<str>) -> u8 needs { sql.Db, std.sys.Random, std
 }
 
 priv fn charge(subject: str, minute: i64, limit: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"INSERT INTO rain_attempts(subject,minute,hits) VALUES($subject,$minute,1) ON CONFLICT(subject) DO UPDATE SET hits=CASE WHEN rain_attempts.minute=excluded.minute THEN rain_attempts.hits+1 ELSE 1 END,minute=excluded.minute RETURNING hits".scalar<i64>()? <= limit
+    let hits = sql"INSERT INTO rain_attempts(subject,minute,hits) VALUES($subject,$minute,1) ON CONFLICT(subject) DO UPDATE SET hits=CASE WHEN rain_attempts.minute=excluded.minute THEN rain_attempts.hits+1 ELSE 1 END,minute=excluded.minute RETURNING hits".scalar<i64>()?
+    if hits == 1 { let _ = sql"DELETE FROM rain_attempts WHERE minute<$minute".exec()? }
+    hits <= limit
 }
 
-priv fn admit_credential(name: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+priv fn client_bucket(req: http.Request) -> str {
+    let forwarded = req.header("x-forwarded-for") ?? ""
+    if !forwarded.is_empty() {
+        let parts = forwarded.split(",")
+        let i = parts.len()
+        while i > 0 {
+            i -= 1
+            let candidate = parts[i].trim()
+            if !candidate.is_empty() { return candidate.clone() }
+        }
+    }
+    let real = (req.header("x-real-ip") ?? "").trim()
+    if !real.is_empty() { return real.clone() }
+    "local"
+}
+
+priv fn admit_credential(client: str, name: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
     let minute = now/60
-    let _ = sql"DELETE FROM rain_attempts WHERE minute<$minute".exec()?
-    if !charge("service",minute,60)? { return false }
-    charge(fingerprint(name),minute,6)?
+    if !charge(fingerprint("ip/$client"),minute,60)? { return false }
+    charge(fingerprint("cred/$client/${std.text.lower(name)}"),minute,6)?
+}
+
+priv fn valid_account_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 48 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 32 || b > 126 { return false }
+    }
+    true
 }
 
 priv const WEB_VERSION: i64 = 4
@@ -640,10 +666,11 @@ priv const BROWSER: str = r####"<script>
   const flash=document.getElementById('rain-flash')
   function announce(message) {
     clearTimeout(timer)
+    if(!flash)return
     flash.textContent=message||''
     if(message)timer=setTimeout(()=>flash.textContent='',4000)
   }
-  announce(flash.textContent)
+  if(flash)announce(flash.textContent)
   const local=path=>{
     const url=new URL(path,location.href)
     if(url.origin!==location.origin)throw Error('Expected a same-origin URL')
@@ -680,7 +707,8 @@ priv const BROWSER: str = r####"<script>
       headers['X-CSRF-Token']=fields.get('_csrf')
     }else headers['X-CSRF-Token']=(await (await request('/auth/csrf')).json()).token
     const res=await request(action,{method,headers,signal:options.signal,body:JSON.stringify(data)})
-    const value=res.status===204?null:await res.json()
+    const text=res.status===204?'':await res.text()
+    const value=text?JSON.parse(text):null
     if(field&&field.value===keys[0]){
       field.defaultValue=field.value=newWriteKey()
       attempts.delete(form)
@@ -759,8 +787,10 @@ priv const BROWSER: str = r####"<script>
   }
   async function visit(path,historyMode='push'){
     const url=local(path),ticket=++navigation
+    const versionEl=document.getElementById('rain-version')
+    const version=versionEl?versionEl.textContent:''
     let res
-    try{res=await request(url,{headers:{'X-Inertia':'true','X-Inertia-Version':document.getElementById('rain-version').textContent,Accept:'application/json'}})}
+    try{res=await request(url,{headers:{'X-Inertia':'true','X-Inertia-Version':version,Accept:'application/json'}})}
     catch(e){
       if(ticket!==navigation)return
       if(e.status===409){location.assign(url);return}
@@ -770,15 +800,17 @@ priv const BROWSER: str = r####"<script>
     if(res.headers.get('X-Inertia')!=='true'){location.assign(url);return}
     const page=await res.json()
     if(ticket!==navigation)return
-    if(page.version!==document.getElementById('rain-version').textContent){location.assign(url);return}
-    if(historyMode==='push'&&url.href!==location.href)history.pushState(null,'',url)
-    if(historyMode==='replace')history.replaceState(null,'',url)
+    if(page.version!==version){location.assign(url);return}
+    const dest=page.url?local(page.url):url
+    if(historyMode==='push'&&dest.href!==location.href)history.pushState(null,'',dest)
+    if(historyMode==='replace')history.replaceState(null,'',dest)
     const {html,...metadata}=page
     window.Rain.page=metadata
     document.title=page.title
     announce(page.flash)
     const before=new CustomEvent('rain:render',{detail:page,cancelable:true})
-    if(document.dispatchEvent(before))document.getElementById('rain-page').innerHTML=page.html
+    const pageEl=document.getElementById('rain-page')
+    if(document.dispatchEvent(before)&&pageEl)pageEl.innerHTML=page.html
     document.dispatchEvent(new CustomEvent('rain:page',{detail:page}))
     return page
   }
@@ -966,7 +998,7 @@ pub fn write_once<T>(
         // our transaction ends. A rollback leaves no claim to strand a retry.
         let won = tx.exec(sql"INSERT INTO rain_writes(token,account_id,signature,result_id,expires) VALUES($token,$account,$signature,0,$expires) ON CONFLICT(token) DO UPDATE SET signature=excluded.signature,result_id=0,expires=excluded.expires WHERE rain_writes.expires<=$now")?
         if won == 0 {
-            let row = tx.query_one<WriteReceipt>(sql"SELECT signature,result_id FROM rain_writes WHERE token=$token AND account_id=$account")?
+            let .Some(row) = tx.query_opt<WriteReceipt>(sql"SELECT signature,result_id FROM rain_writes WHERE token=$token AND account_id=$account")? else { return .Unavailable }
             if row.signature != signature { return .Conflict }
             if row.result_id < 1 { return .Unavailable }
             let .Some(value) = reload(row.result_id)? else { return .Unavailable }
@@ -1013,6 +1045,9 @@ pub fn write_response<T: std.Json>(req: http.Request, outcome: WriteOutcome<T>, 
         }
         http.Response.empty(303).with_header("Location",location)
     } else {
+        if (req.header("x-rain-form") ?? "") == "true" && !replayed && !message.is_empty() {
+            optional_flash(flash_key(req),message)
+        }
         match outcome {
             .Created(value) => http.Response.json(201,value),
             .Replayed(value) => http.Response.json(201,value),
@@ -1117,6 +1152,7 @@ priv fn render_page<T: std.Json>(req: http.Request, component: str, title: str, 
     let visit = (req.header("x-inertia") ?? "") == "true"
     if !visit && (req.header("hx-request") ?? "") == "true" { return fragment_response(move content) }
     let url = std.text.from_utf8_slice(req.path()) ?? return forbidden()
+    if url.starts_with("//") { return forbidden() }
     if !req.query().is_empty() {
         let query = std.text.from_utf8_slice(req.query()) ?? return forbidden()
         url.push("?$query")
@@ -1152,6 +1188,7 @@ priv fn csrf_valid(req: http.Request, raw: str) -> bool needs { Cookies } {
 }
 
 priv fn signup(name: str, salt: str, digest: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT count(*) FROM rain_accounts WHERE lower(name)=lower($name)".scalar<i64>()? > 0 { fail sql.Error.UniqueViolation }
     let _ = sql"INSERT INTO rain_accounts(name,salt,digest) VALUES($name,$salt,$digest)".exec()?
     let id = sql"SELECT id FROM rain_accounts WHERE name=$name".scalar<i64>()?
     web_registered(id, name)?
@@ -1200,11 +1237,12 @@ priv fn recover_account(req: http.Request, raw: str) -> http.Response
     let name = input.name.trim()
     let fields = Validation {}
     fields.length("name",name,1,48)
+    fields.require("name",valid_account_name(name),"invalid_characters")
     fields.length("password",input.password,12,256)
     if !fields.errors.is_empty() { return fields.response() }
     if input.code.len() != 64 { return invalid_recovery() }
     let now = web_now()
-    if !admit_credential(name,now)? { return http.Response.error_json(429,"rate_limit","Try again next minute") }
+    if !admit_credential(client_bucket(req),name,now)? { return http.Response.error_json(429,"rate_limit","Try again next minute") }
     let token = fingerprint(input.code)
     let .Some(id) = sql"SELECT r.account_id FROM rain_recoveries r JOIN rain_accounts a ON a.id=r.account_id WHERE r.token=$token AND r.expires>$now AND a.name=$name".scalar_opt<i64>()? else { return invalid_recovery() }
     let salt = nonce()?
@@ -1229,9 +1267,10 @@ priv fn authenticate(req: http.Request, register: bool, registration: str) -> ht
     let name = c.name.trim()
     let fields = Validation {}
     fields.length("name",name,1,48)
+    fields.require("name",valid_account_name(name),"invalid_characters")
     fields.length("password",c.password,12,256)
     if !fields.errors.is_empty() { return fields.response() }
-    if !admit_credential(name,web_now())? { return http.Response.error_json(429,"rate_limit","Try again next minute") }
+    if !admit_credential(client_bucket(req),name,web_now())? { return http.Response.error_json(429,"rate_limit","Try again next minute") }
     let id: i64 = 0
     let verified_salt = ""
     if register {
@@ -1395,6 +1434,11 @@ priv fn guarded(req: http.Request, token: str, registration: str) -> http.Respon
     }
     if form_request(req) && response.status >= 400 && response.status < 500 && (req.route_id() == 900001 || req.route_id() == 900002) && response.status != 403 {
         let message = match response.status { 409 => "Name already in use", 422 => "Check your name and password length", 429 => "Try again in a minute", _ => "Incorrect name or password" }
+        if !token.is_empty() && (Sessions.resolve(token,false) ?? .None).is_none() {
+            let seed = nonce() ?? return response
+            set_flash(fingerprint("guest/$seed"),message) ?? return response
+            return web_after(req,guest_response(http.Response.empty(303).with_header("Location","/"),seed))
+        }
         set_flash(flash_key(req),message) ?? return response
         return web_after(req,http.Response.empty(303).with_header("Location","/"))
     }
@@ -1522,7 +1566,7 @@ priv fn subscribed(w: Watch) -> bool needs { Sessions, sql.Db } {
 
 priv fn pump_peer(mut p: Peer, now: u64, t: http.SocketTransport) -> bool needs { Sessions, std.sys.Net, sql.Db } {
     if p.stalled_until != 0 && now >= p.stalled_until { return false }
-    if p.dirty || p.sent < p.tx.len() || now - p.checked >= 5000 {
+    if p.dirty || now - p.checked >= 5000 {
         if !subscribed(p.watch) { return false }
         p.checked = now
     }
@@ -1604,6 +1648,10 @@ priv layer LiveHub: Live needs { Sessions, std.sys.Net, std.sys.Clock, sql.Db } 
             // A failed upgrade may release its reactor slot before detach.
             let _ = s.pending.remove(id.slot)
             if s.peers.len()+s.pending.len() >= 256 { return false }
+            let account_sockets: u64 = 0
+            for p in s.peers { if p.watch.account == watch.account { account_sockets += 1 } }
+            for entry in s.pending.values() { if entry.watch.account == watch.account { account_sockets += 1 } }
+            if account_sockets >= 8 { return false }
             s.pending.insert(id.slot,PendingSocket { generation:id.gen,watch:watch.clone() })
             true
         }
@@ -1628,9 +1676,6 @@ priv layer LiveHub: Live needs { Sessions, std.sys.Net, std.sys.Clock, sql.Db } 
                         for p in mut s.peers { if affected(p.watch,batch) { p.dirty = true } }
                     },
                     .Err(_) => {
-                        for p in s.peers { transport.close(p.fd) }
-                        s.peers.clear()
-                        s.cursor = -1
                         return
                     },
                 }
@@ -1646,7 +1691,8 @@ priv layer LiveHub: Live needs { Sessions, std.sys.Net, std.sys.Clock, sql.Db } 
 
 priv fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     let routes = endpoints()
-    for i in 0..routes.len() { b.add_endpoint(routes[i].with_max_body(65536),i.to_u32())? }
+    if routes.len() > 0 { b.add_endpoint(routes[0].with_max_body(65536),0u32)? }
+    if routes.len() > 1 { b.add_endpoint(routes[1].with_max_body(65536),1u32)? }
     b.add_endpoint(http.get_route("/auth/csrf"),900006)?
     contract_routes(mut b)?
     b.add_endpoint(http.post_route("/auth/recover").with_max_body(8192),900009)?
@@ -1670,9 +1716,12 @@ priv fn probe() -> http.Response needs { sql.Db } {
 
 // Apply common headers to errors as well as handler responses. Applications
 // can set a custom CSP, CORP or Referrer-Policy in web_after.
-priv fn protect_response(move response: http.Response) -> http.Response {
+priv fn protect_response(move response: http.Response) -> http.Response needs { Cookies } {
     if response.content_type.starts_with("text/html") && response.header("Content-Security-Policy").is_none() {
         response = response.with_added_header("Content-Security-Policy",VIEW_POLICY)
+    }
+    if Cookies.secure() && response.header("Strict-Transport-Security").is_none() {
+        response = response.with_added_header("Strict-Transport-Security","max-age=31536000; includeSubDomains")
     }
     if response.header("Cross-Origin-Resource-Policy").is_none() {
         response = response.with_added_header("Cross-Origin-Resource-Policy","same-origin")
@@ -2205,6 +2254,67 @@ test "recovery requires CSRF and a signed-out browser, then requires login with 
     }
 }
 
+priv fn credential_request(path: str, name: str, password: str) -> http.TestReq {
+    let seed = fingerprint("guest")
+    let body = std.json.encode(Credentials { name:name.clone(),password:password.clone() })
+    http.TestReq.new(.Post,path).header("Cookie","rain_csrf=$seed").header("Content-Type","application/json").header("X-CSRF-Token",csrf_token("",seed)).body_text(body)
+}
+
+test "login accepts only the exact password of the named account" {
+    provide { WebTests } {
+        install_runtime()?
+        let secret = "Correct horse battery"
+        let other = "a different password"
+        // Cy shares Ada's password, so equal digests would mean the salt is unused.
+        for (name,password) in [("Ada",secret.clone()),("Ben",other.clone()),("Cy",secret.clone())] {
+            assert http.call_req(credential_request("/auth/register",name,password)).status == 200
+        }
+        assert sql"SELECT count(DISTINCT digest) FROM rain_accounts".scalar<i64>()? == 3
+        assert sql"SELECT count(*) FROM rain_accounts WHERE digest LIKE '%horse%'".scalar<i64>()? == 0
+        let sessions = sql"SELECT count(*) FROM rain_sessions".scalar<i64>()?
+        let refused: Vec<(str,str)> = [("Ada",other.clone()),("Ada","correct horse battery"),("Ada","Correct horse batter"),("Ada","Correct horse battery "),("Ben",secret.clone()),("Nobody",secret.clone())]
+        let body = ""
+        for (name,password) in refused {
+            // Keep the attempt limit out of this test.
+            sql.exec_script("DELETE FROM rain_attempts")?
+            let result = http.call_req(credential_request("/auth/login",name,password))
+            assert result.status == 401
+            assert !result.has_header("Set-Cookie")
+            // An unknown name must look the same as a wrong password.
+            let text = result.body_text()?
+            assert body.is_empty() || text == body
+            body = text
+        }
+        assert sql"SELECT count(*) FROM rain_sessions".scalar<i64>()? == sessions
+        sql.exec_script("DELETE FROM rain_attempts")?
+        let signed = http.call_req(credential_request("/auth/login","Ada",secret))
+        assert signed.status == 200
+        let raw = cookie_value(signed.headers_all("Set-Cookie")[0],"rain_session")
+        let me = as_user("rain_session=$raw",.Get,"/auth/me")
+        assert me.status == 200
+        assert me.body_text()?.contains("Ada")
+    }
+}
+
+test "a native form with a wrong password redirects without a session" {
+    provide { WebTests } {
+        install_runtime()?
+        assert http.call_req(credential_request("/auth/register","Ada","Correct horse battery")).status == 200
+        let sessions = sql"SELECT count(*) FROM rain_sessions".scalar<i64>()?
+        let seed = fingerprint("guest")
+        let csrf = csrf_token("",seed)
+        let form = http.TestReq.new(.Post,"/auth/login").header("Cookie","rain_csrf=$seed").header("Content-Type","application/x-www-form-urlencoded")
+        let refused = http.call_req(form.clone().body_text("_csrf=$csrf&name=Ada&password=correct+horse+battery"))
+        assert refused.status == 303
+        for cookie in refused.headers_all("Set-Cookie") { assert !cookie.contains("rain_session") }
+        assert sql"SELECT count(*) FROM rain_sessions".scalar<i64>()? == sessions
+        let signed = http.call_req(form.body_text("_csrf=$csrf&name=Ada&password=Correct+horse+battery"))
+        assert signed.status == 303
+        assert !cookie_value(signed.headers_all("Set-Cookie")[0],"rain_session").is_empty()
+        assert sql"SELECT count(*) FROM rain_sessions".scalar<i64>()? == sessions+1
+    }
+}
+
 test "invitations expire and a consumed code cannot be reused" {
     provide { WebTests } {
         install_runtime()?
@@ -2214,10 +2324,11 @@ test "invitations expire and a consumed code cannot be reused" {
         assert !take_invite(raw,20)?
         assert take_invite(raw,19)?
         assert !take_invite(raw,19)?
-        for _ in 0..6 { assert admit_credential("Ada",120)? }
-        assert !admit_credential("Ada",120)?
-        assert admit_credential("Another",120)?
-        assert admit_credential("Ada",180)?
+        for _ in 0..6 { assert admit_credential("198.51.100.1","Ada",120)? }
+        assert !admit_credential("198.51.100.1","Ada",120)?
+        assert admit_credential("198.51.100.1","Another",120)?
+        assert admit_credential("198.51.100.2","Ada",120)?
+        assert admit_credential("198.51.100.1","Ada",180)?
     }
 }
 
@@ -2532,15 +2643,9 @@ priv fn web_allowed(_user: Principal, _req: http.Request) -> bool needs { sql.Db
 
 priv fn web_subscribe(user: Principal, topic: i64) -> bool needs { sql.Db } fails { sql.Error } { topic == user.id }
 
-priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { Trace, sql.Db, Live, std.sys.Clock } fails { sql.Error } {
-    if req.method() == .Get || req.method() == .Head { return dispatch(req)? }
-    sql.tx_write(|mut tx: sql.Tx| -> http.Response {
-        provide { sql.InTx(tx.id()) } {
-            let result = dispatch(req)?
-            if result.status < 300 { live_change([user.id],[])? }
-            result
-        }
-    })?
+priv fn web_action(_user: Principal, _req: http.Request) -> http.Response needs { Trace, sql.Db, Live, std.sys.Clock } fails { sql.Error } {
+    // Match typed_route(req) to handle routes declared with x-rain-route in web.json.
+    forbidden()
 }
 "######
 
@@ -3198,6 +3303,16 @@ priv fn install_web() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.
     if std.sys.Fs.read_text("rain_jobs.blood")? != JOBS_TEXT { return reject("Generated jobs runtime changed")? }
     for path in ["rain_debug.blood","debug.blood","storage.blood","rain_storage.blood","rain_content.blood","web.json","views/layout.rain","views/logout.rain","views/home.rain","views/signin.rain","web_app.blood","rain_views.blood"] {
         if std.sys.Fs.exists(path)? { return reject("Refusing to overwrite $path")? }
+    }
+    if std.sys.Fs.exists("views")? {
+        for entry in std.sys.Fs.list("views")? {
+            if entry.name.ends_with(".rain") {
+                let existing = std.sys.Fs.read_text("views/${entry.name}")?
+                if compile_view(entry.name[0..entry.name.len()-5].clone(),existing).is_none() {
+                    return reject("views/${entry.name}: invalid name, unfinished markup or unsafe binding. Fix or remove it before running rain web","invalid_view","rain views --check")?
+                }
+            }
+        }
     }
     std.sys.Fs.make_dir_all("views")?
     std.sys.write_text("views/layout.rain",LAYOUT_TEXT)?

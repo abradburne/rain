@@ -11,7 +11,7 @@ rain context
 rain context find message
 rain context model Message
 rain context route create_messages
-rain generate model Event title:string --dry-run --brief
+rain generate model Milestone title:string --dry-run --brief
 rain verify --plan
 ```
 
@@ -31,7 +31,7 @@ For a lost POST response, first run `rain context route create_messages` in Embe
 
 ## Preview before writing
 
-`rain generate model Event title:string --dry-run --brief` returns the exact migration. For plain CRUD projects the nested client_comparison describes added, removed or changed generated signatures. The outer ok reports whether the preview succeeded. A false client_comparison.ok flags API impact for review. Check omitted before treating the operation list as complete. Repeat the preview without --brief for the proposed OpenAPI document.
+`rain generate model Milestone title:string --dry-run --brief` returns the exact migration. For plain CRUD projects the nested client_comparison describes added, removed or changed generated signatures. The outer ok reports whether the preview succeeded. A false client_comparison.ok flags API impact for review. Check omitted before treating the operation list as complete. Repeat the preview without --brief for the proposed OpenAPI document.
 
 In a web app, previews set contract to null because model generation does not edit web.json. To review a public API change, save `rain routes` to a new baseline file before editing. Run `rain client --compare BASELINE.json` afterwards. Review authorization, non-success responses and behavior separately.
 
@@ -55,7 +55,7 @@ Use the JSON schema_version and ok fields with the process exit code. Brief test
 | Result code | What to inspect |
 | --- | --- |
 | passed | Confirm the picked count and filter scope. |
-| tests_failed | Up to five issue names and source locations. Use rerun_argv for the first issue when present. |
+| tests_failed or test_failed | Up to five issue names and source locations. `rain verify` wraps a brief test failure in `test_failed` with the nested `tests_failed` report. Use rerun_argv for the first issue when present. |
 | tests_refused | Check the compiler diagnostic code and source location. A load failure may have no individual test name. |
 | no_matching_tests | Discover actual names with rain test --list, then choose a different substring. |
 | test_report_invalid or check_report_invalid | Inspect the full Blood result before trusting the verdict. |

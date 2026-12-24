@@ -66,7 +66,13 @@ priv fn verify_app(args: Vec<str>, history: Vec<Model>, models: Vec<Model>) -> u
             }
         } else { return reject("Unknown verification step","unknown_check","rain verify --plan")? }
     }
-    emit("{\"schema_version\":1,\"ok\":true,\"scoped\":$scoped,\"ran\":${std.json.encode(checks)}}")?
+    let full_checks = verification_steps([],web,std.sys.Fs.exists("deploy")?,std.sys.Fs.exists("rain_client.ts")?)
+    let skipped: Vec<str> = []
+    for c in full_checks { if !checks.contains(c) { skipped.push(c.clone()) } }
+    if scoped {
+        return emit("{\"schema_version\":1,\"ok\":true,\"scoped\":true,\"ran\":${std.json.encode(checks)},\"skipped\":${std.json.encode(skipped)},\"note\":\"Scoped verification checked only the supplied paths. Run rain verify before handoff.\"}")?
+    }
+    emit("{\"schema_version\":1,\"ok\":true,\"scoped\":false,\"ran\":${std.json.encode(checks)}}")?
 }
 
 test "verification narrows only known paths and deduplicates checks" {
@@ -82,6 +88,7 @@ test "verification narrows only known paths and deduplicates checks" {
 priv fn verify_types() -> AgentReport needs { std.sys.Process } {
     let command = std.sys.argv_command(["blood","--json","check"])
     command.stdout = .Capture
+    command.stderr = .Capture
     let result = std.sys.Process.run_status(command) ?? return agent_error("check_runner_failed","Could not run Blood type checking.","blood check")
     if result.status is .Code { code } { return type_result(result.stdout,code) }
     agent_error("check_interrupted","Blood type checking exited abnormally.","blood check")

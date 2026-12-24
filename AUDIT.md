@@ -4,7 +4,7 @@ Rain remains in preview. These checks cover local single-process and multi-proce
 
 ## Repeatable checks
 
-1. Run `blood test`, `blood check` and `blood lint` in Rain. Build the CLI and generate a fresh web project. Run `rain runtime --check`. Compare the generated entrypoint and runtime with the project under review. Preserve application-specific changes.
+1. Run `blood test`, `blood check` and `blood lint` in Rain, then `scripts/test-apps.sh` to test the embedded runtimes in fresh apps. Build the CLI and generate a fresh web project. Run `rain runtime --check`. Compare the generated entrypoint and runtime with the project under review. Preserve application-specific changes.
 2. In [Ember](https://github.com/abradburne/ember-rain), run `rain views --check`, `rain client --check`, `rain deploy --check` and `rain test --json`. Check the exit status of each command. Run `rain release` to produce the local binary and manifest.
 3. On a copy of a database from before the runtime ledger, expect `runtime.pending` even when model pending is zero. Check that readiness fails. Force the application backfill to fail on a disposable copy and confirm that the ledger stays pending. Remove the injected failure, migrate twice and check readiness. A second run must leave the same version and data.
 4. Exercise both session stores with SQLite and PostgreSQL. Test single-use invitation redemption, suspension with an open socket, resume, session revocation, idle expiry and restore reset. Confirm that an old cookie cannot regain access. In production mode omit the registration setting and confirm startup fails.

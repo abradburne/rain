@@ -32,10 +32,35 @@ priv fn allow_script(mut allowed: Vec<str>, body: str) {
 
 priv fn compile_view(name: str, src: str) -> Option<str> {
     let scripts: Vec<str> = []
-    compile_template(name,src,mut scripts)
+    let styles: Vec<str> = []
+    compile_template(name,src,mut scripts,mut styles)
 }
 
-priv fn compile_template(name: str, src: str, mut scripts: Vec<str>) -> Option<str> {
+priv fn raw_tag_match(tag: str, raw: str) -> bool {
+    if !tag.starts_with("<$raw") { return false }
+    let n = raw.len() + 1
+    if tag.len() <= n { return false }
+    let b = tag.byte(n)
+    b == '>' || b == '/' || b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn find_raw_end(lower: str, raw: str, from: u64) -> Option<(u64, u64)> {
+    let needle = "</$raw"
+    let pos = from
+    while pos < lower.len() {
+        let hit = lower.find_from(needle,pos) ?? return .None
+        let after = hit + needle.len()
+        while after < lower.len() {
+            let b = lower.byte(after)
+            if b == ' ' || b == '\t' || b == '\n' || b == '\r' { after += 1 } else { break }
+        }
+        if after < lower.len() && lower.byte(after) == '>' { return .Some((hit, after + 1)) }
+        pos = hit + needle.len()
+    }
+    .None
+}
+
+priv fn compile_template(name: str, src: str, mut scripts: Vec<str>, mut styles: Vec<str>) -> Option<str> {
     if !valid_name(name) || src.contains("\"#####") { return .None }
     let lower = std.text.ascii_lower_str(src)
     let args: Vec<str> = []
@@ -65,11 +90,12 @@ priv fn compile_template(name: str, src: str, mut scripts: Vec<str>) -> Option<s
             if i >= src.len() || binding_in(src[tag..i]) { return .None }
             i += 1
             for raw in ["script", "style"] {
-                if lower[tag..i].starts_with("<$raw") {
-                    let end = lower.find_from("</$raw>",i) ?? return .None
+                if raw_tag_match(lower[tag..i], raw) {
+                    let (end, next_i) = find_raw_end(lower, raw, i) ?? return .None
                     if binding_in(src[i..end]) { return .None }
                     if raw == "script" { allow_script(mut scripts,src[i..end]) }
-                    i = end + raw.len() + 3
+                    else { allow_script(mut styles,src[i..end]) }
+                    i = next_i
                 }
             }
             continue
@@ -126,10 +152,11 @@ priv fn views(check: bool, quiet: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio 
     let output = VIEW_HEADER.clone()
     let functions: Vec<str> = []
     let scripts: Vec<str> = []
+    let styles: Vec<str> = []
     for file in files {
         let src = std.sys.Fs.read_text("views/$file")?
         let name = file[0..file.len()-5].clone()
-        let .Some(fn_text) = compile_template(name,src,mut scripts) else {
+        let .Some(fn_text) = compile_template(name,src,mut scripts,mut styles) else {
             return reject("views/$file: invalid name, unfinished markup or unsafe binding. Use {@field} or {+slot} in HTML text only","invalid_view","rain views --check")?
         }
         let signature = std.text.split_once(fn_text," {") ?? return reject("Invalid signature","invalid_view","rain views --check")?
@@ -150,8 +177,10 @@ priv fn views(check: bool, quiet: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio 
     let source = std.text.split_once(browser.after,"</script>") ?? return reject("Incomplete browser script. Check rain_web.blood")?
     allow_script(mut scripts,source.before)
     let hashes = std.text.join(scripts," ")
-    if hashes.len() > 4096 { return reject("Too many inline scripts. Move shared scripts to a same-origin file")? }
-    output.push("\npriv const VIEW_POLICY: str = \"base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'self'; script-src 'self' $hashes; script-src-attr 'none'\"\n")
+    let style_hashes = std.text.join(styles," ")
+    if hashes.len() + style_hashes.len() > 4096 { return reject("Too many inline scripts or styles. Move shared assets to same-origin files")? }
+    let style_src = if style_hashes.is_empty() { "'self'" } else { "'self' $style_hashes" }
+    output.push("\npriv const VIEW_POLICY: str = \"default-src 'self'; base-uri 'none'; frame-ancestors 'none'; frame-src 'none'; object-src 'none'; form-action 'self'; img-src 'self' data: blob:; style-src $style_src; script-src 'self' $hashes; script-src-attr 'none'\"\n")
     let digest = std.enc.hex_32(std.crypto.sha256("$runtime$output"))
     output.push("\npriv const VIEW_VERSION: str = \"$digest\"\n")
     let path = "rain_views.blood"
@@ -163,7 +192,7 @@ priv fn views(check: bool, quiet: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio 
     if check && changed { return reject("Views are stale. Run rain views","stale_views","rain views")? }
     if changed { std.sys.Fs.write_atomic(path, std.bytes.of_str(output))? }
     if quiet { return 0 }
-    emit("{\"ok\":true,\"changed\":$changed,\"views\":${std.json.encode(files)},\"signatures\":${std.json.encode(functions)},\"version\":\"$digest\"}")?
+    emit("{\"schema_version\":1,\"ok\":true,\"changed\":$changed,\"views\":${std.json.encode(files)},\"signatures\":${std.json.encode(functions)},\"version\":\"$digest\"}")?
 }
 
 test "views escape repeated text and reject unsafe contexts" {
@@ -190,9 +219,11 @@ test "typed slots preserve compiled markup and reject unsafe contexts" {
 
 test "view policy trusts only static script bodies and handles browser newlines" {
     let scripts: Vec<str> = []
-    assert compile_template("layout","<!-- <script>comment</script> --><SCRIPT defer>\r\nalert(1)\r</SCRIPT><main>{@title}</main><script>\nalert(1)\n</script>",mut scripts).is_some()
+    let styles: Vec<str> = []
+    assert compile_template("layout","<!-- <script>comment</script> --><script-loader></script-loader><SCRIPT defer>\r\nalert(1)\r</SCRIPT ><main>{@title}</main><script>\nalert(1)\n</script><style>body{color:#000}</style>",mut scripts,mut styles).is_some()
     assert scripts.len() == 1
+    assert styles.len() == 1
     assert scripts[0] == "'sha256-J8+4/wmqNoqVGih0Xof49bzVEIwR8aHhR5HvZK1wlzY='"
-    assert compile_template("layout","<script>{@title}</script>",mut scripts).is_none()
+    assert compile_template("layout","<script>{@title}</script>",mut scripts,mut styles).is_none()
     assert scripts.len() == 1
 }

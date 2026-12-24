@@ -218,3 +218,44 @@ test "web entrypoint hooks are emitted exactly once" {
     }
     assert source.split("install_runtime()?").len() == 3
 }
+
+test "reserved runtime type names are rejected as model names" {
+    for name in ["Event","Activity","Principal","Markup","Trace","Window","Step","Access","WriteResult"] {
+        assert !valid(Model { name:name.clone(), fields:["title:string"] })
+    }
+    assert valid(Model { name:"Milestone", fields:["title:string"] })
+}
+
+test "binary response preserves request body in generated client" {
+    let spec = r#"{"paths":{"/render":{"post":{"operationId":"renderPng","x-rain-route":true,"requestBody":{"content":{"application/json":{"schema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}}},"responses":{"200":{"content":{"image/png":{}}}}}}}}"#
+    let .Some(out) = bindings(spec,true) else { assert false; return }
+    assert out.client.contains("renderPng: (body: { \"text\": string }) => send<Blob>('POST', paths.renderPng(), body, true)")
+}
+
+test "upgrade refreshes drifted generated files while preserving migration history" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+        let models: Vec<Model> = [Model { name:"Milestone", fields:["title:string"] }]
+        let expected = generate(models)
+        let drifted = expected.replace("// Domain operations have no HTTP dependency.", "// drifted")
+        std.sys.write_text(FILE,drifted)?
+        std.sys.write_text("rain_jobs.blood","old jobs")?
+        assert cli(["upgrade","--dry-run"])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"dry_run\":true")
+        assert std.sys.Fs.read_text(FILE)? == drifted
+        std.sys.Stdio.Capture.clear_stdout()
+        assert cli(["upgrade"])? == 0
+        assert std.sys.Fs.read_text(FILE)? == expected
+        assert std.sys.Fs.read_text("rain_jobs.blood")? == JOBS_TEXT
+    }
+}
+
+test "test and generator flags accept order-independent placement" {
+    let .Some(a) = test_argv(["test","-k","auth","--brief"]) else { assert false; return }
+    let .Some(b) = test_argv(["test","--brief","-k","auth"]) else { assert false; return }
+    assert a == b
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+        std.sys.write_text(FILE,generate([]))?
+        assert cli(["generate","model","Milestone","title:string","--brief","--dry-run"])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"dry_run\":true")
+    }
+}
