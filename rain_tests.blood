@@ -156,3 +156,14 @@ test "multipart contract limits each request and exposes typed resume and progre
     assert web_jobs().contains("process_variants(job)?")
     assert !JOBS_TEXT.contains("process_variants")
 }
+
+test "web diagnostics are discoverable and replay switches to the test adapter" {
+    let _ = std.json.Doc.parse(HELP_TEXT)?
+    let _ = std.json.Doc.parse(WEB_INFO_TEXT)?
+    let source = debug_main(storage_main(MAIN_TEXT))
+    assert source.contains("provide { WebTests } { replay_result(")
+    assert source.contains("return debug_run(args,production)?")
+    assert web_jobs().contains("record_attempt(report)")
+    assert !JOBS_TEXT.contains("record_attempt(report)")
+    assert HELP_TEXT.contains("replay ID [--test]")
+}

@@ -4,6 +4,10 @@ An agent-first web framework for [Blood](https://github.com/anomalyco/blood). Ra
 
 [Developer site](https://bloodrain.dev/) · [Guides](https://bloodrain.dev/docs) · [Agent reference](https://bloodrain.dev/llms.txt) · [Website source](https://github.com/abradburne/rain-website)
 
+## Debug a web request
+
+Run `rain doctor` and `rain watch --once --errors`. Give the response’s X-Request-ID to `rain explain ID` to see where it failed and which jobs followed. Use `rain replay ID` to compare a synthetic request in memory or `rain replay ID --test` to generate a Blood test. See [debugging and privacy](DEBUGGING.md).
+
 ## Start with an API
 
 Install Blood 0.0.22 and put `blood` on your PATH. From this checkout on macOS or Linux, build the CLI and create an app outside the repository.
@@ -52,7 +56,7 @@ Use singular PascalCase names. Table and collection names lowercase the model an
 
 ## Migration limits
 
-Rain 0.2 supports forward-only table creation, scalar column additions and unique indexes. Added columns backfill with zero or an empty string. Define required references when creating a table. Review uniqueness against existing data first. No automatic down migrations, arbitrary SQL editing or schema introspection. Checksums verify migration history, not manual changes to live tables.
+Rain 0.0.1 supports forward-only table creation, scalar column additions and unique indexes. Added columns backfill with zero or an empty string. Define required references when creating a table. Review uniqueness against existing data first. No automatic down migrations, arbitrary SQL editing or schema introspection. Checksums verify migration history, not manual changes to live tables.
 
 ## Accounts, authorization and WebSockets
 

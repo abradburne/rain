@@ -321,7 +321,12 @@ priv fn validate_model(_change: Change, mut _errors: Validation) {}
 
 priv fn web_jobs() -> str {
     JOBS_TEXT.replace("fn run_one(queue: str, now: i64) -> RunReport needs { sql.Db","fn run_one(queue: str, now: i64) -> RunReport needs { Storage, sql.Db")
-        .replace("fn jobs_command(args: Vec<str>) -> u8 needs { sql.Db","fn jobs_command(args: Vec<str>) -> u8 needs { Storage, sql.Db")
+        .replace("fn jobs_command(args: Vec<str>) -> u8 needs { sql.Db","fn jobs_command(args: Vec<str>) -> u8 needs { std.sys.Env, Storage, sql.Db")
+        .replace("let report = run_one(value,at)?",r#"let report = run_one(value,at)?
+            if report.id > 0 && tracing((std.sys.Env.var("RAIN_ENV") ?? "") == "production") { record_attempt(report) catch { _err => std.sys.Stdio.eprintln("rain.trace write failed") } }"#)
+        .replace("result = std.json.encode(run_one(value,now)?)",r#"let report = run_one(value,now)?
+        if report.id > 0 && tracing((std.sys.Env.var("RAIN_ENV") ?? "") == "production") { record_attempt(report) catch { _err => std.sys.Stdio.eprintln("rain.trace write failed") } }
+        result = std.json.encode(report)"#)
         .replace("let done = execute_job(job,now) catch",r#"let done = run_claimed(job,now) catch"#)
         .replace("priv fn run_one(",r#"priv fn run_claimed(job: Job, now: i64) -> bool needs { Storage, sql.Db, std.sys.Clock } fails { sql.Error } {
     if job.worker == "rain.variants" { return process_variants(job)? }

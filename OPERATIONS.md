@@ -1,4 +1,4 @@
-# Operating Rain 0.2
+# Operating Rain 0.0.1
 
 ## Development
 
@@ -153,3 +153,7 @@ rain jobs list images
 The first command counts partial, fully received and expired streams. It samples up to 30 cursors and 30 outstanding image jobs, with a suggested next check. The second takes an attachment space and record ID. It reports part count, cached and unsupported variants and the latest job attempt. An empty job list is normal for non-images. A missing heartbeat with queued work warrants checking the worker process. Retry a discarded job only after fixing the cause. Check application authorization if both variants exist and a user still cannot see them.
 
 Include the images queue in worker monitoring. Use the storage timer for local database attachments too if you accept multipart uploads. The service uses the same deployment environment and removes expired partial data.
+
+## Investigate a failed request
+
+Run `./rain-app doctor` with the service environment. Follow [the debugging guide](DEBUGGING.md) to enable temporary recording on web and worker processes, correlate a response with its jobs and test a synthetic reproduction. Production defaults to tracing off. Budget for extra writes and protect the journal like other application data.
