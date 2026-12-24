@@ -50,16 +50,16 @@ test "preview, replay, conflicting schema and hand edits" {
 }
 
 test "adding columns preserves prior migration SQL and affects generated models" {
-    let history: Vec<Model> = [Model { name: "Room", fields: ["name:string"] }]
+    let history: Vec<Model> = [Model { name: "Project", fields: ["name:string"] }]
     let original = plan(history)[0].up.clone()
-    history.push(Model { name: "Room", op: "add", fields: ["open:boolean", "topic:string"] })
+    history.push(Model { name: "Project", op: "add", fields: ["open:boolean", "topic:string"] })
     let steps = plan(history)
     assert steps[0].up == original
     assert steps[1].up.contains("DEFAULT 0")
     assert steps[1].up.contains("DEFAULT ''")
     assert generate(history).contains("pub r#topic: str")
     assert project(history).is_some()
-    history.push(Model { name: "Room", op: "add", fields: ["name:string"] })
+    history.push(Model { name: "Project", op: "add", fields: ["name:string"] })
     assert project(history).is_none()
 }
 
@@ -76,15 +76,4 @@ test "references require earlier parents and unique indexes require actual colum
     assert step_if_valid(history, Model { op: "unique", name: "Post", fields: ["missing"] }).is_none()
     assert step_if_valid(history, Model { op: "unique", name: "Post", fields: ["title", "title"] }).is_none()
     assert step_if_valid(history, Model { op: "unique", name: "Post", fields: ["author_id", "title"] }).is_some()
-}
-
-test "chat starter uses the same checked schema and deterministic SQL plan" {
-    let history = chat_history()
-    let steps = plan(history)
-    assert steps.len() == 8
-    assert steps[5].up.contains("UNIQUE INDEX")
-    let code = generate(history)
-    assert code.contains("messages_by_room_id")
-    assert code.contains("parent_messages_creator_id")
-    assert code.contains("ALTER TABLE [messages]")
 }

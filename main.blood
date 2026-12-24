@@ -12,19 +12,12 @@ priv fn reject(message: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoErr
     1
 }
 
-priv fn create(name: str, chat: bool = false) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn create(name: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     if !valid_name(name) || std.sys.Fs.exists(name)? { return reject("Use a new app directory with a simple identifier")? }
     std.sys.Fs.make_dir_all("$name/.agents/skills/rain")?
     std.sys.write_text("$name/package.blood", MANIFEST_TEXT.replace("APPNAME", name))?
-    let history: Vec<Model> = []
-    if chat {
-        history = chat_history()
-        std.sys.write_text("$name/chat.blood", CHAT_TEXT)?
-        std.sys.write_text("$name/main.blood", MAIN_TEXT.replace("index_page()", "chat_page()"))?
-    } else {
-        std.sys.write_text("$name/main.blood", MAIN_TEXT)?
-    }
-    std.sys.write_text("$name/$FILE", generate(history))?
+    std.sys.write_text("$name/main.blood", MAIN_TEXT)?
+    std.sys.write_text("$name/$FILE", generate([]))?
     std.sys.write_text("$name/.gitignore", ".blood/\nrain.db*\n")?
     std.sys.write_text("$name/AGENTS.md", GUIDE_TEXT)?
     std.sys.write_text("$name/CLAUDE.md", "@AGENTS.md\n")?
@@ -46,7 +39,6 @@ priv fn run_blood(args: Vec<str>) -> u8 needs { std.sys.Process } fails { std.sy
 
 priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
     if args.is_empty() || args[0] == "help" || args[0] == "--help" { return emit(HELP_TEXT)? }
-    if args[0] == "new" && args.len() == 3 && args[2] == "--chat" { return create(args[1], true)? }
     if args[0] == "new" && args.len() == 2 { return create(args[1])? }
     if !std.sys.Fs.exists(FILE)? { return reject("Run from a Rain app root. See rain help")? }
     let old = std.sys.Fs.read_text(FILE)?
