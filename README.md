@@ -96,7 +96,7 @@ WebTests uses in-memory SQLite and the same cookie lookup, routes and applicatio
 
 ## Views
 
-Put trusted HTML in views/*.rain. A file named home.rain containing `<h1>Hello, {@name}</h1>` compiles to `view_home(name)`. Each distinct binding becomes a string parameter in order of first appearance. Rain escapes values in text nodes. Bindings inside tags, comments, script and style are rejected. Use Blood functions for logic. There is no arbitrary expression evaluation or raw insertion from user input.
+Put trusted HTML in views/*.rain. A file named home.rain containing `<h1>Hello, {@name}</h1>` compiles to `view_home(name)`. Each distinct text binding becomes a string parameter in order of first appearance. Rain escapes values in text nodes. Bindings inside tags, comments, script and style are rejected. Use Blood functions for logic. There is no arbitrary expression evaluation or raw insertion from user input.
 
 `rain views` writes rain_views.blood and rain_client.ts. `rain views --check` reports stale files without rewriting them. Test and serve refresh the generated file. Commit the sources and output together. This is a small context scanner, not a full HTML parser. Inspired by [Herb](https://herb-tools.dev/) and [HEEx](https://hexdocs.pm/phoenix_live_view/Phoenix.Component.html).
 
@@ -139,9 +139,41 @@ A missing or malformed key in cookie mode or an unknown store prevents startup. 
 
 The live listener checks Host and enforces the loopback Origin on writes and WebSocket upgrades. A matched HTTP request passes through CSRF verification, `web_before(req)`, session and route policy, then the handler. Returning `.Some(response)` from the before hook short-circuits dispatch. `web_after(req, move response)` can decorate success, rejection and database error responses. Socket upgrades use the separate subscription policy. The listener applies private no-store, nosniff and frame denial.
 
-GET /auth/csrf returns a JSON token. Retain the browser cookies and send the token in X-CSRF-Token on every write, including login, signup and logout. A guest uses a short-lived HttpOnly seed cookie. Once signed in the token derives from the current opaque or encrypted session cookie. Refresh after session changes. The starter forms, TypeScript client and WebTests helper handle this automatically. Use fetch or an HTML interaction library capable of setting headers. Plain form posts without a header are rejected. Never transmit the token in a URL.
+GET /auth/csrf returns a JSON token. Retain the browser cookies and send the token in X-CSRF-Token on every write, including login, signup and logout. A guest uses a short-lived HttpOnly seed cookie. Once signed in the token derives from the current opaque or encrypted session cookie. Refresh after session changes. The starter forms, TypeScript client and WebTests helper handle this automatically. URL-encoded native POST forms use a hidden _csrf field instead. Never transmit the token in a URL.
 
 For validation, collect failures in `let fields = Validation {}` with `fields.length("title",title,1,96)` (UTF-8 bytes) or `fields.require("status",allowed,"invalid_choice")`. Return `fields.response()` when `!fields.errors.is_empty()`. The 422 JSON response carries code, message and errors with field and code. Malformed JSON is handled separately.
+
+### Layouts, components and navigation
+
+Run `rain views --check` to get the compiled function signatures and asset version as JSON. A stale client, template or contract makes the check fail. Regenerate with `rain views` and run `blood check` to verify the calling code. The version covers the installed runtime, templates and public contract. Run `rain migrate` for the flash table even if no application migrations are pending.
+
+Each template returns `Markup`. Bind a string with `{@title}` and a rendered component with `{+body}`. Parameter order follows the first use of each binding. A component can compose another component or accumulate children with `Markup.append`. For example, save the following as views/card.rain.
+
+```html
+<section><h2>{@title}</h2>{+body}</section>
+```
+
+Pass a compiled component with `view_card("Account", view_logout(csrf))`. The compiler rejects mixed text and slot names, malformed bindings and interpolation in tags, comments, scripts and styles. Templates and manually constructed Markup are trusted source. Never wrap request data in a Markup literal. Compose text through escaped bindings.
+
+The default layout takes title, flash text, content and runtime in order. Keep the rain-page and rain-flash IDs and place the runtime slot after the page. Register persistent listeners in the layout. Scripts in swapped content are not initialized automatically.
+
+Use `render_page(req,component,title,props,content)` after authorization. Only pass client-visible props. The same renderer handles these requests.
+
+| Request | Result |
+| --- | --- |
+| Browser GET | Full HTML with initial metadata available through Rain.page |
+| HX-Request true | Body HTML only, without draining flash |
+| X-Inertia true | JSON with component, props, URL, title, version, flash and rendered HTML |
+| Accept application/json | The same JSON fields for API consumers |
+| Stale X-Inertia-Version on a visit | 409 with X-Inertia-Location for a full reload |
+
+For a JSON resource offering an optional HTML representation use `wants_fragment(req)`, `fragment_response(content)` and `private_variant(response)`. Apply the same authorization rules before negotiating the representation.
+
+- `<a href="/projects/1" data-rain-visit>Open</a>` or `Rain.visit('/projects/1')` performs a same-origin visit with back and forward navigation. Cancel rain:render to update your own UI from event.detail. Listen for rain:page after rendering. Rain.page holds the latest metadata. This is a Rain protocol inspired by Inertia. It does not implement the official client adapter or partial prop reloads.
+- `<a href="/projects" data-rain-target="#list">Refresh</a>` or `Rain.fragment('/projects','#list')` requests HTML. Choose replace, append or prepend with data-mode or a third argument. The newest request for a target wins. A fourth argument can check whether the result is still current. A successful update emits rain:fragment.
+- Use a native POST form with a compiled csrf_field slot. Parse URL-encoded fields with form_fields(req) and http.Form.get_cloned. Validate each field and derive identities from the session. Return a 303 to an application-owned URL on success. Keep same-origin referrers enabled for native posts.
+- Add data-rain-form when the action also accepts JSON. Rain.submit sends a fresh CSRF header and flat string fields. Use data-redirect for full navigation or data-visit for an in-page visit. Handle rain:success or rain:error for custom behavior. The default handler marks invalid controls and fills the form's role=alert. Files, repeated names and nested JSON require a custom handler.
+- Set a one-time message with `set_flash(flash_key(req),message)?` before redirecting. The latest message wins per session or guest seed. The next page GET or visit consumes it. Messages expire in five minutes and are limited to 1024 bytes. `Rain.announce(message)` displays local feedback without persistence.
 
 ### Typed routing and clients
 

@@ -143,7 +143,7 @@ priv fn bindings(spec: str, web: bool) -> Option<Bindings> {
             let url = path.replace("{id}","' + identifier(id, 1) + '")
             links.push("  $name: (${std.text.join(args,", ")}) => '$url',\n")
             let body = ""
-            if op.get("requestBody") is .Some(input) {
+            if op.get("requestBody") is .Some(input) && verb != "get" && input.get("content") is .Some(media) && media.get("application/json").is_some() {
                 args.push("body: ${payload(root,input)}")
                 body = ", body"
             }
