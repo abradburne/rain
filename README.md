@@ -64,7 +64,7 @@ The Task example uses the plain CRUD tracker above. In a web project look up the
 
 1. Review the proposed SQL. A brief CRUD preview includes the generated client changes. Check client_comparison.ok for removed or changed signatures even when the dry run succeeds. Omit --brief for the full proposed CRUD contract. Web previews return contract set to null because model generation leaves web.json alone.
 2. Remove both preview flags to apply a single change. Repeating an identical command leaves the project unchanged. Commit rain_generated.blood intact. Its first line records the migration history.
-3. Run `rain test --brief -k TEXT` during development and `rain verify` for the full handoff. Use trusted projects for tests. First tests can resolve Blood dependencies. Commit package.lock. A failing report can include rerun_argv for a focused full diagnostic. Pass that array to a process API without a shell.
+3. Use `rain test --list -k TEXT` to find tests after locking dependencies. Run `rain test --brief -k TEXT` during development and `rain verify` for the full handoff. Use trusted projects for tests. First tests can resolve Blood dependencies. Commit package.lock. A failing report can include rerun_argv for a focused full diagnostic. Pass that array to a process API without a shell.
 4. Review `rain plan` and `rain status`. Back up before migration. Each pending version and checksum commit in one transaction. Earlier successful versions remain after a failure. Fix the cause and resume with one migrator.
 
 Read [Agent workflows](AGENT_WORKFLOWS.md) for paging, failure handling, coverage boundaries and measured token counts on Ember.

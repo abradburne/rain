@@ -83,14 +83,33 @@ priv fn verify_types() -> AgentReport needs { std.sys.Process } {
     let command = std.sys.argv_command(["blood","--json","check"])
     command.stdout = .Capture
     let result = std.sys.Process.run_status(command) ?? return agent_error("check_runner_failed","Could not run Blood type checking.","blood check")
-    if result.status is .Code { code } && code == 0 { return AgentReport { status:0,body:"" } }
+    if result.status is .Code { code } { return type_result(result.stdout,code) }
+    agent_error("check_interrupted","Blood type checking exited abnormally.","blood check")
+}
+
+priv fn type_result(output: str, status: u8) -> AgentReport {
     let diagnostic = ""
     let location = ""
-    if (try std.json.Doc.parse(result.stdout)) is .Ok(doc) {
+    if (try std.json.Doc.parse(output)) is .Ok(doc) {
+        if status == 0 && property(doc.root(),"stage") == "check" && doc.root().get("ok") is .Some(ok) && (ok.as_bool() ?? false) {
+            return AgentReport { status:0,body:"" }
+        }
         if doc.root().get("diagnostics") is .Some(items) && items.at(0) is .Some(first) && first.as_str() is .Some(message) {
             diagnostic = diagnostic_code(message)
             location = test_location(message)
         }
     }
+    if status == 0 { return agent_error("check_report_invalid","No consistent Blood check result. Run Blood directly.","blood check") }
     AgentReport { status:1,body:"{\"schema_version\":1,\"ok\":false,\"code\":\"check_failed\",\"failed\":\"check\",\"diagnostic\":${std.json.encode(diagnostic)},\"location\":${std.json.encode(location)},\"next\":\"blood check\"}" }
+}
+
+test "check output requires a successful verdict and process status" {
+    let sample = r#"{"stage":"check","ok":true,"diagnostics":[]}"#
+    let failure = r#"{"stage":"check","ok":false,"diagnostics":["[check] rejected type_mismatch: secret at app/file.blood:33:4\nsecret source"]}"#
+    assert type_result(sample,0).status == 0 && type_result(sample,1).status == 1
+    assert type_result(failure,0).body.contains("check_report_invalid")
+    assert type_result("",0).status == 1
+    let failed = type_result(failure,1)
+    assert failed.status == 1 && failed.body.contains("type_mismatch") && failed.body.contains("file.blood:33")
+    assert !failed.body.contains("secret") && !failed.body.contains("app/")
 }

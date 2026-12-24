@@ -19,7 +19,7 @@ These commands read project files. They do not resolve packages, run the app, wr
 
 - `context` identifies CRUD or web mode, schema version count, model and operation counts and app-owned edit points. Use `rain status` separately for applied migrations. The source inventory cannot tell you what has been applied.
 - `context find TEXT` does a case-insensitive substring search over model names, public methods, paths and operation IDs. A model hit has a model field. A route hit has id, method and path. No hits is a successful empty listing. Use `rain context find 'POST /messages'` to narrow by method and path.
-- `context model NAME` requires the exact model name. It returns declared fields, unique indexes, CRUD helpers and relationship functions in both directions. A web project's models are internal until exposed through an authorized handler.
+- `context model NAME` requires the exact model name. It returns declared fields, unique indexes, CRUD helpers and relationship functions in both directions. The optional indexes field lists explicit non-unique indexes in column order. Automatically indexed foreign keys are visible in `rain plan`. A web project's models are internal until exposed through an authorized handler.
 - `context route OPERATION_ID` requires the exact public operationId. The client shape comes from the TypeScript generator. Check parameters, security scheme names, request formats, statuses and declared Rain flags. The report covers the primary success representation and omits prose, examples and secondary response bodies. Use `rain routes` for the full contract. Check web_allowed or web_subscribe for runtime permission decisions.
 - `context routes`, `context models` and `context find TEXT` list at most 32 items per page. When next_offset is a number, append it as the final argument to the same command. Stop when it is null. The response body budget is 8 KiB. A single oversized projection returns context_limit with the full-source command.
 
@@ -38,10 +38,13 @@ Drop both preview flags only to write the planned change. The CLI rejects --brie
 Run tests only in a trusted checkout. Tests can resolve dependencies and regenerate views and clients. To detect drift before regeneration, run `rain verify` first. Full reports and compiler diagnostics can include private fixture data.
 
 ```sh
+rain test --list -k membership
 rain test --brief -k membership
 rain test --brief
 rain verify
 ```
+
+Use `rain test --list` to discover test names before choosing a filter. It requires package.lock and current generated views. Blood may update its workspace cache or report compiler diagnostics. Listing leaves generated code alone and does not run any tests. A successful listing has kind set to tests and contains up to 32 names. For another page append next_offset to the same command. Stop at null. An unmatched filter exits nonzero.
 
 Use the JSON schema_version and ok fields with the process exit code. Brief test reports keep selected, executed, cached, passed, failed, skipped, refused and omitted counts. Use picked for the selected count. A filtered pass covers just the selected cases. Review skipped, refused and omitted counts before drawing conclusions.
 
@@ -50,8 +53,10 @@ Use the JSON schema_version and ok fields with the process exit code. Brief test
 | passed | Confirm the picked count and filter scope. |
 | tests_failed | Up to five issue names and source locations. Use rerun_argv for the first issue when present. |
 | tests_refused | Check the compiler diagnostic code and source location. A load failure may have no individual test name. |
-| no_matching_tests | Choose a different substring or retry without the filter. |
-| test_report_invalid | Inspect the full Blood result before trusting the verdict. |
+| no_matching_tests | Discover actual names with rain test --list, then choose a different substring. |
+| test_report_invalid or check_report_invalid | Inspect the full Blood result before trusting the verdict. |
+| check_failed | Run blood check locally for source details. |
+| invalid_offset | Copy next_offset from the previous page and keep the same filter. |
 | missing_lock | Review dependencies, then run blood pkg lock. |
 | runtime_drift | Run rain runtime --check and inspect the changed files and app-owned hooks. |
 | stale_views or stale_client | Review the contract and regenerate the intended output. Use rain views for web apps. |
@@ -72,3 +77,5 @@ One run used [Rain 940b7de](https://github.com/abradburne/rain/commit/940b7de) a
 | Total | 33,852 | 733 |
 
 The baseline ran rain help, inspect, routes, the Event preview without --brief and test --json. The focused run used the first five commands above and rain test --brief. The focused reports answer the stated questions and deliberately leave out unrelated material. The 97.8% reduction applies to this task's stdout. It excludes prompts, stderr, tool metadata and any follow-up inspection. Counts used js-tiktoken 1.0.21 with o200k_base, encoding each command's UTF-8 stdout including its trailing newline separately. Test hashes and application changes can alter the result.
+
+In a separate discovery example, `rain test --list -k membership` returned seven names in 127 tokens. The same filter with `blood test --list` took 180 tokens. With `blood --json test --list` it took 1,157. The Rain summary omits engine and planning metadata. Use Blood directly when those details matter.

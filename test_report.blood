@@ -67,7 +67,8 @@ priv fn issue_for(choice: std.json.DocNode) -> Option<TestIssue> {
     let .Some(obs) = choice.get("observation") else { return .None }
     let stop = property(obs,"stop")
     if stop.is_empty() || stop == "Complete" { return .None }
-    .Some(TestIssue { name:label,state:"failed",location:test_location(property(obs,"detail")) })
+    let state = match stop { "Timeout" => "timeout", "Crash" => "crash", "Drift" | "Gap" => "refused", _ => "failed" }
+    .Some(TestIssue { name:label,state,location:test_location(property(obs,"detail")) })
 }
 
 @derive(std.Json)
@@ -86,8 +87,9 @@ priv fn summarize_tests(raw: str, status: u8) -> AgentReport {
     let doc = std.json.Doc.parse(raw) ?? return broken_report(status)
     let .Some(choices) = doc.root().get("choices") else { return broken_report(status) }
     let totals = doc.decode<TestTotals>() ?? return broken_report(status)
-    if !choices.is_array() || totals.exit_code != status.to_u64() || totals.ok != (status == 0) ||
-        (totals.ok && (totals.failed > 0 || totals.refused > 0)) { return broken_report(status) }
+    if !choices.is_array() || choices.len() != totals.picked || totals.exit_code != status.to_u64() || totals.ok != (status == 0) { return broken_report(status) }
+    if totals.ok && (totals.failed > 0 || totals.refused > 0 || totals.passed != totals.picked ||
+        totals.cached > totals.picked || totals.executed != totals.picked - totals.cached) { return broken_report(status) }
     let no_match = false
     if totals.picked == 0 && doc.root().get("refusals") is .Some(refusals) && refusals.at(0) is .Some(first) {
         no_match = property(first,"why") == "no matching tests"
@@ -106,7 +108,7 @@ priv fn summarize_tests(raw: str, status: u8) -> AgentReport {
         if !no_match && issues.is_empty() && doc.root().get("refusals") is .Some(refusals) && refusals.at(0) is .Some(first) {
             issues.push(refusal_issue("",property(first,"why")))
         }
-        let next = if no_match { "rain test --brief" } else { "rain test --json" }
+        let next = if no_match { "rain test --list" } else { "rain test --json" }
         more.push(",\"issues\":${std.json.encode(issues)},\"next\":\"$next\"")
         if !issues.is_empty() && test_filter(issues[0].name) && !issues[0].name.ends_with("...") {
             let argv: Vec<str> = ["rain","test","--json","-k",issues[0].name.clone()]
@@ -127,4 +129,48 @@ priv fn brief_tests(argv: Vec<str>) -> AgentReport needs { std.sys.Process } {
 priv fn run_tests(args: Vec<str>, argv: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     if args.len() < 2 || args[1] != "--brief" { return run_blood(argv.slice(1,argv.len()))? }
     write_agent(brief_tests(argv))?
+}
+
+// Listing reuses Blood's selector and never executes tests or regenerates app files.
+// The compiler can still update its workspace cache.
+priv fn test_names(raw: str, status: u8, args: Vec<str>, index: u64) -> AgentReport {
+    if status != 0 { return summarize_tests(raw,status) }
+    let doc = std.json.Doc.parse(raw) ?? return broken_report(status)
+    let totals = doc.decode<TestTotals>() ?? return broken_report(status)
+    let .Some(choices) = doc.root().get("choices") else { return broken_report(status) }
+    let .Some(listing) = doc.root().get("listing") else { return broken_report(status) }
+    let .Some(listed) = doc.root().get("listed") else { return broken_report(status) }
+    if !(listing.as_bool() ?? false) || listed.as_u64() != .Some(totals.picked) || !choices.is_array() ||
+        choices.len() != totals.picked || !totals.ok || totals.exit_code != 0 || totals.executed != 0 ||
+        totals.cached != 0 || totals.failed != 0 || totals.passed != 0 || totals.refused != 0 { return broken_report(status) }
+    let names: Vec<str> = []
+    for i in 0..choices.len() {
+        let .Some(choice) = choices.at(i) else { return broken_report(status) }
+        let name = property(choice,"name")
+        if name.is_empty() { return broken_report(status) }
+        names.push(std.json.encode(name))
+    }
+    let command = if index == 2 { "rain test --list" } else { "" }
+    listing_page("tests",names,args,index,"blood test --list",command,"rain help test")
+}
+
+priv fn list_tests(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let filtered = args.len() > 2 && args[2] == "-k"
+    let index = if filtered { 4u64 } else { 2u64 }
+    if args.len() == index+1 {
+        let n: Option<u64> = try std.num.parse_u64(args[index])
+        if n.is_none() { return reject("Expected numeric test offset","test_usage","rain help test")? }
+    }
+    if args.len() < index || args.len() > index+1 || (filtered && !test_filter(args[3])) {
+        return reject("Expected rain test --list [-k TEXT] [OFFSET]","test_usage","rain help test")?
+    }
+    if !std.sys.Fs.exists("package.lock")? { return reject("Missing package.lock. Run blood pkg lock","missing_lock","blood pkg lock")? }
+    if std.sys.Fs.exists("views")? && views(true,true)? != 0 { return 1 }
+    let argv: Vec<str> = ["blood","--json","test","--list"]
+    if filtered { argv.push("-k"); argv.push(args[3].clone()) }
+    let command = std.sys.argv_command(argv)
+    command.stdout = .Capture
+    let output = std.sys.Process.run_status(command) ?? return reject("Could not list Blood tests.","test_runner_failed","blood test --list")?
+    if output.status is .Code { code } { return write_agent(test_names(output.stdout,code,args,index))? }
+    reject("Blood exited abnormally.","test_interrupted","blood test --list")?
 }

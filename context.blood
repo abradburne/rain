@@ -42,8 +42,13 @@ priv fn page_offset(args: Vec<str>, total: u64, index: u64) -> Option<u64> {
 
 priv fn context_page(kind: str, values: Vec<str>, args: Vec<str>, fallback: str) -> AgentReport {
     let index = if kind == "find" { 3u64 } else { 2u64 }
+    let command = if kind == "find" { "" } else { "rain context $kind" }
+    listing_page(kind,values,args,index,fallback,command,"rain help context")
+}
+
+priv fn listing_page(kind: str, values: Vec<str>, args: Vec<str>, index: u64, fallback: str, command: str, help: str) -> AgentReport {
     let .Some(start) = page_offset(args,values.len(),index) else {
-        return agent_error("invalid_offset","Use a zero-based offset within the listing.","rain help context")
+        return agent_error("invalid_offset","Use a zero-based offset within the listing.",help)
     }
     let out: Vec<str> = []
     let bytes = 0u64
@@ -57,7 +62,7 @@ priv fn context_page(kind: str, values: Vec<str>, args: Vec<str>, fallback: str)
     if end == start && end < values.len() { return agent_error("context_limit","One item exceeds the projection budget.",fallback) }
     let offset = if end < values.len() { std.text.show(end) } else { "null" }
     // Search terms are arbitrary input. Do not echo them into shell suggestions.
-    let next = if kind != "find" && end < values.len() { std.json.encode("rain context $kind $end") } else { "null" }
+    let next = if !command.is_empty() && end < values.len() { std.json.encode("$command $end") } else { "null" }
     context_reply(kind,"\"offset\":$start,\"total\":${values.len()},\"items\":[${std.text.join(out,",")}],\"next_offset\":$offset,\"next\":$next",fallback)
 }
 
@@ -75,13 +80,17 @@ priv fn model_context(name: str, models: Vec<Model>, history: Vec<Model>, web: b
             if item.from == name || item.to == name { links.push(move item) }
         }
         let unique: Vec<Vec<str>> = []
+        let indexes: Vec<Vec<str>> = []
         for change in history {
-            if change.name == name && change.op == "unique" { unique.push(change.fields.clone()) }
+            if change.name != name { continue }
+            if change.op == "unique" { unique.push(change.fields.clone()) }
+            if change.op == "index" { indexes.push(change.fields.clone()) }
         }
         let table = table_for(name)
         let scope = if web { "internal_model" } else { "public_api" }
         let helpers: Vec<str> = ["list_$table","find_$table","save_$table","delete_$table"]
         let data = "\"name\":${std.json.encode(name)},\"table\":${std.json.encode(table)},\"scope\":\"$scope\",\"fields\":${std.json.encode(model.fields)},\"unique\":${std.json.encode(unique)},\"helpers\":${std.json.encode(helpers)},\"relationships\":${std.json.encode(links)},\"validation\":\"models.blood\",\"next\":\"rain context routes\""
+        if !indexes.is_empty() { data.push(",\"indexes\":${std.json.encode(indexes)}") }
         return context_reply("model",data,"rain inspect")
     }
     agent_error("unknown_model","Choose an exact, case-sensitive model name.","rain context models")

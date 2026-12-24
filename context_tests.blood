@@ -185,3 +185,15 @@ test "socket reports use the same argument signature as the generated client" {
     let report = public_context(spec,true,["context","route","watch"],[],0)
     assert report.status == 0 && report.body.contains(topic)
 }
+
+test "model context keeps explicit index columns in order and separate from uniqueness" {
+    let models: Vec<Model> = [Model { name:"Room",fields:["name:string"] },Model { name:"Message",fields:["room_id:Room","body:string"] }]
+    let history = models.clone()
+    history.push(Model { name:"Room",op:"unique",fields:["name"] })
+    history.push(Model { name:"Message",op:"index",fields:["room_id","id"] })
+    let room = model_context("Room",models,history,true)
+    let message = model_context("Message",models,history,true)
+    assert room.body.contains("\"unique\":[[\"name\"]]") && !room.body.contains("\"indexes\"")
+    assert message.body.contains("\"indexes\":[[\"room_id\",\"id\"]]") && message.body.contains("\"unique\":[]")
+    let _ = std.json.Doc.parse(message.body)?
+}
