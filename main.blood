@@ -7,13 +7,12 @@ priv fn emit(s: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     0
 }
 
-priv fn reject(message: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let _ = emit("{\"ok\":false,\"error\":${std.json.encode(message)}}")?
-    1
+priv fn reject(message: str, code: str = "invalid_request", next: str = "rain help") -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    write_agent(agent_error(code,message,next))?
 }
 
 priv fn create(name: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    if !valid_name(name) || std.sys.Fs.exists(name)? { return reject("Use a new app directory with a simple identifier")? }
+    if !valid_name(name) || std.sys.Fs.exists(name)? { return reject("Use a new app directory with a simple identifier","invalid_directory","rain help new")? }
     std.sys.Fs.make_dir_all("$name/.agents/skills/rain")?
     std.sys.write_text("$name/package.blood", MANIFEST_TEXT.replace("APPNAME", name))?
     std.sys.write_text("$name/main.blood", MAIN_TEXT)?
@@ -24,8 +23,8 @@ priv fn create(name: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.
     std.sys.write_text("$name/.gitignore", ".blood/\nrain.db*\n.env\ndeploy/app.env\nrain-release.json\nrain-app\n")?
     std.sys.write_text("$name/AGENTS.md", GUIDE_TEXT)?
     std.sys.write_text("$name/CLAUDE.md", "@AGENTS.md\n")?
-    std.sys.write_text("$name/.agents/skills/rain/SKILL.md", "---\nname: rain\ndescription: Generate, inspect and test Rain models and HTTP routes.\n---\n\n$GUIDE_TEXT")?
-    emit("{\"ok\":true,\"directory\":\"$name\",\"next\":\"cd $name && rain inspect\"}")?
+    std.sys.write_text("$name/.agents/skills/rain/SKILL.md", SKILL_TEXT)?
+    emit("{\"ok\":true,\"directory\":\"$name\",\"next\":\"cd $name && rain context\"}")?
 }
 
 priv fn run_blood(args: Vec<str>, quiet: bool = false) -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
@@ -53,7 +52,7 @@ priv fn runtime_file(path: str, source: str, command: str) -> RuntimeFile needs 
     RuntimeFile { path:path.clone(),command:command.clone(),state,sha256:actual,expected_sha256:expected }
 }
 
-priv fn check_runtime(models: str, quiet: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn check_runtime(models: str, quiet: bool, compact: bool = false) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let web = std.sys.Fs.exists("web.json")? || std.sys.Fs.exists("rain_web.blood")?
     let files: Vec<RuntimeFile> = [runtime_file(FILE,models,"rain models --source")?,
         runtime_file("rain_jobs.blood",if web { web_jobs() } else { JOBS_TEXT.clone() },"rain jobs --source")?]
@@ -69,6 +68,12 @@ priv fn check_runtime(models: str, quiet: bool) -> u8 needs { std.sys.Fs, std.sy
     for name in owned { if !std.sys.Fs.exists(name)? { missing.push(name.clone()) } }
     let ok = missing.is_empty()
     for file in files { if file.state != "current" { ok = false } }
+    if !ok && compact {
+        let changed: Vec<str> = []
+        for file in files { if file.state != "current" { changed.push(file.path.clone()) } }
+        let _ = emit("{\"schema_version\":1,\"ok\":false,\"code\":\"runtime_drift\",\"failed\":\"runtime\",\"files\":${std.json.encode(changed)},\"missing\":${std.json.encode(missing)},\"next\":\"rain runtime --check\"}")?
+        return 1
+    }
     if !quiet || !ok {
         let entry = if web { std.json.encode(runtime_file("main.blood",web_main(),"rain entrypoint --source")?) } else { "null" }
         let code = if ok { "current" } else { "runtime_drift" }
@@ -94,14 +99,18 @@ test "runtime check reports generated drift without changing app files" {
 }
 
 priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
-    if args.is_empty() || args[0] == "help" || args[0] == "--help" { return emit(HELP_TEXT)? }
+    if args.is_empty() || args[0] == "help" || args[0] == "--help" {
+        if args.len() <= 1 { return emit(HELP_TEXT)? }
+        if args.len() == 2 { return write_agent(command_help(args[1]))? }
+        return reject("Expected rain help [COMMAND]","help_usage")?
+    }
     if args[0] == "new" && args.len() == 2 { return create(args[1])? }
-    if !std.sys.Fs.exists(FILE)? { return reject("Run from a Rain app root. See rain help")? }
+    if !std.sys.Fs.exists(FILE)? { return reject("Run from a Rain app root. See rain help","not_in_app","rain help")? }
     let old = std.sys.Fs.read_text(FILE)?
-    if !old.starts_with("// rain 0.0.1 ") { return reject("Invalid Rain header")? }
-    let header = std.text.split_once(old, "\n") ?? return reject("Invalid generated header")?
-    let history = std.json.decode<Vec<Model>>(header.before.replace("// rain 0.0.1 ", "")) ?? return reject("Invalid model metadata")?
-    let .Some(models) = project(history) else { return reject("Invalid migration history")? }
+    if !old.starts_with("// rain 0.0.1 ") { return reject("Invalid Rain header","invalid_history","rain help models")? }
+    let header = std.text.split_once(old, "\n") ?? return reject("Invalid generated header","invalid_history","rain help models")?
+    let history = std.json.decode<Vec<Model>>(header.before.replace("// rain 0.0.1 ", "")) ?? return reject("Invalid model metadata","invalid_history","rain help models")?
+    let .Some(models) = project(history) else { return reject("Invalid migration history","invalid_history","rain help models")? }
     if args[0] == "verify" { return verify_app(args,history,models)? }
     if args[0] == "debug" && args.len() == 2 && args[1] == "--source" { std.sys.Stdio.write_out(DEBUG_TEXT)?; return 0 }
     if args[0] == "storage" && args.len() == 2 && args[1] == "--source" { std.sys.Stdio.write_out(STORAGE_TEXT)?; return 0 }
@@ -111,38 +120,42 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
     if args[0] == "entrypoint" && args.len() == 2 && args[1] == "--source" { std.sys.Stdio.write_out(web_main())?; return 0 }
     if args[0] == "models" && args.len() == 2 && args[1] == "--source" { std.sys.Stdio.write_out(generate(history))?; return 0 }
     if args.len() == 2 && args[0] == "runtime" && args[1] == "--check" { return check_runtime(generate(history),false)? }
-    if generate(history) != old { return reject("Generated code differs. Review and restore rain_generated.blood before continuing")? }
+    if generate(history) != old { return reject("Generated code differs. Review and restore rain_generated.blood before continuing","generated_drift","rain runtime --check")? }
+    if args[0] == "context" { return write_agent(context(args,models,history)?)? }
     if args[0] == "web" && args.len() == 2 && args[1] == "--source" {
         std.sys.Stdio.write_out(WEB_RUNTIME_TEXT)?
         return 0
     }
     if args[0] == "web" && args.len() == 1 { return install_web()? }
+    let enabled = std.sys.Fs.exists("rain_web.blood")?
+    if enabled != std.sys.Fs.exists("web.json")? {
+        return reject("The web runtime and web.json must both be present.","incomplete_web","rain runtime --check")?
+    }
     if args[0] == "views" && (args.len() == 1 || (args.len() == 2 && args[1] == "--check")) {
         return views(args.len() == 2, false)?
     }
-    let enabled = std.sys.Fs.exists("rain_web.blood")?
     if args.len() >= 2 && args[0] == "client" && args[1] == "--compare" {
         let spec = if enabled { std.sys.Fs.read_text("web.json")? } else { openapi(render(models)) }
         return client_comparison(args,spec,enabled)?
     }
     if args.len() == 2 && args[0] == "plan" && args[1] == "--postgres" { return emit(std.json.encode(plan(history,true)))? }
     if args.len() == 1 && args[0] == "release" {
-        if !enabled { return reject("Install rain web before release")? }
+        if !enabled { return reject("Install rain web before release","web_required","rain help web")? }
         if check_runtime(old,true)? != 0 { return 1 }
         return release(history.len())?
     }
     if args[0] == "deploy" && (args.len() == 1 || (args.len() == 2 && args[1] == "--check")) {
-        if !enabled { return reject("Install rain web before generating deployment files")? }
+        if !enabled { return reject("Install rain web before generating deployment files","web_required","rain help web")? }
         return deploy(args.len() == 2)?
     }
     if args[0] == "client" && (args.len() == 1 || (args.len() == 2 && args[1] == "--check")) {
         let spec = if enabled { std.sys.Fs.read_text("web.json")? } else { openapi(render(models)) }
-        let .Some(out) = bindings(spec,enabled) else { return reject("Invalid Rain contract. Check paths, methods and unique operationIds")? }
+        let .Some(out) = bindings(spec,enabled) else { return reject("Invalid Rain contract. Check paths, methods and unique operationIds","invalid_contract","rain routes")? }
         return write_client(out.client,args.len() == 2,false,out.count)?
     }
     if args[0] == "access" || args[0] == "doctor" || args[0] == "explain" || args[0] == "watch" || args[0] == "replay" {
-        if !enabled { return reject("Install rain web before debugging")? }
-        if !std.sys.Fs.exists("package.lock")? { return reject("Missing package.lock. Run blood pkg lock")? }
+        if !enabled { return reject("Install rain web before debugging","web_required","rain help web")? }
+        if !std.sys.Fs.exists("package.lock")? { return reject("Missing package.lock. Run blood pkg lock","missing_lock","blood pkg lock")? }
         if args[0] == "doctor" {
             if check_runtime(old,true)? != 0 { return 1 }
             if views(true,true)? != 0 { return 1 }
@@ -151,13 +164,13 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
         for a in args { run.push(a.clone()) }
         return run_blood(run)?
     }
-    if args[0] == "storage" && !enabled { return reject("Install rain web first")? }
+    if args[0] == "storage" && !enabled { return reject("Install rain web first","web_required","rain help web")? }
     if args[0] == "storage" || args[0] == "jobs" || (args.len() == 1 && (args[0] == "dev" || args[0] == "build")) {
-        if !enabled && args[0] == "dev" { return reject("Install rain web before starting dev")? }
+        if !enabled && args[0] == "dev" { return reject("Install rain web before starting dev","web_required","rain help web")? }
         let inspect = args[0] == "storage" || args[0] == "jobs"
-        if inspect && !std.sys.Fs.exists("package.lock")? { return reject("Missing package.lock. Run blood pkg lock")? }
+        if inspect && !std.sys.Fs.exists("package.lock")? { return reject("Missing package.lock. Run blood pkg lock","missing_lock","blood pkg lock")? }
         if enabled && views(inspect,true)? != 0 { return 1 }
-        if !std.sys.Fs.exists("package.lock")? && run_blood(["pkg","lock"])? != 0 { return reject("Dependency resolution failed")? }
+        if !std.sys.Fs.exists("package.lock")? && run_blood(["pkg","lock"])? != 0 { return reject("Dependency resolution failed","lock_failed","blood pkg lock")? }
         if args[0] == "build" {
             let status = run_blood(["build","-o","rain-app"])?
             if status != 0 { return status }
@@ -167,8 +180,12 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
         for a in args { run.push(a.clone()) }
         return run_blood(run)?
     }
-    let json_test = args.len() == 2 && args[0] == "test" && args[1] == "--json"
-    if args.len() == 1 || json_test {
+    let tests: Vec<str> = []
+    if args[0] == "test" {
+        let .Some(words) = test_argv(args) else { return write_agent(agent_error("test_usage","Expected rain test [--brief|--json] [-k TEXT] with a nonempty filter up to 256 bytes.","rain test --brief"))? }
+        tests = move words
+    }
+    if args.len() == 1 || args[0] == "test" {
         if args[0] == "plan" { return emit(std.json.encode(plan(history)))? }
         if args[0] == "inspect" {
             let content = if enabled { CONTENT_INFO.clone() } else { "null" }
@@ -180,49 +197,59 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
         if args[0] == "routes" {
             if enabled {
                 let spec = std.sys.Fs.read_text("web.json")?
-                let _ = std.json.Doc.parse(spec) ?? return reject("Invalid JSON in web.json")?
+                let _ = std.json.Doc.parse(spec) ?? return reject("Invalid JSON in web.json","invalid_contract","rain client --check")?
                 return emit(spec.trim())?
             }
             return emit(openapi(render(models)))?
         }
         if args[0] == "ready" || args[0] == "metrics" || args[0] == "serve" || args[0] == "status" || args[0] == "migrate" || args[0] == "test" {
             let inspect = args[0] == "status" || args[0] == "metrics" || args[0] == "ready"
-            if inspect && !std.sys.Fs.exists("package.lock")? { return reject("Missing package.lock. Run blood pkg lock")? }
+            if inspect && !std.sys.Fs.exists("package.lock")? { return reject("Missing package.lock. Run blood pkg lock","missing_lock","blood pkg lock")? }
             if std.sys.Fs.exists("views")? && views(inspect, true)? != 0 { return 1 }
             if !std.sys.Fs.exists("package.lock")? {
                 let rc = run_blood(["pkg", "lock"])?
-                if rc != 0 { return reject("Dependency resolution failed. Run blood pkg lock for details")? }
+                if rc != 0 { return reject("Dependency resolution failed. Run blood pkg lock for details","lock_failed","blood pkg lock")? }
             }
-            if json_test { return run_blood(["--json", "test"])? }
-            if args[0] == "test" { return run_blood(["test"])? }
+            if args[0] == "test" { return run_tests(args,tests)? }
             return run_blood(["run", "--dev", "--", args[0].clone()])?
         }
     }
-    if args.len() < 4 || args[0] != "generate"  { return reject("Invalid command. See rain help")? }
-    let dry = args[args.len() - 1] == "--dry-run"
-    let end = if dry { args.len() - 1 } else { args.len() }
+    if args.len() < 4 || args[0] != "generate"  { return reject("Invalid command. See rain help","invalid_command","rain help")? }
+    let brief = args[args.len()-1] == "--brief"
+    let last = if brief { args.len()-2 } else { args.len()-1 }
+    let dry = args[last] == "--dry-run"
+    if brief && !dry { return reject("--brief requires --dry-run","generator_usage","rain help generate")? }
+    let end = if dry { last } else { args.len() }
+    if end <= 3 { return reject("Specify at least one field","generator_usage","rain help generate")? }
     let op = match args[1] {
         "model" => "create",
         "add" => "add",
         "unique" => "unique",
-        _ => return reject("Choose model, add or unique. See rain help")?,
+        _ => return reject("Choose model, add or unique. See rain help","generator_usage","rain help generate")?,
     }
+    let changed = !enabled && op != "unique"
     let m = Model { op, name: args[2].clone(), fields: args.slice(3, end) }
     let info = std.json.encode(m)
     for existing in history {
         if std.json.encode(existing) == info { return emit(r#"{"ok":true,"changed":false}"#)? }
     }
-    let next = step_if_valid(history, m) ?? return reject("Invalid change. Check duplicate fields, existing models, parent names and _id suffixes. See rain help")?
+    let next = step_if_valid(history, m) ?? return reject("Invalid change. Check duplicate fields, existing models, parent names and _id suffixes. See rain help","invalid_change","rain context models")?
     history.push(move m)
-    let after = project(history) ?? return reject("Invalid schema")?
+    let after = project(history) ?? return reject("Invalid schema","invalid_schema","rain inspect")?
     let scope = if enabled { "internal_model" } else { "public_api" }
-    let changed = !enabled
     if dry {
-        let preview = render(after)
-        return emit("{\"ok\":true,\"dry_run\":true,\"contract_scope\":\"$scope\",\"public_routes_changed\":$changed,\"change\":$info,\"file\":\"$FILE\",\"migration\":${std.json.encode(next)},\"contract\":${openapi(preview)}}")?
+        let result = "{\"ok\":true,\"dry_run\":true,\"contract_scope\":\"$scope\",\"public_routes_changed\":$changed,\"change\":$info,\"file\":\"$FILE\",\"migration\":${std.json.encode(next)}"
+        // A web app's public contract lives in web.json. Do not imply its models are public.
+        if enabled { return emit("$result,\"contract\":null}")? }
+        let preview = openapi(render(after))
+        if !brief { return emit("$result,\"contract\":$preview}")? }
+        let .Some(before) = bindings(openapi(render(models)),false,true) else { return write_agent(bad_contract())? }
+        let .Some(proposed) = bindings(preview,false,true) else { return write_agent(bad_contract())? }
+        let changes = compare_shapes(before.shapes,proposed.shapes)
+        return emit("$result,\"client_comparison\":${std.json.encode(changes)}}")?
     }
     std.sys.Fs.write_atomic(FILE, std.bytes.of_str(generate(history)))?
-    emit("{\"ok\":true,\"changed\":true,\"contract_scope\":\"$scope\",\"public_routes_changed\":$changed,\"migration\":${std.json.encode(next)},\"file\":\"$FILE\",\"next\":\"rain test --json\"}")?
+    emit("{\"ok\":true,\"changed\":true,\"contract_scope\":\"$scope\",\"public_routes_changed\":$changed,\"migration\":${std.json.encode(next)},\"file\":\"$FILE\",\"next\":\"rain test --brief\"}")?
 }
 
 priv fn step_if_valid(history: Vec<Model>, m: Model) -> Option<Step> {
@@ -235,7 +262,7 @@ priv fn step_if_valid(history: Vec<Model>, m: Model) -> Option<Step> {
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         cli(std.os.args()) catch {
-            std.Malformed { .. } => reject("Invalid UTF-8 in generated file") ?? 1u8,
+            std.Malformed { .. } => reject("Invalid UTF-8 in generated file","invalid_encoding","rain runtime --check") ?? 1u8,
             err => reject(std.text.show(err)) ?? 1u8,
         }
     }

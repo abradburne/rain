@@ -1,6 +1,6 @@
 namespace rain
 
-// Populate only when comparing. Keep type resolution in the generator.
+// Capture for comparisons and focused route reports. Keep type resolution in the generator.
 priv struct ClientShape {
     name: str,
     path: str,
@@ -62,10 +62,10 @@ priv fn compare_shapes(before: Vec<ClientShape>, after: Vec<ClientShape>) -> Cli
 }
 
 priv fn client_comparison(args: Vec<str>, spec: str, web: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    if args.len() != 3 { return reject("Usage: rain client --compare BASELINE.json")? }
-    let old = std.sys.Fs.read_text(args[2]) ?? return reject("Cannot read baseline OpenAPI JSON")?
-    let .Some(before) = bindings(old,web,true) else { return reject("Invalid baseline contract")? }
-    let .Some(after) = bindings(spec,web,true) else { return reject("Invalid current contract")? }
+    if args.len() != 3 { return reject("Usage: rain client --compare BASELINE.json","compare_usage","rain help client")? }
+    let old = std.sys.Fs.read_text(args[2]) ?? return reject("Cannot read baseline OpenAPI JSON","baseline_unreadable","rain help client")?
+    let .Some(before) = bindings(old,web,true) else { return reject("Invalid baseline contract","invalid_baseline","rain help client")? }
+    let .Some(after) = bindings(spec,web,true) else { return reject("Invalid current contract","invalid_contract","rain routes")? }
     let report = compare_shapes(before.shapes,after.shapes)
     let _ = emit(std.json.encode(report))?
     if report.ok { 0u8 } else { 1u8 }

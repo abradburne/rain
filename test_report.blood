@@ -1,0 +1,130 @@
+namespace rain
+
+// Keep the command as argv. Test names can contain whitespace and shell syntax.
+priv fn test_filter(value: str) -> bool {
+    if value.is_empty() || value.len() > 256 || value.starts_with("-") || value.trim().is_empty() { return false }
+    for i in 0..value.len() { if value.byte(i) < 32 || value.byte(i) == 127 { return false } }
+    true
+}
+
+priv fn test_argv(args: Vec<str>) -> Option<Vec<str>> {
+    let words: Vec<str> = ["blood"]
+    let i = 1u64
+    if args.len() > 1 && (args[1] == "--brief" || args[1] == "--json") {
+        words.push("--json")
+        i += 1
+    }
+    words.push("test")
+    if i == args.len() { return .Some(move words) }
+    if i + 2 != args.len() || args[i] != "-k" || !test_filter(args[i+1]) { return .None }
+    words.push("-k")
+    words.push(args[i+1].clone())
+    .Some(move words)
+}
+
+// Extract only a project source coordinate. Raw diagnostics can contain request bodies,
+// test output and assertion values. Leave them for an explicit full report.
+priv fn test_location(detail: str) -> str {
+    let head = if detail.len() > 1024 { detail[..detail.floor_char_boundary(1024)].clone() } else { detail.clone() }
+    let first = if (try std.text.split_once(head,"\n")) is .Ok(line) { line.before.clone() } else { head.clone() }
+    let split = std.text.rsplit_once(first,".blood:") ?? return ""
+    let prefix = split.before.clone()
+    let i = prefix.len()
+    while i > 0 {
+        let b = prefix.byte(i-1)
+        if !(std.text.is_ascii_alnum(b) || b == 95 || b == 45) { break }
+        i -= 1
+    }
+    if i == prefix.len() || prefix.len() - i > 128 { return "" }
+    let file = prefix[i..].clone()
+    let digits = split.after.clone()
+    let end = 0u64
+    while end < digits.len() && std.text.is_ascii_digit(digits.byte(end)) { end += 1 }
+    if end == 0 || end > 10 { return "" }
+    "$file.blood:${digits[..end]}"
+}
+
+@derive(std.Json)
+priv struct TestIssue { name: str, state: str, location: str, diagnostic: str = "" }
+
+priv fn diagnostic_code(detail: str) -> str {
+    let parts = std.text.split_once(detail," rejected ") ?? return ""
+    let pair = std.text.split_once(parts.after,":") ?? return ""
+    let name = pair.before.clone()
+    if !valid_name(name) { return "" }
+    name
+}
+
+priv fn refusal_issue(name: str, why: str) -> TestIssue {
+    TestIssue { name:name.clone(),state:"refused",location:test_location(why),diagnostic:diagnostic_code(why) }
+}
+
+priv fn issue_for(choice: std.json.DocNode) -> Option<TestIssue> {
+    let name = property(choice,"name")
+    let label = if name.len() > 256 { "${name[..name.floor_char_boundary(253)]}..." } else { name.clone() }
+    let why = property(choice,"refusal")
+    if !why.is_empty() { return .Some(refusal_issue(label,why)) }
+    let .Some(obs) = choice.get("observation") else { return .None }
+    let stop = property(obs,"stop")
+    if stop.is_empty() || stop == "Complete" { return .None }
+    .Some(TestIssue { name:label,state:"failed",location:test_location(property(obs,"detail")) })
+}
+
+@derive(std.Json)
+priv struct TestTotals {
+    ok: bool, picked: u64, executed: u64, cached: u64, passed: u64, failed: u64,
+    skipped: u64, refused: u64, omitted: u64, exit_code: u64,
+}
+
+priv fn broken_report(status: u8) -> AgentReport {
+    let report = agent_error("test_report_invalid","No consistent Blood test result. Inspect the full report.","rain test --json")
+    if status != 0 { report.status = status }
+    report
+}
+
+priv fn summarize_tests(raw: str, status: u8) -> AgentReport {
+    let doc = std.json.Doc.parse(raw) ?? return broken_report(status)
+    let .Some(choices) = doc.root().get("choices") else { return broken_report(status) }
+    let totals = doc.decode<TestTotals>() ?? return broken_report(status)
+    if !choices.is_array() || totals.exit_code != status.to_u64() || totals.ok != (status == 0) ||
+        (totals.ok && (totals.failed > 0 || totals.refused > 0)) { return broken_report(status) }
+    let no_match = false
+    if totals.picked == 0 && doc.root().get("refusals") is .Some(refusals) && refusals.at(0) is .Some(first) {
+        no_match = property(first,"why") == "no matching tests"
+    }
+    let ok = totals.ok && totals.picked > 0
+    let code = if ok { "passed" } else if no_match { "no_matching_tests" } else if totals.failed > 0 { "tests_failed" } else if totals.refused > 0 { "tests_refused" } else if totals.picked == 0 { "no_tests" } else { "test_runner_failed" }
+    let exit = if status == 0 && !ok { 1u8 } else { status }
+    let fields = "\"picked\":${totals.picked},\"executed\":${totals.executed},\"cached\":${totals.cached},\"passed\":${totals.passed},\"failed\":${totals.failed},\"skipped\":${totals.skipped},\"refused\":${totals.refused},\"omitted\":${totals.omitted}"
+    let more = ""
+    if !ok {
+        let issues: Vec<TestIssue> = []
+        for i in 0..choices.len() {
+            if issues.len() == 5 { break }
+            if choices.at(i) is .Some(choice) && issue_for(choice) is .Some(issue) { issues.push(move issue) }
+        }
+        if !no_match && issues.is_empty() && doc.root().get("refusals") is .Some(refusals) && refusals.at(0) is .Some(first) {
+            issues.push(refusal_issue("",property(first,"why")))
+        }
+        let next = if no_match { "rain test --brief" } else { "rain test --json" }
+        more.push(",\"issues\":${std.json.encode(issues)},\"next\":\"$next\"")
+        if !issues.is_empty() && test_filter(issues[0].name) && !issues[0].name.ends_with("...") {
+            let argv: Vec<str> = ["rain","test","--json","-k",issues[0].name.clone()]
+            more.push(",\"rerun_argv\":${std.json.encode(argv)}")
+        }
+    }
+    AgentReport { status:exit,body:"{\"schema_version\":1,\"ok\":$ok,\"code\":\"$code\",$fields,\"exit_code\":$exit$more}" }
+}
+
+priv fn brief_tests(argv: Vec<str>) -> AgentReport needs { std.sys.Process } {
+    let command = std.sys.argv_command(argv)
+    command.stdout = .Capture
+    let output = std.sys.Process.run_status(command) ?? return agent_error("test_runner_failed","Could not run or capture Blood tests.","rain test --json")
+    if output.status is .Code { code } { return summarize_tests(output.stdout,code) }
+    agent_error("test_interrupted","Blood exited abnormally.","rain test --json")
+}
+
+priv fn run_tests(args: Vec<str>, argv: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() < 2 || args[1] != "--brief" { return run_blood(argv.slice(1,argv.len()))? }
+    write_agent(brief_tests(argv))?
+}

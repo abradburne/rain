@@ -49,12 +49,25 @@ Use singular PascalCase names. Table and collection names lowercase the model an
 
 ## Agent workflow
 
-1. Read the app's AGENTS.md and .agents/skills/rain/SKILL.md. Run `rain help`, `rain inspect` and `rain routes` for JSON discovery.
-2. Append `--dry-run` to any generator to preview SQL and the resulting API. Apply one change at a time. An identical command is a no-op. Rain rejects conflicting definitions and changes to generated source.
-3. Run `rain plan` for the ordered SQL and `rain status` for applied and pending counts. The first test or database command resolves Blood packages if package.lock is absent. Commit that lockfile.
-4. Run `rain test --json`. Check exit codes before parsing output. Tests use in-memory SQLite and send HTTP through the router. Run `blood check` to cover untested paths.
-5. Back up the selected database before migration. Run one migrator at a time. Each pending version and its checksum commit in one transaction. A failure rolls back that version. Earlier successful versions remain. Migrate again to resume. The server refuses pending migrations.
-6. Edit main.blood or your own files in namespace app. Commit rain_generated.blood intact. Its first line records the change history. Rain regenerates it atomically from that log.
+Start in the app directory. Read AGENTS.md and follow the relevant section of the Rain skill. These commands read source files without connecting to a database or executing the project.
+
+```sh
+rain context
+rain context find task
+rain context model Task
+rain context route createTask
+rain generate model Note body:string --dry-run --brief
+rain verify --plan
+```
+
+The Task example uses the plain CRUD tracker above. In a web project look up the public operationId from `rain context routes`. A model can exist without a public route. Use `rain help COMMAND` for syntax, `rain inspect` for the complete model inventory and `rain routes` for OpenAPI.
+
+1. Review the proposed SQL. A brief CRUD preview includes the generated client changes. Check client_comparison.ok for removed or changed signatures even when the dry run succeeds. Omit --brief for the full proposed CRUD contract. Web previews return contract set to null because model generation leaves web.json alone.
+2. Remove both preview flags to apply a single change. Repeating an identical command leaves the project unchanged. Commit rain_generated.blood intact. Its first line records the migration history.
+3. Run `rain test --brief -k TEXT` during development and `rain verify` for the full handoff. Use trusted projects for tests. First tests can resolve Blood dependencies. Commit package.lock. A failing report can include rerun_argv for a focused full diagnostic. Pass that array to a process API without a shell.
+4. Review `rain plan` and `rain status`. Back up before migration. Each pending version and checksum commit in one transaction. Earlier successful versions remain after a failure. Fix the cause and resume with one migrator.
+
+Read [Agent workflows](AGENT_WORKFLOWS.md) for paging, failure handling, coverage boundaries and measured token counts on Ember.
 
 ## Migration limits
 
@@ -110,7 +123,7 @@ Put trusted HTML in views/*.rain. A file named home.rain containing `<h1>Hello, 
 
 ## Runtime boundaries
 
-The server uses Blood's unaudited Argon2id and WebSocket helpers on plain loopback HTTP. Both session modes use HttpOnly SameSite=Strict cookies and an eight-hour lifetime. Login and registration share a limit of six attempts per name and 60 total per minute in the database. The socket hub supports up to 256 local connections and checks session and topic authorization on updates and periodically. Production requires RAIN_REGISTRATION set to closed, invite or open. Development defaults to open. See [account controls and upgrades](OPERATIONS.md). Use disposable credentials for development. See [operations](OPERATIONS.md) for single-host production configuration with external TLS. Password recovery remains unavailable.
+The server uses Blood's unaudited Argon2id and WebSocket helpers on plain loopback HTTP. Both session modes use HttpOnly SameSite=Strict cookies and an eight-hour lifetime. Login, registration and recovery share a limit of six attempts per name and 60 total per minute in the database. The socket hub supports up to 256 local connections and checks session and topic authorization on updates and periodically. Production requires RAIN_REGISTRATION set to closed, invite or open. Development defaults to open. See [account controls and upgrades](OPERATIONS.md). Use disposable credentials for development. See [operations](OPERATIONS.md) for single-host production configuration with external TLS. To recover a verified account, follow the [operator recovery guide](OPERATIONS.md#recover-an-account). A signed-out user submits a private code and new password through the sign-in page. Successful recovery terminates every session for that account.
 
 See [AGENTS.md](AGENTS.md) for development and verification commands.
 
@@ -126,7 +139,7 @@ Run `rain migrate` to install the runtime tables alongside sessions. They are id
 
 ### Session boundary
 
-A generated web app selects a Blood `Sessions` provider on startup. Both built-in providers use a 30-minute idle timeout and an eight-hour absolute lifetime, a fresh cookie on login and registration, and immediate logout revocation. A provider supplies `issue(id)`, `resolve(raw, refresh)` and `revoke(raw)`. To implement another store, provide a layer implementing those operations around `serve_sessions()`. HTTP and live subscriptions use the same resolver. Only authenticated HTTP activity refreshes idle time, at most once per minute. WebSocket checks and still_authorized(user, req) recheck access without refreshing it. Never log raw cookies or keys.
+A generated web app selects a Blood `Sessions` provider on startup. Both built-in providers use a 30-minute idle timeout and an eight-hour absolute lifetime, a fresh cookie on login and registration, and immediate logout revocation. A provider supplies `issue(id, verified_salt) -> Option<str>`, `resolve(raw, refresh)` and `revoke(raw)`. To implement another store, provide a layer implementing those operations around `serve_sessions()`. Check that the account is active and the verified salt is still current in the transaction that publishes a session. Return `.None` if either check fails. Both built-in stores do this so a sign-in racing a password reset cannot resurrect an old credential. HTTP and live subscriptions use the same resolver. Only authenticated HTTP activity refreshes idle time, at most once per minute. WebSocket checks and still_authorized(user, req) recheck access without refreshing it. Never log raw cookies or keys.
 
 | RAIN_SESSION_STORE | Cookie | Server state |
 | --- | --- | --- |
@@ -141,13 +154,15 @@ Set `RAIN_SESSION_STORE=cookie` and inject a dedicated random 32-byte key encode
 RAIN_SESSION_STORE=cookie RAIN_SESSION_KEY="$(openssl rand -hex 32)" rain serve
 ```
 
-A missing or malformed key in cookie mode or an unknown store prevents startup. Changing the key signs everyone out. There is no multi-key rotation window. Both modes use HttpOnly, SameSite=Strict and Path=/. Production adds Secure behind a local HTTPS proxy. Blood cryptography is unaudited.
+A missing or malformed key in cookie mode or an unknown store prevents startup. Changing the key signs everyone out. There is no multi-key rotation window. Both modes use HttpOnly, SameSite=Strict and Path=/. Development uses `rain_session` and `rain_csrf`. Production sets Secure behind a local HTTPS proxy and uses the host-only names `__Host-rain_session` and `__Host-rain_csrf`. Both modes ignore the other namespace. Visiting the sign-in page with an expired session clears that cookie and creates a fresh guest seed. Blood cryptography is unaudited.
 
 ### Request pipeline
 
-The live listener checks Host and enforces the loopback Origin on writes and WebSocket upgrades. A matched HTTP request passes through CSRF verification, `web_before(req)`, session and route policy, then the handler. Returning `.Some(response)` from the before hook short-circuits dispatch. `web_after(req, move response)` can decorate success, rejection and database error responses. Socket upgrades use the separate subscription policy. The listener applies private no-store, nosniff and frame denial.
+The live listener checks Host and enforces the configured Origin on writes and WebSocket upgrades. Repeated security headers such as Cookie and X-CSRF-Token are rejected before middleware. A matched HTTP request passes through CSRF verification, `web_before(req)`, session and route policy, then the handler. Returning `.Some(response)` from the before hook short-circuits dispatch. `web_after(req, move response)` can decorate success, rejection and database error responses. Socket upgrades use the separate subscription policy. Both the listener and WebTests apply private no-store, nosniff and frame denial. Cross-Origin-Resource-Policy and Referrer-Policy default to same-origin.
 
-GET /auth/csrf returns a JSON token. Retain the browser cookies and send the token in X-CSRF-Token on every write, including login, signup and logout. A guest uses a short-lived HttpOnly seed cookie. Once signed in the token derives from the current opaque or encrypted session cookie. Refresh after session changes. The starter forms, TypeScript client and WebTests helper handle this automatically. URL-encoded native POST forms use a hidden _csrf field instead. Never transmit the token in a URL.
+Rain generates a Content-Security-Policy for HTML. Scripts may come from the same origin or match a static script body in the trusted templates or framework browser helper. Inline event attributes, plug-ins, foreign form targets and base URL overrides are blocked. Use `addEventListener` and rerun `rain views` when scripts change. The compiler hashes source text before rendering. It never adds untrusted rendered strings to the policy. To set a different policy, return the header from `web_after` and review the full replacement in a browser.
+
+GET /auth/csrf returns a JSON token. Retain the browser cookies and send the token in X-CSRF-Token on every write, including login, signup, recovery and logout. A guest uses a short-lived HttpOnly seed cookie. Once signed in the token derives from the current opaque or encrypted session cookie. Refresh after session changes. The starter forms, TypeScript client and WebTests helper handle this automatically. URL-encoded native POST forms use exactly one hidden _csrf field instead. Sending both the field and header fails CSRF verification. Sign-in, registration and recovery accept up to 8,192 bytes of JSON or URL-encoded form data with no query string. JSON credential keys must be unique. Never transmit the token in a URL.
 
 For validation, collect failures in `let fields = Validation {}` with `fields.length("title",title,1,96)` (UTF-8 bytes) or `fields.require("status",allowed,"invalid_choice")`. Return `fields.response()` when `!fields.errors.is_empty()`. The 422 JSON response carries code, message and errors with field and code. Malformed JSON is handled separately.
 
@@ -179,7 +194,7 @@ For a JSON resource offering an optional HTML representation use `wants_fragment
 
 - `<a href="/projects/1" data-rain-visit>Open</a>` or `Rain.visit('/projects/1')` performs a same-origin visit with back and forward navigation. Cancel rain:render to update your own UI from event.detail. Listen for rain:page after rendering. Rain.page holds the latest metadata. This is a Rain protocol inspired by Inertia. It does not implement the official client adapter or partial prop reloads.
 - `<a href="/projects" data-rain-target="#list">Refresh</a>` or `Rain.fragment('/projects','#list')` requests HTML. Choose replace, append or prepend with data-mode or a third argument. The newest request for a target wins. A fourth argument can check whether the result is still current. A successful update emits rain:fragment.
-- Use a native POST form with a compiled csrf_field slot. Parse URL-encoded fields with form_fields(req) and http.Form.get_cloned. Validate each field and derive identities from the session. Return a 303 to an application-owned URL on success. Keep same-origin referrers enabled for native posts.
+- Use a native POST form with a compiled csrf_field slot. Parse URL-encoded fields with `form_fields(req)` and use `form_value(pairs, name)` for a scalar. It returns `.None` for missing or repeated values. Validate each field and derive identities from the session. Return a 303 to an application-owned URL on success. Keep same-origin referrers enabled for native posts.
 - Add data-rain-form when the action also accepts JSON. Rain.submit sends a fresh CSRF header and flat string fields. Use data-redirect for full navigation or data-visit for an in-page visit. Handle rain:success or rain:error for custom behavior. The default handler marks invalid controls and fills the form's role=alert. Files, repeated names and nested JSON require a custom handler.
 - Set a one-time message with `set_flash(flash_key(req),message)?` before redirecting. The latest message wins per session or guest seed. The next page GET or visit consumes it. Messages expire in five minutes and are limited to 1024 bytes. `Rain.announce(message)` displays local feedback without persistence.
 

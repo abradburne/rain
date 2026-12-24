@@ -1,0 +1,210 @@
+namespace rain
+
+// Discovery reads the project, never the application's environment, database or binary.
+// Avoid schema descriptions, examples and server URLs. All selectors are exact.
+priv const CONTEXT_PAGE: u64 = 32
+priv const CONTEXT_LIMIT: u64 = 8192
+
+priv struct AgentReport { status: u8, body: str }
+
+priv fn agent_error(code: str, message: str, next: str) -> AgentReport {
+    AgentReport { status:1, body:"{\"schema_version\":1,\"ok\":false,\"code\":${std.json.encode(code)},\"error\":${std.json.encode(message)},\"next\":${std.json.encode(next)}}" }
+}
+
+priv fn write_agent(report: AgentReport) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${report.body}\n")?
+    report.status
+}
+
+priv fn context_reply(kind: str, data: str, fallback: str) -> AgentReport {
+    let body = "{\"schema_version\":1,\"ok\":true,\"kind\":\"$kind\",$data}"
+    if body.len() > CONTEXT_LIMIT {
+        return agent_error("context_limit","Projection exceeds 8192 bytes. Query the full source.",fallback)
+    }
+    AgentReport { status:0, body }
+}
+
+priv fn context_usage() -> AgentReport {
+    agent_error("context_usage","Expected context [find TEXT [OFFSET]|models [OFFSET]|model NAME|routes [OFFSET]|route OPERATION_ID]","rain context")
+}
+
+priv fn bad_contract() -> AgentReport {
+    agent_error("invalid_contract","Check the public contract, paths, parameters and operation IDs.","rain client --check")
+}
+
+priv fn page_offset(args: Vec<str>, total: u64, index: u64) -> Option<u64> {
+    if args.len() == index { return .Some(0) }
+    if args.len() != index+1 { return .None }
+    let start = std.num.parse_u64(args[index]) ?? return .None
+    if start != 0 && start >= total { return .None }
+    .Some(start)
+}
+
+priv fn context_page(kind: str, values: Vec<str>, args: Vec<str>, fallback: str) -> AgentReport {
+    let index = if kind == "find" { 3u64 } else { 2u64 }
+    let .Some(start) = page_offset(args,values.len(),index) else {
+        return agent_error("invalid_offset","Use a zero-based offset within the listing.","rain help context")
+    }
+    let out: Vec<str> = []
+    let bytes = 0u64
+    for i in start..values.len() {
+        // Reserve space for the envelope. A long path can fill a page before the row limit.
+        if out.len() == CONTEXT_PAGE || bytes + values[i].len() + 1 > CONTEXT_LIMIT - 256 { break }
+        out.push(values[i].clone())
+        bytes += values[i].len() + 1
+    }
+    let end = start + out.len()
+    if end == start && end < values.len() { return agent_error("context_limit","One item exceeds the projection budget.",fallback) }
+    let offset = if end < values.len() { std.text.show(end) } else { "null" }
+    // Search terms are arbitrary input. Do not echo them into shell suggestions.
+    let next = if kind != "find" && end < values.len() { std.json.encode("rain context $kind $end") } else { "null" }
+    context_reply(kind,"\"offset\":$start,\"total\":${values.len()},\"items\":[${std.text.join(out,",")}],\"next_offset\":$offset,\"next\":$next",fallback)
+}
+
+@derive(std.Json)
+priv struct InventoryLink {
+    from: str, field: str, to: str, query: str, lookup: str, preload_parent: str, preload_children: str,
+}
+
+priv fn model_context(name: str, models: Vec<Model>, history: Vec<Model>, web: bool) -> AgentReport {
+    for model in models {
+        if model.name != name { continue }
+        let links: Vec<InventoryLink> = []
+        for raw in render(models).relations {
+            let item = std.json.decode<InventoryLink>(raw) ?? return agent_error("invalid_relationship","Could not read generated relationship.","rain inspect")
+            if item.from == name || item.to == name { links.push(move item) }
+        }
+        let unique: Vec<Vec<str>> = []
+        for change in history {
+            if change.name == name && change.op == "unique" { unique.push(change.fields.clone()) }
+        }
+        let table = table_for(name)
+        let scope = if web { "internal_model" } else { "public_api" }
+        let helpers: Vec<str> = ["list_$table","find_$table","save_$table","delete_$table"]
+        let data = "\"name\":${std.json.encode(name)},\"table\":${std.json.encode(table)},\"scope\":\"$scope\",\"fields\":${std.json.encode(model.fields)},\"unique\":${std.json.encode(unique)},\"helpers\":${std.json.encode(helpers)},\"relationships\":${std.json.encode(links)},\"validation\":\"models.blood\",\"next\":\"rain context routes\""
+        return context_reply("model",data,"rain inspect")
+    }
+    agent_error("unknown_model","Choose an exact, case-sensitive model name.","rain context models")
+}
+
+@derive(std.Json)
+priv struct RouteItem { id: str, method: str, path: str }
+
+priv fn field_names(node: std.json.DocNode) -> Vec<str> {
+    let names: Vec<str> = []
+    let it = node.fields()
+    while it.next(node) is .Some(entry) { names.push(entry.key_str()) }
+    names
+}
+
+priv fn security_keys(node: std.json.DocNode) -> Vec<Vec<str>> {
+    let alternatives: Vec<Vec<str>> = []
+    if node.get("security") is .Some(items) {
+        for i in 0..items.len() {
+            if items.at(i) is .Some(option) { alternatives.push(field_names(option)) }
+        }
+    }
+    alternatives
+}
+
+priv fn route_context(spec: str, shape: ClientShape, item: RouteItem, web: bool) -> AgentReport {
+    let doc = std.json.Doc.parse(spec) ?? return bad_contract()
+    let root = doc.root()
+    let .Some(paths) = root.get("paths") else { return bad_contract() }
+    let .Some(path) = paths.get(shape.path) else { return bad_contract() }
+    let .Some(op) = path.get(shape.method) else { return bad_contract() }
+    let security = if op.get("security").is_some() { security_keys(op) } else { security_keys(root) }
+    let params: Vec<str> = []
+    for source in [path,op] {
+        if source.get("parameters") is .Some(list) {
+            for i in 0..list.len() {
+                let .Some(param) = list.at(i) else { return bad_contract() }
+                let location = property(param,"in")
+                let name = property(param,"name")
+                params.push("$location:$name")
+            }
+        }
+    }
+    let formats: Vec<str> = []
+    if op.get("requestBody") is .Some(body) && body.get("content") is .Some(content) { formats = field_names(content) }
+    let .Some(responses) = op.get("responses") else { return bad_contract() }
+    let codes = field_names(responses)
+    let sends: Vec<str> = []
+    if responses.get(shape.status) is .Some(response) && response.get("content") is .Some(content) { sends = field_names(content) }
+    let flags: Vec<str> = []
+    for key in ["x-rain-route","x-rain-window","x-rain-transfer","x-rain-part"] {
+        if op.get(key) is .Some(flag) && (flag.as_bool() ?? false) { flags.push(key.clone()) }
+    }
+    let source = if web { "web.json" } else { "rain_generated.blood" }
+    let next = if web { "rain views --check" } else { "rain client --check" }
+    let data = "\"route\":${std.json.encode(item)},\"source\":\"$source\",\"flags\":${std.json.encode(flags)},\"security_schemes\":${std.json.encode(security)},\"parameters\":${std.json.encode(params)}"
+    data.push(",\"accepts\":${std.json.encode(formats)},\"statuses\":${std.json.encode(codes)},\"sends\":${std.json.encode(sends)}")
+    data.push(",\"client\":{\"args\":${std.json.encode(shape.arguments)},\"result\":${std.json.encode(shape.result)},\"status\":${std.json.encode(shape.status)}},\"next\":\"$next\"")
+    context_reply("route",data,"rain routes")
+}
+
+priv fn public_context(spec: str, web: bool, args: Vec<str>, models: Vec<Model>, versions: u64) -> AgentReport {
+    let .Some(bound) = bindings(spec,web,args.len() > 1) else { return bad_contract() }
+    if args.len() == 1 {
+        let mode = if web { "web" } else { "crud" }
+        let edit: Vec<str> = ["models.blood","jobs.blood","main.blood"]
+        if web { for f in ["web.json","web_app.blood","views/","storage.blood","debug.blood"] { edit.push(f.clone()) } }
+        let names: Vec<str> = []
+        for model in models { if names.len() == CONTEXT_PAGE { break }; names.push(model.name.clone()) }
+        let data = "\"mode\":\"$mode\",\"version_count\":$versions,\"model_count\":${models.len()},\"models\":${std.json.encode(names)},\"operation_count\":${bound.count},\"edit\":${std.json.encode(edit)},\"lookups\":[\"rain context find TEXT\",\"rain context models\",\"rain context model NAME\",\"rain context routes\",\"rain context route OPERATION_ID\"],\"checks\":[\"rain verify\",\"rain test --brief\"]"
+        return context_reply("overview",data,"rain inspect")
+    }
+    let items: Vec<str> = []
+    let search = args[1] == "find"
+    let term = if search { std.text.lower(args[2].trim()) } else { "" }
+    if search {
+        for model in models {
+            if std.text.lower(model.name).contains(term) { items.push("{\"model\":${std.json.encode(model.name)}}") }
+        }
+    }
+    for shape in bound.shapes {
+        if search && !std.text.lower("${shape.method} ${shape.path} ${shape.name}").contains(term) { continue }
+        if args[1] == "route" && shape.name != args[2] { continue }
+        let item = RouteItem { id:shape.name.clone(), method:std.text.upper(shape.method), path:shape.path.clone() }
+        if args[1] == "route" { return route_context(spec,shape,item,web) }
+        items.push(std.json.encode(item))
+    }
+    if search || args[1] == "routes" { return context_page(args[1],items,args,"rain routes") }
+    agent_error("unknown_operation","Choose an exact, case-sensitive public operationId.","rain context routes")
+}
+
+priv fn context(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -> AgentReport needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let contract = std.sys.Fs.exists("web.json")?
+    let runtime = std.sys.Fs.exists("rain_web.blood")?
+    let web = contract || runtime
+    if args.len() > 1 {
+        if args[1] == "model" && args.len() == 3 { return model_context(args[2],models,history,web) }
+        if args[1] == "models" && args.len() <= 3 {
+            let names: Vec<str> = []
+            for m in models { names.push(std.json.encode(m.name)) }
+            return context_page("models",names,args,"rain inspect")
+        }
+        if args[1] == "find" {
+            if args.len() < 3 || args.len() > 4 || args[2].len() > 128 || args[2].trim().is_empty() { return context_usage() }
+        } else if !(args[1] == "routes" && args.len() <= 3) && !(args[1] == "route" && args.len() == 3) { return context_usage() }
+    }
+    if contract != runtime { return agent_error("incomplete_web","The web runtime and web.json must both be present.","rain runtime --check") }
+    let spec = if web { std.sys.Fs.read_text("web.json")? } else { openapi(render(models)) }
+    public_context(spec,web,args,models,history.len())
+}
+
+priv fn command_help(subject: str) -> AgentReport {
+    let doc = std.json.Doc.parse(HELP_TEXT) ?? return agent_error("invalid_help","Invalid command inventory.","rain help")
+    let .Some(commands) = doc.root().get("commands") else { return agent_error("invalid_help","Missing command inventory.","rain help") }
+    let it = commands.fields()
+    let matches: Vec<str> = []
+    while it.next(commands) is .Some(entry) {
+        let usage = entry.key_str()
+        if usage == subject || usage.starts_with("$subject ") {
+            let detail = entry.value.as_str() ?? ""
+            matches.push("${std.json.encode(usage)}:${std.json.encode(detail)}")
+        }
+    }
+    if matches.is_empty() { return agent_error("unknown_command","Choose a command listed by rain help.","rain help") }
+    context_reply("help","\"commands\":{${std.text.join(matches,",")}}","rain help")
+}

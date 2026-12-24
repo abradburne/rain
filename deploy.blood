@@ -96,7 +96,7 @@ priv fn deploy(check: bool, quiet: bool = false) -> u8 needs { std.sys.Fs, std.s
     let files: Vec<str> = ["rain-migrate.service","rain-web.service","rain-worker.service","rain-storage.service","rain-storage.timer","app.env.example","Caddyfile.example"]
     let sources: Vec<str> = [unit("migrate","migrate"),unit("web","serve"),unit("worker","jobs worker"),unit("storage","storage prune"),STORAGE_TIMER,SETTINGS,PROXY]
     if std.sys.Fs.exists("web.json")? {
-        let .Some(proxy) = transfer_proxy(std.sys.Fs.read_text("web.json")?) else { return reject("Invalid transfer route in web.json")? }
+        let .Some(proxy) = transfer_proxy(std.sys.Fs.read_text("web.json")?) else { return reject("Invalid transfer route in web.json","invalid_contract","rain routes")? }
         if !proxy.is_empty() {
             files.push("Caddyfile.transfers")
             sources.push(proxy.clone())
@@ -109,8 +109,8 @@ priv fn deploy(check: bool, quiet: bool = false) -> u8 needs { std.sys.Fs, std.s
     for i in 0..files.len() {
         let path = "deploy/${files[i]}"
         if std.sys.Fs.exists(path)? {
-            if std.sys.Fs.read_text(path)? != sources[i] { return reject("Review modified $path")? }
-        } else if check { return reject("Missing $path")? }
+            if std.sys.Fs.read_text(path)? != sources[i] { return reject("Review modified $path","deploy_drift","rain deploy --check")? }
+        } else if check { return reject("Missing $path","missing_deployment","rain deploy")? }
         else { missing.push(path.clone()) }
     }
     if !check {
@@ -146,11 +146,11 @@ priv fn digest(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } 
 }
 
 priv fn release(count: u64) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    if !std.sys.Fs.exists("package.lock")? { return reject("Commit package.lock before release")? }
+    if !std.sys.Fs.exists("package.lock")? { return reject("Commit package.lock before release","missing_lock","blood pkg lock")? }
     if deploy(true,true)? != 0 || views(true,true)? != 0 { return 1 }
-    if run_blood(["test"],true)? != 0 { return reject("Tests failed. Run rain test --json")? }
-    if run_blood(["check"],true)? != 0 { return reject("Blood check failed")? }
-    if run_blood(["build","-o","rain-app"])? != 0 { return reject("Release build failed")? }
+    if run_blood(["test"],true)? != 0 { return reject("Tests failed. Run rain test --json","tests_failed","rain test --brief")? }
+    if run_blood(["check"],true)? != 0 { return reject("Blood check failed","check_failed","blood check")? }
+    if run_blood(["build","-o","rain-app"])? != 0 { return reject("Release build failed","build_failed","rain build")? }
     let binary = digest("rain-app")?
     let lock = digest("package.lock")?
     let api = digest("web.json")?

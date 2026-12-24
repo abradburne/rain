@@ -29,6 +29,8 @@ To keep a regression case, choose a new filename, inspect the generated source a
 rain replay "$id" --test regression_tests.blood && blood test regression_tests.blood
 ```
 
+Read `replayable` and `replay_block` in `rain explain` before requesting a replay. Rain excludes /auth/recover and requests with repeated security headers from replay and test export. A `FlashSkipped` stage means the credential action succeeded but its one-time notice failed. Check the flash table without repeating the action. Use a disposable account and a private browser for recovery checks. Never paste output from `rain access recover ID` or `rain access invite` into an agent conversation or issue. Check the request ID, route and status in `rain explain` instead.
+
 A matching synthetic request can still have a different body, response or database effect. Add application assertions. Binary uploads, real users, exact paths, PostgreSQL behavior and timing races need dedicated fixtures. Test providers isolate Rain's database, sessions and storage. Keep custom handlers and fixtures free of live external effects. Replay executes your application code and is not a sandbox.
 
 ## Instrument an app

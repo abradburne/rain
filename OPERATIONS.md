@@ -16,11 +16,27 @@ rain dev
 
 Development defaults to open signup. Set RAIN_REGISTRATION explicitly in production. Choose closed for existing accounts, invite for single-use codes or open for public signup. In invite mode run `rain access invite` privately. Send the returned secret securely and submit it in the invitation field within 24 hours. Keep it out of logs and URLs.
 
-Use `rain access suspend ID` to block an account, `rain access resume ID` to allow a new login or `rain access revoke ID` to terminate its sessions. Use numeric account IDs. On a release host replace rain with ./rain-app. Both session stores require a live fingerprint, so users must sign in again after upgrading from the earlier schema.
+Use `rain access suspend ID` to block an account, `rain access resume ID` to allow a new login or `rain access revoke ID` to terminate its sessions. Use numeric account IDs. On a release host replace rain with ./rain-app. Both session stores require a live fingerprint. Account controls cancel any pending recovery code for that account.
 
-Check runtime.pending separately from model migrations. Compare `rain entrypoint --source` with main.blood before adopting the new runtime. Put app-specific data upgrades in web_backfill. Regenerate views and review every call against the sorted parameter list.
+### Upgrade to runtime 3
 
-Before reopening a restored installation, run `./rain-app access reset --all` to invalidate restored sessions and invitation codes. Reconcile suspensions since the backup, restore matching object versions and verify authorized downloads. Configure RAIN_QUEUES with comma-separated queue names for doctor to check worker coverage even while idle. In Ember use chat,images,maintenance.
+Runtime 3 adds the recovery table independently of model migrations. Check `runtime.pending` in `rain status` even with no new models. Access commands require a current runtime.
+
+1. Before deployment, review `rain runtime --check` and compare `rain entrypoint --source`, `rain web --source` and `rain debug --source` against your copies. Merge the new recovery operation and form from a fresh web app into web.json and views/signin.rain. Add `Cookies` to the effect lists of handlers using cookie, flash or rendering helpers. Allow native form submissions to /auth/recover in any content-type middleware. Update custom session providers as described in the [session guide](README.md).
+2. Run `rain views`, review the sorted view parameters and run `rain test --json`. Test the browser policy against your templates. Scripts added through runtime Markup need a same-origin file or an explicitly reviewed custom policy.
+3. Drain old listeners and workers. Back up the database and storage. Run `./rain-app migrate` with the new release and production environment, then check `./rain-app status` for installed and required versions of 3, pending false and ready true. Upgrading from 2 preserves accounts and does not rerun web_backfill.
+4. Production cookie names now use the `__Host-` prefix. Ask users to sign in again. A name change does not revoke a copied session at the database. If earlier sessions must be invalidated, run `./rain-app access reset --all` before reopening and replace any needed invitations.
+
+Before reopening a restored installation, run `./rain-app access reset --all` to invalidate restored sessions, invitations and recovery codes. Reconcile suspensions since the backup, restore matching object versions and verify authorized downloads. Configure RAIN_QUEUES with comma-separated queue names for doctor to check worker coverage even while idle. In Ember use chat,images,maintenance.
+
+### Recover an account
+
+1. Verify the person’s identity and numeric account ID through a trusted channel. Rain provides no email verification or automatic delivery. If access is in doubt, suspend the account first. Resolve ownership before resuming it.
+2. In a private terminal attached to the correct database, run `rain access recover ID` or `./rain-app access recover ID`. The JSON contains a secret `recovery_code` and an expiry in Unix seconds. Keep stdout out of logs, shared terminals, shell transcripts, tickets and agent prompts. Deliver the code privately. Never ask the user for their password.
+3. The signed-out user opens **Use a recovery code** and submits the account name, code and new password. A client can send JSON with `name`, `code` and `password` to `POST /auth/recover` using the usual Origin, cookies and X-CSRF-Token. Use HTTPS in production. No secrets belong in URLs or command arguments.
+4. A code expires in 15 minutes. A new code replaces the previous one. Only the fingerprint is stored. Issuing a code alone leaves sessions active. On success, Rain consumes the code, replaces the password and revokes all sessions in one transaction. The user must sign in again. JSON clients receive 204 and should fetch a fresh CSRF token.
+
+Use `access revoke ID` to cancel a code and revoke sessions if delivery fails or a code is disclosed. Recheck account ownership before issuing another.
 
 ## SQLite checkpoint latency
 
@@ -82,7 +98,7 @@ Install the generated rain-transfer@.service template alongside rain-web.service
 
 The proxy sends up to four concurrent requests to each transfer listener. When both reach capacity, the proxy can return 503. Resume multipart uploads at the confirmed offset. Each transfer process accepts up to eight HTTP connections. The default HTTP limit is 256 and RAIN_HTTP_LIMIT accepts 1 through 256. An incoming partial request has a ten-second progress deadline and a one-minute overall deadline. An S3 call has a 15-second total timeout. Download assembly checks elapsed time between parts and stops starting reads after 25 seconds. Each response still buffers the verified original, up to 32 MiB plus copies and protocol buffers. One blocked storage call still stalls other requests on that transfer process.
 
-Each listener accepts up to 256 live peers. Write `live_change(topics,accounts)?` at the end of the application write transaction. The database orders publications with a shared counter. Active hubs poll every 200 ms and retain roughly 2,048 audience batches in the database. A gap triggers an authorized refresh. A socket receives only a change signal. HTTP reads enforce current permissions. Keep the journal private because audience IDs reveal activity. Drain old binaries before migrating to runtime version 2.
+Each listener accepts up to 256 live peers. Write `live_change(topics,accounts)?` at the end of the application write transaction. The database orders publications with a shared counter. Active hubs poll every 200 ms and retain roughly 2,048 audience batches in the database. A gap triggers an authorized refresh. A socket receives only a change signal. HTTP reads enforce current permissions. Keep the journal private because audience IDs reveal activity. Drain old binaries before a runtime migration.
 
 ## Monitor and recover
 

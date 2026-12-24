@@ -1,0 +1,175 @@
+namespace rain
+
+test "compact CRUD inventory, exact lookup and relationship projections" {
+    provide { std.sys.MemFs } {
+        let history: Vec<Model> = [
+            Model { name:"Author", fields:["name:string"] },
+            Model { name:"Post", fields:["author_id:Author","title:string"] },
+            Model { op:"add", name:"Post", fields:["stars:integer"] },
+            Model { op:"unique", name:"Post", fields:["author_id","title"] },
+        ]
+        let models = project(history) ?? []
+        let report = context(["context"],models,history)?
+        assert report.status == 0 && report.body.contains("\"mode\":\"crud\"")
+        let posts = context(["context","model","Post"],models,history)?
+        assert posts.status == 0 && posts.body.contains("stars:integer")
+        assert posts.body.contains("\"unique\":[[\"author_id\",\"title\"]]")
+        assert posts.body.contains("preload_posts_author_id")
+        assert context(["context","model","Author"],models,history)?.body.contains("posts_by_author_id")
+        let route = context(["context","route","listPost"],models,history)?
+        assert route.status == 0 && route.body.contains("/posts")
+        assert context(["context","route","listpost"],models,history)?.body.contains("unknown_operation")
+        assert context(["context","model","post"],models,history)?.body.contains("unknown_model")
+        assert context(["context","route"],models,history)?.body.contains("context_usage")
+    }
+}
+
+test "web inventory is contract only, even when the model inventory disagrees" {
+    provide { std.sys.MemFs } {
+        let models: Vec<Model> = [Model { name:"Private",fields:["secret:string"] }]
+        let spec = r#"{"security":[{"session":[]}],"paths":{"/about":{"get":{"operationId":"about","responses":{"200":{"description":"secret example"}}}},"/login":{"post":{"security":[],"operationId":"login","responses":{"204":{}}}}}}"#
+        std.sys.write_text("web.json",spec)?
+        let partial = context(["context","routes"],models,models)?
+        assert partial.status == 1 && partial.body.contains("incomplete_web")
+        std.sys.write_text("rain_web.blood","")?
+        let routes = context(["context","routes"],models,models)?
+        assert routes.status == 0 && routes.body.contains("/about") && !routes.body.contains("Private")
+        let about = context(["context","route","about"],models,models)?
+        assert about.body.contains("session") && !about.body.contains("secret")
+        let login = context(["context","route","login"],models,models)?
+        assert login.body.contains("\"security_schemes\":[]")
+        std.sys.write_text("web.json","{}")?
+        assert context(["context"],models,models)?.body.contains("invalid_contract")
+        assert context(["context","model","Private"],models,models)?.body.contains("internal_model")
+    }
+}
+
+test "context bounds oversized responses and validates page offsets" {
+    let names: Vec<str> = []
+    for i in 0..40 { names.push(std.json.encode("Model$i")) }
+    let first = context_page("models",names,["context","models"],"rain inspect")
+    assert first.body.contains("rain context models 32") && !first.body.contains("Model32")
+    let last = context_page("models",names,["context","models","32"],"rain inspect")
+    assert last.body.contains("Model39") && last.body.contains("\"next\":null")
+    for offset in ["40","-1","overflow","18446744073709551616"] {
+        let invalid = context_page("models",names,["context","models",offset.clone()],"rain inspect")
+        assert invalid.status == 1 && invalid.body.contains("invalid_offset")
+    }
+    let huge = ""
+    for _i in 0..8200 { huge.push("a") }
+    assert context_reply("route",huge,"rain routes").body.contains("context_limit")
+}
+
+test "focused command help and compact errors work outside an app" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+        assert cli(["help","test"])? == 0
+        let help = std.sys.Stdio.Capture.stdout_text()?
+        assert help.contains("--brief") && !help.contains("migrate")
+        let _ = std.json.Doc.parse(help)?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert cli(["help","not_real"])? == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("unknown_command")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert cli(["context"])? == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("not_in_app")
+        assert !std.sys.Fs.exists(FILE)?
+    }
+}
+
+test "find searches models, method, public path and ID while preserving case for the selector" {
+    provide { std.sys.MemFs } {
+        let models: Vec<Model> = [Model { name:"Post",fields:["title:string"] }]
+        let spec = r#"{"paths":{"/send":{"post":{"operationId":"createPost","responses":{"201":{}}}}}}"#
+        std.sys.write_text("web.json",spec)?
+        std.sys.write_text("rain_web.blood","")?
+        let found = context(["context","find","POST"],models,models)?
+        assert found.status == 0 && found.body.contains("\"total\":2")
+        assert found.body.contains("\"model\":\"Post\"") && found.body.contains("createPost")
+        let path = context(["context","find"," post /send "],models,models)?
+        assert path.body.contains("\"total\":1") && path.body.contains("createPost")
+        let none = context(["context","find","unknown value"],models,models)?
+        assert none.status == 0 && none.body.contains("\"items\":[]") && !none.body.contains("unknown value")
+        assert context(["context","find"," "],models,models)?.status == 1
+        assert context(["context","find"],models,models)?.status == 1
+        assert context(["context","find","post","1"],models,models)?.body.contains("\"offset\":1")
+        assert context(["context","find","post","2"],models,models)?.status == 1
+    }
+}
+
+test "long projections split at the byte budget without a partial item" {
+    let chunks: Vec<str> = []
+    let line = "x"
+    for _i in 0..10 { line.push(line.clone()) }
+    for _i in 0..12 { chunks.push(std.json.encode(line)) }
+    let page = context_page("routes",chunks,["context","routes"],"rain routes")
+    assert page.status == 0 && page.body.len() <= CONTEXT_LIMIT
+    let doc = std.json.Doc.parse(page.body)?
+    let .Some(next) = doc.root().get("next_offset") else { assert false; return }
+    let .Some(items) = doc.root().get("items") else { assert false; return }
+    let n = next.as_u64() ?? 0
+    assert n > 0 && n < chunks.len() && n == items.len()
+    let last = context_page("routes",chunks,["context","routes",std.text.show(n)],"rain routes")
+    assert last.body.contains("\"next_offset\":null") && last.body.len() <= CONTEXT_LIMIT
+}
+
+test "generate dry run summarizes CRUD deltas and never exposes internal web endpoints" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+        let original = generate([])
+        std.sys.write_text(FILE,original)?
+        let preview: Vec<str> = ["generate","model","Book","title:string","--dry-run","--brief"]
+        assert cli(preview)? == 0
+        let first = std.sys.Stdio.Capture.stdout_text()?
+        assert first.contains("\"added\":5") && first.contains("CREATE TABLE") && first.contains("createBook")
+        assert !first.contains("\"paths\"") && std.sys.Fs.read_text(FILE)? == original
+        std.sys.Stdio.Capture.clear_stdout()
+        assert cli(["generate","model","Book","title:string","--brief"])? == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("generator_usage") && std.sys.Fs.read_text(FILE)? == original
+        std.sys.write_text("web.json","{}")?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert cli(["routes"])? == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("incomplete_web")
+        std.sys.write_text("rain_web.blood","")?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert cli(preview)? == 0
+        let web = std.sys.Stdio.Capture.stdout_text()?
+        assert web.contains("\"contract\":null") && web.contains("\"public_routes_changed\":false")
+        assert !web.contains("createBook") && web.contains("CREATE TABLE") && std.sys.Fs.read_text(FILE)? == original
+    }
+}
+
+test "scoped verification fails on generated drift with a small recovery command" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+        std.sys.write_text(FILE,generate([]))?
+        std.sys.write_text("rain_jobs.blood","modified")?
+        assert cli(["verify","--plan","rain_client.ts"])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"ran\":[]")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert cli(["verify","rain_client.ts"])? == 1
+        let report = std.sys.Stdio.Capture.stdout_text()?
+        assert report.contains("runtime_drift") && report.contains("rain_jobs.blood")
+        assert report.contains("rain runtime --check") && !report.contains("sha256")
+        assert std.sys.Fs.read_text("rain_jobs.blood")? == "modified"
+        assert !std.sys.Fs.exists("rain_client.ts")?
+    }
+}
+
+test "unique indexes leave the CRUD OpenAPI contract unchanged" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+        let models: Vec<Model> = [Model { name:"Book",fields:["title:string"] }]
+        let source = generate(models)
+        std.sys.write_text(FILE,source)?
+        assert cli(["generate","unique","Book","title","--dry-run","--brief"])? == 0
+        let preview = std.sys.Stdio.Capture.stdout_text()?
+        assert preview.contains("\"public_routes_changed\":false") && preview.contains("\"changed\":0")
+        assert preview.contains("CREATE UNIQUE INDEX") && std.sys.Fs.read_text(FILE)? == source
+    }
+}
+
+test "socket reports use the same argument signature as the generated client" {
+    let spec = r#"{"paths":{"/live/{topic}":{"get":{"operationId":"watch","responses":{"101":{}}}}}}"#
+    let .Some(bound) = bindings(spec,true,true) else { assert false; return }
+    let topic = "topic: LiveTopic | readonly LiveTopic[]"
+    assert bound.client.contains("watch: ($topic) => new WebSocket")
+    let report = public_context(spec,true,["context","route","watch"],[],0)
+    assert report.status == 0 && report.body.contains(topic)
+}

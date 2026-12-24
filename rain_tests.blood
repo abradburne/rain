@@ -91,6 +91,10 @@ test "public operations produce typed path matching and same-origin clients" {
     assert output.client.contains("send<{ \"id\": number")
     assert output.client.contains("X-CSRF-Token")
     assert output.server.contains("Op_login")
+    assert output.server.contains("Op_recoverPassword")
+    assert output.client.contains("recoverPassword: (body:")
+    assert WEB_SPEC.contains("__Host-rain_session")
+    assert HELP_TEXT.contains("access recover ID")
     assert bindings(WEB_SPEC.replace("\"login\"","\"register\""),true).is_none()
     assert bindings(WEB_SPEC.replace("/auth/login","//invalid.example/path"),true).is_none()
     let shop = Model { name: "Shop", fields: ["name:string"] }

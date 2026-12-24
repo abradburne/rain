@@ -1,0 +1,53 @@
+namespace rain
+
+test "test filters stay one Blood argument and never turn into flags" {
+    assert test_argv(["test"]) == .Some(["blood","test"])
+    let words = test_argv(["test","--brief","-k","single name & two"]) ?? []
+    assert words == ["blood","--json","test","-k","single name & two"]
+    assert test_argv(["test","--json","-k","single name & two"]) == .Some(words)
+    assert test_argv(["test","-k","membership"]) == .Some(["blood","test","-k","membership"])
+    for bad in ["", " ", "--release", "tag\nother", "-x"] {
+        assert test_argv(["test","--brief","-k",bad.clone()]).is_none()
+    }
+    assert test_argv(["test","-k"]).is_none()
+    assert test_argv(["test","--brief","--json"]).is_none()
+    assert test_argv(["test","-k","a","-k","b"]).is_none()
+}
+
+test "compact reports distinguish cached successes and contradictory or broken results" {
+    let sample = r#"{"ok":true,"choices":[{"cached":true}],"picked":1,"executed":0,"cached":1,"passed":1,"failed":0,"refused":0,"omitted":0,"skipped":0,"exit_code":0}"#
+    let report = summarize_tests(sample,0)
+    assert report.status == 0 && report.body.contains("\"cached\":1")
+    assert !report.body.contains("issues") && report.body.len() < 220
+    let _ = std.json.Doc.parse(report.body)?
+    assert summarize_tests(sample,2).status == 2
+    assert summarize_tests(sample,2).body.contains("test_report_invalid")
+    assert summarize_tests(sample.replace("\"failed\":0","\"failed\":1"),0).status == 1
+    for bad in ["", "bad data", "{}", "{\"choices\":[]}", "{\"ok\":true}"] {
+        let failed = summarize_tests(bad,0)
+        assert failed.status != 0 && failed.body.contains("test_report_invalid")
+    }
+}
+
+test "compact test failure keeps a location and argv without assertion values" {
+    let sample = r#"{"ok":false,"picked":1,"executed":1,"cached":0,"passed":0,"failed":1,"refused":0,"omitted":0,"skipped":0,"exit_code":1,"choices":[{"name":"app.name with \"quotes\"","observation":{"stop":"Failed","detail":"assert failed in app.name (testing/handler_tests.blood:42)\nsecret assertion value","stdout":"secret output","rerun":"secret rerun"}}]}"#
+    let report = summarize_tests(sample,1)
+    let _ = std.json.Doc.parse(report.body)?
+    assert report.status == 1 && report.body.contains("tests_failed")
+    assert report.body.contains("handler_tests.blood:42")
+    assert report.body.contains("rerun_argv") && !report.body.contains("secret")
+    assert test_location("line one\nexample.blood:9") == ""
+    assert test_location("at /private/dir/sample.blood:31:4") == "sample.blood:31"
+    assert test_location("at .blood:1").is_empty()
+}
+
+test "compact test output distinguishes a compiler refusal from an empty filter result" {
+    let sample = r#"{"ok":false,"picked":1,"executed":0,"cached":0,"passed":0,"failed":0,"refused":1,"omitted":0,"skipped":0,"exit_code":2,"choices":[{"name":"app.refused","refusal":"invalid type at test.blood:12:4\nsecret source line","observation":null}]}"#
+    let report = summarize_tests(sample,2)
+    assert report.status == 2 && report.body.contains("tests_refused")
+    assert report.body.contains("test.blood:12") && !report.body.contains("secret")
+    let missing = r#"{"ok":false,"picked":0,"executed":0,"cached":0,"passed":0,"failed":0,"refused":1,"omitted":0,"skipped":0,"exit_code":2,"choices":[],"refusals":[{"name":"secret input","why":"no matching tests"}]}"#
+    let result = summarize_tests(missing,2)
+    assert result.status == 2 && result.body.contains("no_matching_tests")
+    assert !result.body.contains("secret")
+}
