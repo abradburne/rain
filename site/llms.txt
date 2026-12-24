@@ -1,0 +1,23 @@
+# Rain 0.2
+
+> An agent-first web framework for Blood 0.0.22. Pre-alpha. Blood crypto and TLS are unaudited. Use isolated test data.
+
+## Sources
+
+- [Developer guides](https://bloodrain.dev/docs) and [agent workflow](https://bloodrain.dev/docs#agents).
+
+- [Rain](https://github.com/abradburne/rain): CLI, generators and examples.
+- [Quickstart and guide](https://github.com/abradburne/rain/blob/main/README.md): models, views, policies, tests and sessions.
+- [Storage](https://github.com/abradburne/rain/blob/main/STORAGE.md): provider contract, upload protocol and cleanup.
+- [Operations](https://github.com/abradburne/rain/blob/main/OPERATIONS.md): deployment, queues, PostgreSQL and diagnostics.
+- [Blood](https://github.com/anomalyco/blood): compiler and toolchain.
+
+## Local workflow
+
+Build the CLI with blood build -o "$HOME/.local/bin/rain" in the Rain checkout. Put that directory on PATH. Create projects outside the checkout with rain new studio and cd studio. Run rain web before customizing main.blood. Run rain dev for an isolated local web app with SQLite and inline job processing.
+
+Read the generated AGENTS.md and .agents/skills/rain/SKILL.md before editing an app. Run rain help, rain inspect, rain routes and rain content for JSON discovery. Use rain generate model Note body:string --dry-run to preview SQL and API changes. Inspect rain plan and rain status before applying migrations. Back up data before running rain migrate.
+
+The public API lives in web.json. Enforce session and membership checks in web_app.blood. Keep user data out of raw Markup. Use rain views to generate bindings, then rain views --check, rain client --check, rain test --json and blood check. Check exit codes before reading output.
+
+For diagnostics use rain storage explain, rain jobs status, rain ready and rain metrics. Keep session keys, request bodies, upload headers, signed URLs and database credentials private.

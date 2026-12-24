@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Documentation — Rain 0.2</title>
+<meta name="description" content="Build web apps in Blood with typed routes, server-rendered HTML, TypeScript clients, durable jobs and a CLI that agents can inspect.">
+<link rel="canonical" href="https://bloodrain.dev/docs">
+<meta property="og:url" content="https://bloodrain.dev/docs">
+<link rel="icon" href="mark.svg">
+<link rel="stylesheet" href="style.css">
+<script defer src="site.js"></script>
+</head>
+<body class="docs">
+<header><nav class="wrap" aria-label="Main">
+<a href="index.html" class="logo"><img alt="" src="mark.svg">Rain</a>
+<a href="docs.html">Docs</a><a href="docs.html#agents">Agents</a>
+<a href="https://github.com/abradburne/rain">GitHub <span>↗</span></a>
+<button class="search" aria-label="Search documentation"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg><span>Search docs</span><kbd>/</kbd></button>
+</nav></header>
+<main class="manual wrap">
+<button id="topics" aria-expanded="false" aria-controls="chapters">Browse the guides</button>
+<aside id="chapters" aria-label="Guides">
+<div class="group">Start here</div>
+<a href="#start">Installation</a>
+<a href="#agents">Agent workflow</a>
+<a href="#api">Your first API</a>
+<div class="group">Build</div>
+<a href="#models">Models &amp; migrations</a>
+<a href="#views">Views &amp; clients</a>
+<a href="#auth">Sessions &amp; policies</a>
+<a href="#live">WebSockets</a>
+<a href="#jobs">Background jobs</a>
+<a href="#files">Storage &amp; search</a>
+<div class="group">Operate</div>
+<a href="#test">Testing</a>
+<a href="#debug">Debugging</a>
+<a href="#release">Deployment</a>
+</aside>
+<div>
+<article id="start">
+<h1>Get started</h1>
+<p>Build a local web app with accounts, HTML views, a typed browser client and a SQLite database. The only tools you need are Git and Blood.</p>
+<h2>Install Rain</h2>
+<p>On macOS or Linux, <a href="https://blood-lang.org/">install Blood 0.0.22</a>. Check that <code>blood</code> is on your PATH. Run these commands in a directory where you keep projects.</p>
+<pre><code>git clone https://github.com/abradburne/rain.git
+cd rain
+mkdir -p "$HOME/.local/bin"
+blood build -o "$HOME/.local/bin/rain"
+export PATH="$HOME/.local/bin:$PATH"
+rain help
+cd ..</code></pre>
+<p>Keep the PATH export in your shell profile to use Rain in new terminals. <code>rain help</code> prints the command inventory as JSON.</p>
+<h2>Run a web app</h2>
+<pre><code>rain new studio
+cd studio
+rain web
+rain test --json
+rain dev</code></pre>
+<p>Open <a href="http://127.0.0.1:3000">127.0.0.1:3000</a> and register a disposable account. Dev mode applies migrations, runs a local server and processes jobs in the same process. Press Control-C to stop it.</p>
+<p>Run <code>rain web</code> before editing <code>main.blood</code>. Open <code>views/home.rain</code>, change the greeting and run <code>rain views</code> to rebuild the templates. Restart <code>rain dev</code> to see your changes.</p>
+<h2>What’s safe to use?</h2>
+<p>Rain 0.2 is pre-alpha. Blood’s cryptography and TLS are unaudited. Use disposable data in isolated environments. Keep real credentials and sensitive workloads out of these experiments.</p>
+</article>
+<article id="agents">
+<h1>Agent workflow</h1>
+<p>An agent can discover the app, preview a change and verify the result through the same CLI you use. Start by reading the generated <code>AGENTS.md</code> and <code>.agents/skills/rain/SKILL.md</code>.</p>
+<h2>Give your agent a bounded task</h2>
+<pre><code>Read the Rain skill in this app.
+Inspect the current schema and public routes.
+Preview a Note model with a body:string field.
+Show the SQL and routes it would generate.
+Leave my files and database unchanged.</code></pre>
+<h2>Inspect before changing anything</h2>
+<pre><code>rain help
+rain inspect
+rain routes
+rain generate model Note body:string --dry-run</code></pre>
+<p>Compare the internal model inventory from <code>inspect</code> with the public OpenAPI contract from <code>routes</code>. The presence of a generated model does not grant browser access. In a web app review <code>web.json</code> and <code>web_app.blood</code> together.</p>
+<h2>Apply and verify</h2>
+<pre><code>rain generate model Note body:string
+rain plan
+rain status
+rain test --json
+blood check</code></pre>
+<p>Check each exit code before parsing JSON. Review the SQL, back up the selected database and run <code>rain migrate</code> once you are ready to apply it. Commit generated files and <code>package.lock</code> alongside your source. For a compact machine-readable starting point, use <a href="llms.txt">llms.txt</a>.</p>
+</article>
+<article id="api">
+<h1>Your first API</h1>
+<p>Build a local project tracker in a separate directory. A plain Rain app exposes CRUD routes directly, so use it for local experiments only.</p>
+<pre><code>rain new tracker
+cd tracker
+rain generate model User name:string
+rain generate model Project name:string
+rain generate model Task project_id:Project creator_id:User body:string
+rain routes
+rain test --json
+rain migrate
+rain serve</code></pre>
+<h2>Create related records</h2>
+<p>In another terminal, create the first user and project, then use their IDs to create a task. This example assumes an empty database.</p>
+<pre><code>base=http://127.0.0.1:3000
+curl --json '{"name":"Ada"}' "$base/users"
+curl --json '{"name":"Studio"}' "$base/projects"
+curl --json '{"body":"Ship Rain","project_id":1,"creator_id":1}' "$base/tasks"
+curl "$base/projects/1/tasks"
+curl "$base/tasks/1/relationships/creator_id"</code></pre>
+<p>Check the project’s tasks and the creator relationship in the responses. Retrieve the OpenAPI 3.1 document from <code>/openapi.json</code>. The collection route lists up to 100 rows. Use PUT to replace a whole record.</p>
+</article>
+<article id="models">
+<h1>Models &amp; migrations</h1>
+<p>A model declaration generates bound queries, HTTP handlers, tests and a forward migration. Work in <a href="#api">the tracker app</a> with the server stopped.</p>
+<pre><code>rain generate add Task sent_at:integer --dry-run
+rain generate add Task sent_at:integer
+rain plan
+rain status
+rain migrate</code></pre>
+<p>Rain backfills added scalar columns with zero or an empty string. Define foreign keys when creating a table. Specify a referenced model first. A delete with dependent records returns HTTP 409. To enforce uniqueness for a join, use a composite index.</p>
+<pre><code>rain generate model Assignment project_id:Project user_id:User
+rain generate unique Assignment project_id user_id</code></pre>
+<h2>Query related records</h2>
+<p>Inside a Blood function with <code>needs { sql.Db } fails { sql.Error }</code>, filter by a project you have authorized and preload the creators.</p>
+<pre><code>let q = TaskQuery {}
+q.eq_project_id(project_id)
+q.order_id(true)
+q.page(50)?
+let total = q.count()?
+let tasks = q.all()?
+let creators = preload_tasks_creator_id(tasks)?</code></pre>
+<p>Count ignores pagination. Preloads use batches of 400 IDs. In <code>models.blood</code>, match the task draft in <code>validate_model</code> and use <code>errors.length("body",draft.body.trim(),1,4096)</code> for field-level 422 responses.</p>
+<h2>Recover a migration</h2>
+<p>Run one migrator at a time. Each version commits separately. Fix a failed version and rerun migration to resume. Preserve the generated history in <code>rain_generated.blood</code>. Rain has no automatic down migrations.</p>
+</article>
+<article id="views">
+<h1>Views &amp; clients</h1>
+<p>Serve a whole HTML page, update a fragment or generate a TypeScript module for React, Svelte or Vue.</p>
+<h2>Compose trusted templates</h2>
+<p>Save this as <code>views/card.rain</code> in the studio web app.</p>
+<pre><code>&lt;section&gt;
+  &lt;h2&gt;{@title}&lt;/h2&gt;
+  {+body}
+&lt;/section&gt;</code></pre>
+<p>The text binding escapes a string. The slot accepts a compiled Markup value, such as <code>view_card("Account",view_logout(csrf))</code>. Keep untrusted text out of raw Markup. Bindings in tags, scripts and styles are rejected.</p>
+<pre><code>rain views
+rain views --check
+rain client --check
+blood check</code></pre>
+<h2>Use the same route from a browser</h2>
+<p>For a custom endpoint, set <code>x-rain-route</code> to true on the operation in <code>web.json</code>. Use <code>typed_route(req)</code> in your policy and handler. After regenerating, import <code>api</code> and <code>paths</code> from <code>./rain_client</code>. Method names come from operation IDs.</p>
+<p>Use <code>render_page</code> to send an HTML document or page data to an enhanced visit. Only include client-visible props. Add <code>data-rain-form</code> to compatible forms or use <code>Rain.fragment</code> for a partial update. See the <a href="https://github.com/abradburne/rain#layouts-components-and-navigation">rendering reference</a> for the request headers and layout contract.</p>
+</article>
+<article id="auth">
+<h1>Sessions &amp; policies</h1>
+<p>Web apps deny generated model routes by default. In <code>web_app.blood</code>, decide which operation a principal can use and which rows they can read.</p>
+<h2>Protect every write</h2>
+<ol><li>Fetch <code>GET /auth/csrf</code> and keep the cookies. Include the token in <code>X-CSRF-Token</code> and preserve the origin on writes. The generated browser client handles this.</li>
+<li>Register or sign in at <code>/auth/register</code> or <code>/auth/login</code> with a name and a 12–256 byte test password. Confirm the account through <code>/auth/me</code>.</li>
+<li>Check authorization in <code>web_allowed</code>. In <code>web_action</code>, derive ownership from the session. Recheck membership inside sensitive write transactions.</li></ol>
+<h2>Choose a session store</h2>
+<p>Database sessions work by default. The encrypted cookie option uses <code>RAIN_SESSION_STORE=cookie</code> and <code>RAIN_SESSION_KEY</code> set to 32 random bytes encoded as 64 hex characters. Supply it privately. Both modes use HttpOnly, SameSite=Strict cookies with an eight-hour lifetime. Keep tokens and keys out of logs.</p>
+</article>
+<article id="live">
+<h1>WebSockets</h1>
+<p>Use a short change signal to tell clients when to fetch fresh, authorized state. The server keeps subscriptions in memory.</p>
+<h2>Publish after commit</h2>
+<p>Check access to <code>/live/{topic}</code> in <code>web_subscribe</code>. The starter permits a signed-in user’s own numeric ID. After committing a write, call <code>Live.publish(topic)</code>. For one account, use <code>Live.notify(account_id)</code> on its personal <code>/live/me</code> channel.</p>
+<pre><code>const url = new URL('/live/me', location.href)
+url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
+const socket = new WebSocket(url)
+socket.onmessage = () =&gt; refreshAuthorizedState()</code></pre>
+<p>Provide your own refresh function and reconnect after disconnects. Events may coalesce. Recheck permissions when fetching over HTTP and when changing a conversation’s audience.</p>
+<h2>Track unread events</h2>
+<p>Call <code>record_activity</code> inside the message transaction, using increasing event IDs per topic. Read <code>activity</code> on connection and updates. Use <code>read_through</code> when the recipient catches up. See the <a href="https://github.com/abradburne/rain#activity-and-notification-delivery">activity guide</a>.</p>
+</article>
+<article id="jobs">
+<h1>Background jobs</h1>
+<p>Commit a database change and its follow-up job together. Rain stores work, retries and schedules in the same database as your app.</p>
+<h2>Queue a task</h2>
+<p>In the tracker example, implement an idempotent <code>index_task</code> handler in <code>jobs.blood</code>. Inside a function with access to the database, pass a task draft and the current Unix time in seconds.</p>
+<pre><code>sql.tx_write(|mut tx: sql.Tx| {
+    provide { sql.InTx(tx.id()) } {
+        let .Some(task) = save_tasks(.None,draft)?
+            else { fail sql.Error.Internal }
+        let _ = enqueue(JobSpec {
+            worker:"index_task",
+            key:std.text.show(task.id),
+            args:std.json.encode(task.id),
+        },now)?
+    }
+})?</code></pre>
+<p>The key deduplicates active work for that queue and worker. Reload the record by ID and handle deleted records gracefully. Default claims expire after 60 seconds. Failed jobs get up to eight attempts with exponential delays.</p>
+<h2>Step through the queue</h2>
+<pre><code>rain jobs schedules
+rain jobs tick
+rain jobs list
+rain jobs run
+rain jobs status</code></pre>
+<p>Use <code>rain serve</code> while stepping manually. <code>rain dev</code> processes jobs automatically. Use a separate <code>jobs worker</code> process for a release. Keep application handlers short because their database writes and completion share a transaction.</p>
+</article>
+<article id="files">
+<h1>Storage &amp; search</h1>
+<p>Files can live in your application database or a private S3-compatible bucket. Development uses the database automatically.</p>
+<pre><code>rain content
+rain storage
+rain storage explain
+rain jobs list images</code></pre>
+<h2>Upload with a resume point</h2>
+<p>For a small file, use <code>Rain.upload</code> with the begin, relay and completion URLs. Above the 2 MiB single-request limit, use <code>Rain.multipart</code>. It sends 512 KiB parts and supports files up to 32 MiB. The client hashes each part and resumes at the confirmed byte offset when the same file is selected again within 24 hours.</p>
+<p>Authorize the current account and destination before every operation. Provide your own routes for <code>resume_upload</code>, <code>upload_part</code> and completion. Verify the receipt and call <code>attach</code> inside the parent write transaction. See the <a href="https://github.com/abradburne/rain/blob/main/STORAGE.md">adapter and upload guide</a> for the full contract.</p>
+<h2>Inspect an image</h2>
+<p>The images queue prepares thumbnails and previews. Recheck download permissions on cache hits. When a preview returns HTTP 202, retry after the indicated delay. <code>rain storage explain messages 1</code> inspects record 1 in a space named messages.</p>
+<h2>Search authorized records</h2>
+<p>Call <code>index_text</code> in your write transaction. Validate queries with <code>search_terms</code>, then use <code>matching_ids</code> in a query that checks access before pagination. SQLite uses FTS5 and PostgreSQL uses a GIN index. Index filenames explicitly if they should be searchable.</p>
+</article>
+<article id="test">
+<h1>Testing</h1>
+<p>Rain’s generated HTTP tests exercise the router using isolated in-memory SQLite. Test the web policy separately because raw model tests bypass it.</p>
+<h2>Verify logout in a web app</h2>
+<p>Create <code>access_tests.blood</code> alongside the generated runtime.</p>
+<pre><code>namespace app
+
+test "logout revokes the session" {
+    provide { WebTests } {
+        migrate()?
+        web_schema()?
+        let cookie = test_session("Ada")?
+        assert as_user(cookie, .Get, "/auth/me").status == 200
+        assert as_user(cookie, .Post, "/auth/logout").status == 204
+        assert as_user(cookie, .Get, "/auth/me").status == 401
+    }
+}</code></pre>
+<pre><code>rain views --check
+rain client --check
+rain test --json
+blood check
+blood lint access_tests.blood</code></pre>
+<p>Add a non-member, a former member and a person without a session to each private-resource test. Check origin and socket behavior against a live local server. Run migrations twice against a disposable copy of the target database before release.</p>
+</article>
+<article id="debug">
+<h1>Debugging</h1>
+<p>Start with the failing request. Match its X-Request-ID response header to <code>request_id</code> in the server’s JSON logs on stderr.</p>
+<h2>Is the app ready?</h2>
+<pre><code>rain status
+rain ready
+rain metrics</code></pre>
+<p>Check <code>/_rain/live</code> for a responsive web loop and <code>/_rain/ready</code> for database and migration checks. A ready server can still have a stalled queue.</p>
+<h2>Is a thumbnail stuck?</h2>
+<pre><code>rain storage explain
+rain jobs health images
+rain jobs list images
+rain jobs status</code></pre>
+<p>Check the confirmed offset for interrupted work and compare image-job attempts with cached variants. A fresh heartbeat only proves that a worker reported in. Rising lag and expired leases suggest a processing problem. Correct the cause before using <code>rain jobs retry ID</code>.</p>
+<h2>Is the client stale?</h2>
+<pre><code>rain routes
+rain views --check
+rain client --check</code></pre>
+<p>Check the operation in <code>web.json</code> and its authorization branch. Rebuild with <code>rain views</code>. Keep cookies, grant URLs, tokens and request bodies out of shared diagnostics.</p>
+</article>
+<article id="release">
+<h1>Deployment</h1>
+<p>Rehearse a release on a restricted host. Rain and Blood are pre-alpha and unaudited. Keep the experimental server behind a trusted TLS proxy.</p>
+<h2>Prepare a web project</h2>
+<pre><code>rain deploy
+rain deploy --check
+rain release</code></pre>
+<p>Review the generated Linux systemd examples. The release command checks generated runtime drift, views, tests and build output. Verify the release digest and keep the previous binary alongside a tested database backup.</p>
+<h2>Choose a database</h2>
+<p>Use an absolute <code>RAIN_DB</code> path on persistent local disk for SQLite. For PostgreSQL, set <code>RAIN_DATABASE_URL</code> via a secret manager and preview <code>rain plan --postgres</code>. Use the same environment for the migrator, web process and worker.</p>
+<h2>Check the release</h2>
+<p>Set <code>RAIN_ENV=production</code> and an exact HTTPS <code>RAIN_ORIGIN</code> without a trailing slash. Back up the existing data, stop traffic and run a single migrator.</p>
+<pre><code>./rain-app status
+./rain-app migrate
+./rain-app ready</code></pre>
+<p>Supervise <code>./rain-app serve</code> and <code>./rain-app jobs worker</code> separately. Use one web process because WebSocket subscriptions live in memory. Follow the <a href="https://github.com/abradburne/rain/blob/main/OPERATIONS.md">operations guide</a> for proxy configuration, storage cleanup and rollback.</p>
+</article>
+</div></main>
+<footer><div class="wrap"><a href="index.html" class="logo"><img src="mark.svg" alt="">Rain</a><a href="llms.txt">llms.txt</a><a href="https://github.com/abradburne/rain">Source ↗</a><a href="https://blood-lang.org/">Blood ↗</a></div></footer>
+</body></html>

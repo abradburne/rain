@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Rain — The agent-first web framework for Blood</title>
+<meta name="description" content="Build web apps in Blood with typed routes, server-rendered HTML, TypeScript clients, durable jobs and a CLI that agents can inspect.">
+<link rel="canonical" href="https://bloodrain.dev/">
+<meta property="og:url" content="https://bloodrain.dev/">
+<link rel="icon" href="mark.svg">
+<link rel="stylesheet" href="style.css">
+<script defer src="site.js"></script>
+<script defer src="storm.js"></script>
+</head>
+<body>
+<header><nav class="wrap" aria-label="Main">
+<a href="index.html" class="logo"><img alt="" src="mark.svg">Rain</a>
+<a href="docs.html">Docs</a><a href="docs.html#agents">Agents</a>
+<a href="https://github.com/abradburne/rain">GitHub <span>↗</span></a>
+<button class="search" aria-label="Search documentation"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg><span>Search docs</span><kbd>/</kbd></button>
+</nav></header>
+<main>
+<section class="hero">
+<div class="wrap">
+<div id="art" aria-hidden="true"><canvas></canvas></div>
+<div class="intro">
+<div class="version"><i></i> v0.2.0 &nbsp;/&nbsp; Pre-alpha</div>
+<h1>Rain</h1>
+<p>The agent-first web<br>framework for <a href="https://blood-lang.org/">Blood</a>.</p>
+<div class="actions"><a class="primary" href="docs.html">Get started <span>→</span></a><a href="docs.html#agents">Agent guide <span>↗</span></a></div>
+</div>
+<button id="motion" aria-label="Pause animation" title="Pause animation" hidden>Ⅱ</button>
+</div>
+</section>
+<section class="first wrap">
+<div><small>01 / Quickstart</small><h2>Make it rain.</h2>
+<p>Start with SQLite and one command-line tool. Build a web app with your agent or work directly in the terminal.</p>
+<a class="textlink" href="docs.html">Install the CLI <span>→</span></a></div>
+<div class="panel">
+<div class="switch"><button aria-pressed="true" data-target="agent">Agent</button><button aria-pressed="false" data-target="shell">Terminal</button></div>
+<pre id="agent"><code>Set up Rain from https://github.com/abradburne/rain and create a web app called studio. Read its AGENTS.md and Rain skill. Inspect the routes, run the tests and start the dev server.</code></pre>
+<pre id="shell" hidden><code># With Rain installed
+rain new studio
+cd studio
+rain web
+rain test --json
+rain dev</code></pre>
+</div>
+</section>
+<section class="guides wrap"><small>02 / Field guide</small><h2>Inside the framework.</h2>
+<div class="features">
+<a href="docs.html#models"><b>Models &amp; migrations</b><span>Define relationships, preview SQL and load related records in batches.</span></a>
+<a href="docs.html#views"><b>HTML &amp; TypeScript</b><span>Compose templates in Blood or generate a client for React, Svelte or Vue.</span></a>
+<a href="docs.html#auth"><b>Sessions &amp; policies</b><span>Check identity, protect writes and choose who can see a resource.</span></a>
+<a href="docs.html#live"><b>Live updates</b><span>Use WebSockets to keep a conversation in sync after a commit.</span></a>
+<a href="docs.html#jobs"><b>Durable jobs</b><span>Queue work with a database write and recover failed attempts.</span></a>
+<a href="docs.html#files"><b>Storage &amp; search</b><span>Resume an upload, queue a thumbnail and search across authorized records.</span></a>
+</div>
+</section>
+</main>
+<footer><div class="wrap"><a href="index.html" class="logo"><img src="mark.svg" alt="">Rain</a><a href="llms.txt">llms.txt</a><a href="https://github.com/abradburne/rain">Source ↗</a><a href="https://blood-lang.org/">Blood ↗</a></div></footer>
+</body></html>
