@@ -90,6 +90,7 @@ priv fn parameters_ok(path: str, operation: std.json.DocNode, group: std.json.Do
             for i in 0..list.len() {
                 let .Some(param) = list.at(i) else { return false }
                 if property(param,"in") == "header" && property(param,"name") == "X-CSRF-Token" { continue }
+                if property(param,"in") == "header" && (property(param,"name") == "X-Rain-Upload" || property(param,"name") == "Upload-Offset") && operation.get("x-rain-part").is_some() { continue }
                 if property(param,"in") == "header" && property(param,"name") == "X-Rain-Filename" { continue }
                 if property(param,"in") != "path" || property(param,"name") != "id" || found { return false }
                 let .Some(schema) = param.get("schema") else { return false }
@@ -151,9 +152,15 @@ priv fn bindings(spec: str, web: bool) -> Option<Bindings> {
             }
             if op.get("requestBody") is .Some(input) && input.get("content") is .Some(media) && media.get("application/octet-stream").is_some() {
                 if !body.is_empty() || verb != "post" || !web { return .None }
-                cap = ".with_max_body(UPLOAD_LIMIT)"
-                args.push("body: File")
-                body = ", body"
+                if op.get("x-rain-part") is .Some(flag) && (flag.as_bool() ?? false) {
+                    cap = ".with_max_body(PART_BYTES)"
+                    args.push("token: string, offset: number, body: Blob")
+                    body = ", body, false, {token, offset}"
+                } else {
+                    cap = ".with_max_body(UPLOAD_LIMIT)"
+                    args.push("body: File")
+                    body = ", body"
+                }
             }
             let .Some(responses) = op.get("responses") else { return .None }
             let result = "unknown"
@@ -189,7 +196,7 @@ priv fn bindings(spec: str, web: bool) -> Option<Bindings> {
     server.push("\npriv fn contract_routes(mut $builder: http.RouterBuilder) fails { http.RouteConflict } {\n$registrations}\n")
     let csrf = if web { CSRF_CLIENT.clone() } else { "" }
     let client = CLIENT_TEXT.replace("%CSRF%",csrf)
-    if web && calls.contains("body: File") { client.push(UPLOAD_CLIENT) }
+    if web && (calls.contains("body: File") || calls.contains("body: Blob")) { client.push(UPLOAD_CLIENT) }
     client.push("\nexport const paths = {\n$links} as const\n\nexport const api = {\n$calls} as const\n")
     .Some(Bindings { client, server, count: names.len() })
 }
@@ -201,6 +208,39 @@ priv const CSRF_CLIENT: str = r###"  if (method !== 'GET') {
 "###
 
 priv const UPLOAD_CLIENT: str = r###"
+export type UploadCursor = { token: string; received: number; expires: number }
+
+export async function multipart<T>(file: File, actions: {
+  resume: (input: {filename: string; byte_size: number; hashes: string}) => Promise<UploadCursor>
+  part: (token: string, offset: number, body: Blob) => Promise<UploadCursor>
+  complete: (input: {token: string}) => Promise<T>
+  progress?: (received: number, total: number) => void
+  signal?: AbortSignal
+}): Promise<T> {
+  const size = 524288
+  if (!file.size || file.size > 33554432) throw new RangeError('Choose a non-empty file up to 32 MiB')
+  let hashes = ''
+  for (let i = 0; i < file.size; i += size) {
+    actions.signal?.throwIfAborted()
+    const block = await file.slice(i, i + size).arrayBuffer()
+    const digest = await crypto.subtle.digest('SHA-256', block)
+    hashes += Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('')
+  }
+  actions.signal?.throwIfAborted()
+  const grant = await actions.resume({filename:file.name, byte_size:file.size, hashes})
+  let offset = grant.received
+  actions.progress?.(offset, file.size)
+  while (offset < file.size) {
+    actions.signal?.throwIfAborted()
+    const result = await actions.part(grant.token, offset, file.slice(offset, offset + size))
+    if (result.token !== grant.token || result.received <= offset || result.received > file.size) throw Error('Unexpected upload offset')
+    offset = result.received
+    actions.progress?.(offset, file.size)
+  }
+  actions.signal?.throwIfAborted()
+  return actions.complete({token:grant.token})
+}
+
 export async function uploadFile<T>(file: File, actions: {
   begin: (input: {filename: string; byte_size: number; checksum: string}) => Promise<{url: string; token: string}>
   complete: (input: {token: string}) => Promise<T>
@@ -236,16 +276,21 @@ function identifier(id: number, min: number): string {
   return String(id)
 }
 
-async function send<T>(method: string, url: string, body?: unknown, binary = false): Promise<T> {
+async function send<T>(method: string, url: string, body?: unknown, binary = false, part?: {token: string; offset: number}): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' }
   if (binary) headers.Accept = 'application/octet-stream'
   const file = typeof File !== 'undefined' && body instanceof File ? body : undefined
-  if (file) {
+  if (part) {
+    headers['Content-Type'] = 'application/octet-stream'
+    headers['X-Rain-Upload'] = part.token
+    headers['Upload-Offset'] = String(part.offset)
+  } else if (file) {
     headers['Content-Type'] = 'application/octet-stream'
     headers['X-Rain-Filename'] = encodeURIComponent(file.name)
   } else if (body !== undefined) headers['Content-Type'] = 'application/json'
 %CSRF%  const result = await fetch(url, { method, headers, credentials: 'same-origin', mode: 'same-origin',
-    body: file ?? (body === undefined ? undefined : JSON.stringify(body)) })
+    body: part ? body as Blob : file ?? (body === undefined ? undefined : JSON.stringify(body)) })
+  if (binary && result.status === 202) throw new RainError(202, 'Processing')
   if (binary && result.ok) return await result.blob() as T
   const text = await result.text()
   let data: unknown

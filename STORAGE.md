@@ -25,7 +25,7 @@ Run `rain storage check` to write, read, verify and delete a probe object. Also 
 
 ## Application contract
 
-Keep the application policy in charge of parent record access. Include Storage, sql.Db, std.sys.Random and std.sys.Clock in the upload handler's effects. Give each record type a stable space. Accept one file of 1 byte through 2 MiB per record.
+Keep the application policy in charge of parent record access. Include Storage, sql.Db, std.sys.Random and std.sys.Clock in the upload handler's effects. Give each record type a stable space. Accept one file per record. The single-request and direct PUT paths allow 1 byte through 2 MiB. The multipart path allows up to 32 MiB.
 
 1. Authenticate and authorize the destination. Pass the session account, authorized scope ID and UploadRequest to `begin_upload(space,account,scope,input)`. Input fields are filename, byte_size and lowercase hex SHA-256 checksum. Protect both application POSTs with CSRF.
 2. If the grant URL is empty, send the file to the raw endpoint described in the [attachment example](README.md#attach-a-file). Call `prepare_file` before opening the transaction.
@@ -34,7 +34,27 @@ Keep the application policy in charge of parent record access. Include Storage, 
 
 Use `Rain.upload(file,{begin,complete,relay})` in Rain views or import `uploadFile` from the generated TypeScript client. Pass same-origin endpoint paths to the view helper. Pass callbacks bound to the destination to the TypeScript helper. The helpers use Web Crypto on secure origins or localhost. Neither helper defines application routes.
 
-Check access before every `download` or `image_variant` call. Originals are verified against SHA-256. Request `.Thumbnail` or `.Preview` for a PNG with a maximum long edge of 240 or 800 pixels. The first request decodes and resizes synchronously without upscaling. Rain caches the result in the database by record, checksum and size. PNG, JPEG, WebP and GIF inputs are subject to decoder limits including six million pixels and 8192 pixels per side. Unsupported images return 415. Keep the original download available.
+## Resumable uploads
+
+Use `Rain.multipart(file,{resume,part,complete,progress,signal})` in a view, or import `multipart` from the generated TypeScript client. The view takes same-origin paths. The client takes callbacks. Progress receives confirmed bytes and total bytes. An AbortSignal can interrupt the upload. Reselecting the same file and running the helper again resumes it, including after a reload. No upload credentials are stored in browser storage.
+
+Rain streams the file at the application level in sequential 512 KiB requests. Both helpers make a first pass over slices to calculate the part hashes, then send only missing slices. Memory during upload is bounded by part size. The maximum file size is 32 MiB. Downloads and image workers still buffer the original. Do not raise the limit without accounting for worker and response memory.
+
+Define three CSRF-protected operations. Check membership on every request. Derive the account and scope from the session and authorized route.
+
+1. Pass a MultipartRequest to `resume_upload(space,account,scope,input)`. It contains filename, byte_size and hashes, the concatenated lowercase SHA-256 hex digests of each part in order. The returned cursor includes a token, a confirmed byte count and a fixed expiry 24 hours after creation. Matching includes all input fields, account, scope, space and storage driver.
+2. Mark a POST operation with `x-rain-route` and `x-rain-part` set to true. Declare an application/octet-stream body and required X-Rain-Upload and Upload-Offset headers. Call `upload_part(space,account,scope,req)`. The offset counts bytes from zero. A verified duplicate returns the current cursor. An invalid part or gap returns 409. After a lost acknowledgement, request the cursor again. Never log upload headers.
+3. Use the existing verify_upload and attach flow for completion. Only a complete cursor can be consumed. If the parent transaction fails, completion can be retried. After a lost completion response, check the parent record before starting another upload.
+
+The database adapter stores independent chunks. With an external adapter, each verified part goes through the application into a private object. Publication commits an ordered manifest without assembling or copying the file. This protocol works across providers and does not invoke S3's native multipart API. Retain every referenced object when backing up. Schedule `rain storage prune` even on database-only deployments to reclaim expired partial uploads.
+
+## Image jobs
+
+Attaching a PNG, JPEG, GIF or WebP filename queues a deduplicated rain.variants job on the images queue in the parent transaction. Only the space, record ID and checksum go in the job. The worker checks the bytes and generates both sizes outside the application write transaction. Writes check the current checksum, lease and attempt. A detached file is skipped. Invalid image bytes produce an unsupported result. Storage failures use the standard retry policy.
+
+`rain dev` drains jobs in the web loop, so a large decode may temporarily delay local requests. In production use the all-queues worker or supervise `./rain-app jobs worker images` alongside the other queues. Give the worker the same storage configuration as the server.
+
+Check access before every `download` or `image_variant` call. Originals are verified against SHA-256. Request `.Thumbnail` or `.Preview` for a PNG with a maximum long edge of 240 or 800 pixels. A cache miss returns HTTP 202 with Retry-After and queues missing work for older files. The worker never upscales. The TypeScript client raises RainError with status 202 while processing. Rain caches the result in the database by record, checksum and size. PNG, JPEG, WebP and GIF inputs are subject to decoder limits including six million pixels and 8192 pixels per side. Unsupported images return 415. Keep the original download available.
 
 ## Custom providers
 

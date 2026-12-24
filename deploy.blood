@@ -104,7 +104,7 @@ priv fn digest(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } 
 priv fn release(count: u64) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     if !std.sys.Fs.exists("package.lock")? { return reject("Commit package.lock before release")? }
     if deploy(true,true)? != 0 || views(true,true)? != 0 { return 1 }
-    if std.sys.Fs.read_text("rain_storage.blood")? != STORAGE_TEXT || std.sys.Fs.read_text("rain_content.blood")? != CONTENT_TEXT || std.sys.Fs.read_text("rain_jobs.blood")? != JOBS_TEXT || std.sys.Fs.read_text("rain_web.blood")? != WEB_RUNTIME_TEXT {
+    if std.sys.Fs.read_text("rain_storage.blood")? != STORAGE_TEXT || std.sys.Fs.read_text("rain_content.blood")? != CONTENT_TEXT || std.sys.Fs.read_text("rain_jobs.blood")? != web_jobs() || std.sys.Fs.read_text("rain_web.blood")? != WEB_RUNTIME_TEXT {
         return reject("Runtime drift. Compare rain storage --source, rain content --source, rain jobs --source and rain web --source")?
     }
     if run_blood(["test"],true)? != 0 { return reject("Tests failed. Run rain test --json")? }

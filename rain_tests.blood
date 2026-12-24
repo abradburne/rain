@@ -145,3 +145,14 @@ test "binary contracts emit upload bounds and typed file and blob methods" {
     assert out.client.contains("download: () => send<Blob>")
     assert out.client.contains("X-Rain-Filename")
 }
+
+test "multipart contract limits each request and exposes typed resume and progress" {
+    let spec = r#"{"paths":{"/parts":{"post":{"operationId":"part","x-rain-route":true,"x-rain-part":true,"requestBody":{"content":{"application/octet-stream":{}}},"responses":{"200":{}}}}}}"#
+    let .Some(out) = bindings(spec,true) else { assert false; return }
+    assert out.server.contains(".with_max_body(PART_BYTES)")
+    assert out.client.contains("token: string, offset: number, body: Blob")
+    assert out.client.contains("export async function multipart<T>")
+    assert out.client.contains("Upload-Offset")
+    assert web_jobs().contains("process_variants(job)?")
+    assert !JOBS_TEXT.contains("process_variants")
+}

@@ -318,3 +318,15 @@ priv const RULES_TEXT: str = r######"namespace app
 
 priv fn validate_model(_change: Change, mut _errors: Validation) {}
 "######
+
+priv fn web_jobs() -> str {
+    JOBS_TEXT.replace("fn run_one(queue: str, now: i64) -> RunReport needs { sql.Db","fn run_one(queue: str, now: i64) -> RunReport needs { Storage, sql.Db")
+        .replace("fn jobs_command(args: Vec<str>) -> u8 needs { sql.Db","fn jobs_command(args: Vec<str>) -> u8 needs { Storage, sql.Db")
+        .replace("let done = execute_job(job,now) catch",r#"let done = run_claimed(job,now) catch"#)
+        .replace("priv fn run_one(",r#"priv fn run_claimed(job: Job, now: i64) -> bool needs { Storage, sql.Db, std.sys.Clock } fails { sql.Error } {
+    if job.worker == "rain.variants" { return process_variants(job)? }
+    execute_job(job,now)?
+}
+
+priv fn run_one("#)
+}

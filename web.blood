@@ -381,7 +381,33 @@ priv const BROWSER: str = r####"<script>
     if(!result.ok)throw Error('Object upload failed')
     return post(complete,{token:grant.token})
   }
-  window.Rain={upload,page:JSON.parse(initial.textContent),visit,fragment,submit,announce}
+  async function multipart(file,{resume,part,complete,progress,signal}) {
+    const size=524288
+    if(!file.size||file.size>33554432)throw Error('Choose a non-empty file up to 32 MiB.')
+    const post=async(path,body,headers={})=>{
+      signal?.throwIfAborted()
+      const token=(await(await request('/auth/csrf',{signal})).json()).token
+      return (await request(path,{method:'POST',signal,headers:{'X-CSRF-Token':token,...headers},body})).json()
+    }
+    const json=(path,data)=>post(path,JSON.stringify(data),{'Content-Type':'application/json'})
+    let hashes=''
+    for(let i=0;i<file.size;i+=size){
+      signal?.throwIfAborted()
+      const block=await file.slice(i,i+size).arrayBuffer()
+      hashes+=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',block)),b=>b.toString(16).padStart(2,'0')).join('')
+    }
+    const grant=await json(resume,{filename:file.name,byte_size:file.size,hashes})
+    let offset=grant.received
+    progress?.(offset,file.size)
+    while(offset<file.size){
+      const result=await post(part,file.slice(offset,offset+size),{'Content-Type':'application/octet-stream','X-Rain-Upload':grant.token,'Upload-Offset':String(offset)})
+      if(result.token!==grant.token||result.received<=offset||result.received>file.size)throw Error('Unexpected upload offset')
+      offset=result.received
+      progress?.(offset,file.size)
+    }
+    return json(complete,{token:grant.token})
+  }
+  window.Rain={multipart,upload,page:JSON.parse(initial.textContent),visit,fragment,submit,announce}
   initial.remove()
   document.dispatchEvent(new Event('rain:ready'))
 })()
@@ -806,7 +832,7 @@ priv fn origin_host(origin: str) -> Option<str> {
     .Some(authority)
 }
 
-priv fn dev_jobs(now: i64) needs { sql.Db, std.sys.Stdio, std.sys.Clock } fails { sql.Error } {
+priv fn dev_jobs(now: i64) needs { Storage, sql.Db, std.sys.Stdio, std.sys.Clock } fails { sql.Error } {
     heartbeat("",now)?
     for _ in 0..8 {
         let report = run_one("",now)?
@@ -1042,7 +1068,7 @@ priv const LOGOUT_TEXT: str = r######"<form method="post" action="/auth/logout" 
 
 priv const HOME_TEXT: str = r######"<main><h1>Welcome, {@name}</h1>{+logout}</main>"######
 
-priv const WEB_INFO_TEXT: str = r######"{"probes":["/_rain/live","/_rain/ready"],"auth":["POST /auth/register","POST /auth/login","GET /auth/me","POST /auth/logout","GET /auth/csrf"],"credentials":{"name":"string","password":"12–256 bytes"},"origin":"http://127.0.0.1:3000","production":{"env":["RAIN_ENV","RAIN_DB","RAIN_DATABASE_URL","RAIN_ORIGIN"],"tls":"local reverse proxy","cookies":"Secure","web_processes":1},"policy":"web_app.blood","socket":"/live/{topic}","personal":"/live/me","notify":"Live.notify(account)","access":["Open","Restricted","Fixed"],"participants":"account_set(actor,selected)","event":"changed","activity":["record_activity","activity","set_preference","read_through","forget_activity"],"routes":"web.json","variants":["wants_fragment","private_variant"],"views":"views/*.rain","sessions":{"service":"Sessions","default":"database","stores":["database","cookie"],"env":["RAIN_SESSION_STORE","RAIN_SESSION_KEY"]},"middleware":["web_before","web_after"],"csrf":{"get":"/auth/csrf","header":"X-CSRF-Token","methods":["POST","PUT","DELETE"]},"validation":"Validation","typed":"typed_route(req)","custom":"x-rain-route","pathParameter":"{id} positive i64","methods":["GET","POST","PUT","DELETE"],"client":"rain_client.ts","rendering":{"layout":"views/layout.rain","text":"{@name}","slot":"{+content}","page":"render_page","fragment":"HX-Request","visit":"X-Inertia","browser":["Rain.visit","Rain.fragment","Rain.submit","Rain.announce"],"flash":"set_flash(flash_key(req),message)","form":"data-rain-form","native":"_csrf"}}"######
+priv const WEB_INFO_TEXT: str = r######"{"probes":["/_rain/live","/_rain/ready"],"auth":["POST /auth/register","POST /auth/login","GET /auth/me","POST /auth/logout","GET /auth/csrf"],"credentials":{"name":"string","password":"12–256 bytes"},"origin":"http://127.0.0.1:3000","production":{"env":["RAIN_ENV","RAIN_DB","RAIN_DATABASE_URL","RAIN_ORIGIN"],"tls":"local reverse proxy","cookies":"Secure","web_processes":1},"policy":"web_app.blood","socket":"/live/{topic}","personal":"/live/me","notify":"Live.notify(account)","access":["Open","Restricted","Fixed"],"participants":"account_set(actor,selected)","event":"changed","activity":["record_activity","activity","set_preference","read_through","forget_activity"],"routes":"web.json","variants":["wants_fragment","private_variant"],"views":"views/*.rain","sessions":{"service":"Sessions","default":"database","stores":["database","cookie"],"env":["RAIN_SESSION_STORE","RAIN_SESSION_KEY"]},"middleware":["web_before","web_after"],"csrf":{"get":"/auth/csrf","header":"X-CSRF-Token","methods":["POST","PUT","DELETE"]},"validation":"Validation","typed":"typed_route(req)","custom":"x-rain-route","pathParameter":"{id} positive i64","methods":["GET","POST","PUT","DELETE"],"client":"rain_client.ts","rendering":{"layout":"views/layout.rain","text":"{@name}","slot":"{+content}","page":"render_page","fragment":"HX-Request","visit":"X-Inertia","browser":["Rain.visit","Rain.fragment","Rain.submit","Rain.announce","Rain.upload","Rain.multipart"],"flash":"set_flash(flash_key(req),message)","form":"data-rain-form","native":"_csrf"}}"######
 
 priv const WEB_SPEC: str = r####"{
   "openapi": "3.1.0",
@@ -1499,6 +1525,7 @@ priv const WEB_SPEC: str = r####"{
 priv fn install_web() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     if std.sys.Fs.exists("rain_web.blood")? { return reject("Web runtime already present. See rain inspect")? }
     if std.sys.Fs.read_text("main.blood")? != MAIN_TEXT { return reject("Custom main.blood. Install in a new app first and merge your changes")? }
+    if std.sys.Fs.read_text("rain_jobs.blood")? != JOBS_TEXT { return reject("Generated jobs runtime changed")? }
     for path in ["storage.blood","rain_storage.blood","rain_content.blood","web.json","views/layout.rain","views/logout.rain","views/home.rain","views/signin.rain","web_app.blood","rain_views.blood"] {
         if std.sys.Fs.exists(path)? { return reject("Refusing to overwrite $path")? }
     }
@@ -1510,6 +1537,7 @@ priv fn install_web() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.
     std.sys.write_text("web.json",WEB_SPEC)?
     if views(false,true)? != 0 { return 1 }
     std.sys.write_text("web_app.blood",WEB_POLICY_TEXT)?
+    std.sys.write_text("rain_jobs.blood",web_jobs())?
     std.sys.write_text("storage.blood",STORAGE_REGISTRY)?
     std.sys.write_text("rain_storage.blood",STORAGE_TEXT)?
     std.sys.write_text("rain_content.blood",CONTENT_TEXT)?

@@ -72,7 +72,7 @@ These return JSON without job payloads or deduplication keys. Health exits nonze
 
 Edit jobs.blood. Use distinct schedule names and positive intervals in Unix seconds. Each schedule fires on its first observed interval and coalesces missed intervals. Multiple workers coordinate through a durable tick record. Use JobSpec.run_at for a one-off future time. Calendar cron expressions and time zones are outside this version.
 
-Claims favor lower priorities (0–9), then earlier due times and IDs. A nonempty key deduplicates active work per queue and worker, retaining the original arguments. Pass IDs and reload records. The default is eight attempts with exponential delay and a small ID-based spread. Abandoned claims expire after 60 seconds. A newer attempt invalidates the previous claim. Keep handlers short and idempotent. Rain runs handler database changes and completion in the same transaction. Failures roll back changes before recording a retry or discard. Avoid network calls and long computations inside this transaction. Delivery is at least once. The starter prunes completed and cancelled jobs after seven days.
+Claims favor lower priorities (0–9), then earlier due times and IDs. A nonempty key deduplicates active work per queue and worker, retaining the original arguments. Pass IDs and reload records. The default is eight attempts with exponential delay and a small ID-based spread. Abandoned claims expire after 60 seconds. A newer attempt invalidates the previous claim. Keep handlers short and idempotent. For app-defined jobs, Rain runs handler database changes and completion in the same transaction. Failures roll back changes before recording a retry or discard. Avoid network calls and long computations inside this transaction. Delivery is at least once. The starter prunes completed and cancelled jobs after seven days.
 
 ## PostgreSQL
 
@@ -138,3 +138,18 @@ journalctl -u rain-web -u rain-worker -n 50
 Follow [Storage](STORAGE.md) before accepting uploads. With the same environment as the service, run `./rain-app storage check` and inspect `./rain-app storage`. Include original objects in backups. Pause cleanup during recovery.
 
 For remote storage install deploy/rain-storage.timer alongside rain-storage.service, reload systemd and run `systemctl enable --now rain-storage.timer` after migration. This runs `./rain-app storage prune` hourly with jitter. Monitor the service journal and cleanup_due. A growing backlog may require more frequent runs.
+
+## Follow an upload into the worker
+
+Run these with the application database selected. The explain commands read state without contacting object storage. They omit file names, tokens, keys, hashes, file contents and job arguments.
+
+```sh
+rain storage explain
+rain storage explain messages 42
+rain jobs health images
+rain jobs list images
+```
+
+The first command counts partial, fully received and expired streams. It samples up to 30 cursors and 30 outstanding image jobs, with a suggested next check. The second takes an attachment space and record ID. It reports part count, cached and unsupported variants and the latest job attempt. An empty job list is normal for non-images. A missing heartbeat with queued work warrants checking the worker process. Retry a discarded job only after fixing the cause. Check application authorization if both variants exist and a user still cannot see them.
+
+Include the images queue in worker monitoring. Use the storage timer for local database attachments too if you accept multipart uploads. The service uses the same deployment environment and removes expired partial data.

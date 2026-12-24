@@ -1,6 +1,6 @@
 namespace rain
 
-priv const CONTENT_INFO: str = r###"{"storage":{"default":"database","registry":"storage.blood","adapters":["database","s3"],"env":["RAIN_STORAGE","RAIN_S3_ENDPOINT","RAIN_S3_BUCKET","RAIN_S3_REGION","RAIN_S3_ACCESS_KEY","RAIN_S3_SECRET_KEY"],"commands":["storage","storage check","storage prune","storage --source"],"direct_put_seconds":300,"variants":{"thumbnail":240,"preview":800},"variant_format":"image/png","max_pixels":6000000},"transport":"application/octet-stream","filename_header":"X-Rain-Filename","encoding":"percent-encoded UTF-8","limit_bytes":2097152,"search":{"sqlite":"fts5","postgres":"GIN simple","terms":16,"query_bytes":200,"recent":10},"runtime":"rain_content.blood"}"###
+priv const CONTENT_INFO: str = r###"{"storage":{"default":"database","registry":"storage.blood","adapters":["database","s3"],"env":["RAIN_STORAGE","RAIN_S3_ENDPOINT","RAIN_S3_BUCKET","RAIN_S3_REGION","RAIN_S3_ACCESS_KEY","RAIN_S3_SECRET_KEY"],"commands":["storage","storage check","storage explain [space id]","storage prune","storage --source"],"multipart":{"part_bytes":524288,"max_bytes":33554432,"expires_seconds":86400,"headers":["X-Rain-Upload","Upload-Offset"],"hashes":"ordered lowercase SHA-256 hex per part"},"image_queue":"images","direct_put_seconds":300,"variants":{"thumbnail":240,"preview":800},"variant_format":"image/png","max_pixels":6000000},"transport":"application/octet-stream","filename_header":"X-Rain-Filename","encoding":"percent-encoded UTF-8","limit_bytes":2097152,"search":{"sqlite":"fts5","postgres":"GIN simple","terms":16,"query_bytes":200,"recent":10},"runtime":"rain_content.blood"}"###
 
 priv const CONTENT_TEXT: str = r######"namespace app
 
@@ -21,7 +21,7 @@ priv fn content_schema() needs { sql.Db } fails { sql.Error } {
 }
 
 priv fn content_ready() -> bool needs { sql.Db } fails { sql.Error } {
-    let _ = sql"SELECT count(*) FROM rain_files,rain_recent,rain_search,rain_objects,rain_variants,rain_gc,rain_uploads WHERE 1=0".scalar<i64>()?
+    let _ = sql"SELECT count(*) FROM rain_files,rain_recent,rain_search,rain_objects,rain_variants,rain_gc,rain_uploads,rain_parts,rain_streams,rain_manifests WHERE 1=0".scalar<i64>()?
     if sql.Db.dialect() is .Sqlite {
         let _ = sql"SELECT count(*) FROM rain_terms WHERE 1=0".scalar<i64>()?
     }
@@ -48,6 +48,7 @@ priv fn valid_filename(name: str) -> bool {
 }
 
 pub fn detach(space: str, id: i64) needs { sql.Db } fails { sql.Error } {
+    discard_parts(space,id)?
     let _ = sql"INSERT INTO rain_gc(object_key,driver,due) SELECT object_key,driver,0 FROM rain_objects WHERE space=$space AND record_id=$id".exec()?
     let _ = sql"DELETE FROM rain_objects WHERE space=$space AND record_id=$id".exec()?
     let _ = sql"DELETE FROM rain_variants WHERE space=$space AND record_id=$id".exec()?

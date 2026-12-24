@@ -52,7 +52,7 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
     if args[0] == "storage" && args.len() == 2 && args[1] == "--source" { std.sys.Stdio.write_out(STORAGE_TEXT)?; return 0 }
     if args[0] == "content" && args.len() == 2 && args[1] == "--source" { std.sys.Stdio.write_out(CONTENT_TEXT)?; return 0 }
     if args[0] == "content" && args.len() == 1 { return emit(CONTENT_INFO)? }
-    if args[0] == "jobs" && args.len() == 2 && args[1] == "--source" { std.sys.Stdio.write_out(JOBS_TEXT)?; return 0 }
+    if args[0] == "jobs" && args.len() == 2 && args[1] == "--source" { std.sys.Stdio.write_out(if std.sys.Fs.exists("rain_web.blood")? { web_jobs() } else { JOBS_TEXT.clone() })?; return 0 }
     if args[0] == "models" && args.len() == 2 && args[1] == "--source" { std.sys.Stdio.write_out(generate(history))?; return 0 }
     if generate(history) != old { return reject("Generated code differs. Review and restore rain_generated.blood before continuing")? }
     if args[0] == "web" && args.len() == 2 && args[1] == "--source" {

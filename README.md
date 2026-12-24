@@ -242,7 +242,7 @@ Install `rain web` and run `rain migrate`. The web layer creates file storage, r
 
 ### Attach a file
 
-Files live in the application database by default. See [Storage](STORAGE.md) for custom adapters, private S3 buckets, direct browser uploads, image variants and cleanup.
+Files live in the application database by default. See [Storage](STORAGE.md) for custom adapters, private S3 buckets, direct browser uploads, resumable 32 MiB uploads, background image variants and cleanup. Use `rain storage explain` to inspect partial uploads and image jobs.
 
 Give a custom POST operation in web.json an application/octet-stream request body and a required X-Rain-Filename header. Use the percent-encoded UTF-8 basename. The generated TypeScript method accepts a browser File and adds the filename and CSRF headers. Give the download GET operation an application/octet-stream response for a typed Blob result. Run `rain views` to regenerate server bindings and client. Check the authenticated user's right to write before saving.
 
