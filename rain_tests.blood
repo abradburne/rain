@@ -162,6 +162,14 @@ test "PostgreSQL plans preserve quoted names and scalar types without changing S
     assert sqlite[1].up.contains("INTEGER NOT NULL DEFAULT 0")
 }
 
+test "JSON clients can omit an explicitly optional fragment refresh header" {
+    let spec = r#"{"paths":{"/notes":{"get":{"operationId":"notes","x-rain-route":true,"parameters":[{"name":"X-Rain-Fragment","in":"header","required":false,"schema":{"type":"string"}}],"responses":{"200":{"content":{"application/json":{"schema":{"type":"integer"}}}},"204":{"description":"Unchanged"}}}}}}"#
+    let .Some(out) = bindings(spec,true) else { assert false; return }
+    assert out.client.contains("notes: () => send<number>")
+    assert bindings(spec.replace("false","true"),true).is_none()
+    assert bindings(spec.replace("\"string\"","\"integer\""),true).is_none()
+}
+
 test "binary contracts emit upload bounds and typed file and blob methods" {
     let spec = r#"{"paths":{"/files":{"post":{"operationId":"upload","x-rain-route":true,"requestBody":{"content":{"application/octet-stream":{}}},"responses":{"201":{}}}},"/file":{"get":{"operationId":"download","x-rain-route":true,"responses":{"200":{"content":{"application/octet-stream":{}}}}}}}}"#
     let .Some(out) = bindings(spec,true) else { assert false; return }

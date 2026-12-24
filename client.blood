@@ -92,6 +92,13 @@ priv fn parameters_ok(path: str, operation: std.json.DocNode, group: std.json.Do
                 let .Some(param) = list.at(i) else { return false }
                 if property(param,"in") == "query" && property(param,"name") == "cursor" && operation.get("x-rain-window") is .Some(window) && (window.as_bool() ?? false) { continue }
                 if property(param,"in") == "header" && property(param,"name") == "X-CSRF-Token" { continue }
+                // Only Rain.fragment sends this optional hint. Typed JSON calls omit it.
+                if property(param,"in") == "header" && property(param,"name") == "X-Rain-Fragment" {
+                    let .Some(required) = param.get("required") else { return false }
+                    let .Some(schema) = param.get("schema") else { return false }
+                    if (required.as_bool() ?? true) || property(schema,"type") != "string" { return false }
+                    continue
+                }
                 if property(param,"in") == "header" && (property(param,"name") == "X-Rain-Upload" || property(param,"name") == "Upload-Offset") && operation.get("x-rain-part").is_some() { continue }
                 if property(param,"in") == "header" && property(param,"name") == "X-Rain-Filename" { continue }
                 if property(param,"in") != "path" || property(param,"name") != "id" || found { return false }
