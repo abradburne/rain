@@ -22,6 +22,12 @@ Check runtime.pending separately from model migrations. Compare `rain entrypoint
 
 Before reopening a restored installation, run `./rain-app access reset --all` to invalidate restored sessions and invitation codes. Reconcile suspensions since the backup, restore matching object versions and verify authorized downloads. Configure RAIN_QUEUES with comma-separated queue names for doctor to check worker coverage even while idle. In Ember use chat,images,maintenance.
 
+## SQLite checkpoint latency
+
+The writer periodically copies committed pages from the write-ahead log (WAL) into the database. On a busy listener this can delay other requests. Start with the driver default of 1,000 pages. For an experiment set RAIN_SQLITE_CHECKPOINT_PAGES to a positive integer up to 65,536 on the processes doing the writes. Restart those processes. The generated entrypoint sets and reads back the value on the SQLite writer. Invalid settings, including zero or use with PostgreSQL, fail startup. No schema migration is required. For an existing project review rain entrypoint --source against main.blood.
+
+Each writer has its own setting. A worker using a smaller threshold may checkpoint first. Compare sustained throughput, p95, p99, worst pause and disk use on the intended volume. More pages can mean fewer interruptions but larger individual stalls and more work on recovery. With 4 KiB pages, 8,192 frames take about 32 MiB before overhead. The trigger is not a space limit. Readers can delay reclamation. Keep disk headroom and leave the WAL and shared-memory sidecars in place. This setting leaves synchronous mode unchanged. Remove the variable and restart to restore the driver default.
+
 ## SQLite release on one host
 
 Build on the target platform. Review the app's permissions, registration policy, dependency versions and secrets first. Plain generated CRUD has no authentication and refuses production serving. Install the web layer before customizing main.blood.

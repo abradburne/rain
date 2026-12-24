@@ -4,6 +4,8 @@ An agent-first web framework for [Blood](https://github.com/anomalyco/blood). Ra
 
 [Developer site](https://bloodrain.dev/) · [Guides](https://bloodrain.dev/docs) · [Agent reference](https://bloodrain.dev/llms.txt) · [Website source](https://github.com/abradburne/rain-website)
 
+[Benchmark SQLite writes](https://github.com/abradburne/ember-rain/blob/main/BENCHMARKS.md) and review [checkpoint latency](OPERATIONS.md#sqlite-checkpoint-latency) before changing `RAIN_SQLITE_CHECKPOINT_PAGES`. See `rain inspect` for the accepted range.
+
 ## Debug a web request
 
 Run `rain doctor` and `rain watch --once --errors`. Give the response’s X-Request-ID to `rain explain ID` to see where it failed and which jobs followed. Use `rain replay ID` to compare a synthetic request in memory or `rain replay ID --test` to generate a Blood test. See [debugging and privacy](DEBUGGING.md).

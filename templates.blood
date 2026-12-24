@@ -89,6 +89,19 @@ priv fn run_app(args: Vec<str>, dev: bool, production: bool) -> u8 needs { sql.D
     0u8
 }
 
+priv fn checkpoint_pages(value: str) -> Option<u64> {
+    let pages = std.num.parse_u64(value) ?? return .None
+    if pages == 0 || pages > 65536 { return .None }
+    .Some(pages)
+}
+
+test "SQLite checkpoint page setting cannot disable automatic checkpoints" {
+    assert checkpoint_pages("0").is_none()
+    assert checkpoint_pages("65537").is_none()
+    assert checkpoint_pages("8192;").is_none()
+    assert checkpoint_pages("8192") == .Some(8192u64)
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -97,6 +110,15 @@ pub fn main() -> u8 {
         let dev = args.len() == 1 && args[0] == "dev"
         let path = std.sys.Env.var("RAIN_DB") ?? "rain.db"
         let url = std.sys.Env.var("RAIN_DATABASE_URL")
+        let checkpoint = std.sys.Env.var("RAIN_SQLITE_CHECKPOINT_PAGES")
+        let pages = 0u64
+        if checkpoint is .Some(raw) {
+            pages = checkpoint_pages(raw) ?? 0
+            if pages == 0 || url.is_some() {
+                std.sys.Stdio.write_out("{\"ok\":false,\"error\":\"RAIN_SQLITE_CHECKPOINT_PAGES requires SQLite and 1 to 65536 pages\"}\n") ?? return 1u8
+                return 1u8
+            }
+        }
         if url is .Some(value) {
             if std.sys.Env.var("RAIN_DB").is_some() || value.contains("#") || (!value.starts_with("postgres://") && !value.starts_with("postgresql://")) || (production && (value.split("?").len() != 2 || !value.ends_with("?sslmode=verify-full"))) {
                 if args.len() == 1 && args[0] == "doctor" { std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":false,\"error\":\"Set only RAIN_DATABASE_URL for PostgreSQL. Production requires ?sslmode=verify-full.\"}\n") ?? return 1u8 }
@@ -128,7 +150,13 @@ pub fn main() -> u8 {
                 defer pool.close()
                 provide { sql.pg.Pooled(pool) } { run_app(args,dev,production)? }
             } else {
-                provide { sql.sqlite.Open(path, .{}) } { run_app(args,dev,production)? }
+                provide { sql.sqlite.Open(path, .{}) } {
+                    if pages > 0 {
+                        sql.sqlite.Sqlite.pragma_exec("wal_autocheckpoint=$pages")?
+                        if sql.sqlite.Sqlite.pragma_i64("wal_autocheckpoint")? != pages.to_i64() { fail sql.Error.Usage }
+                    }
+                    run_app(args,dev,production)?
+                }
             }
         } catch {
             err => {
@@ -268,7 +296,7 @@ Run `rain help` for JSON discovery. Run `rain inspect` before edits and `rain ro
 15. Use rain dev after rain web for migrations, HTTP and inline jobs. Use rain serve alone for controlled testing. Keep plain CRUD private.
 16. Use ModelQuery with typed eq_FIELD, order_FIELD, page and all. Check rain inspect for relationships. Preload before iterating. Edit validate_model in models.blood. Wrap writes and enqueue in sql.tx_write with sql.InTx.
 17. Edit schedules and perform_job in jobs.blood. Keep handlers short and idempotent. Pass IDs only. Inspect rain jobs schedules, status and list before a manual tick, run, retry or cancel.
-18. SQLite is the default. For PostgreSQL set only RAIN_DATABASE_URL. Review rain plan --postgres. Do not copy SQLite history or expose connection URLs. Back up before migration. See Rain OPERATIONS.md for production restrictions.
+18. SQLite is the default. RAIN_SQLITE_CHECKPOINT_PAGES is SQLite-only. Compare throughput, p99 and WAL size before tuning it. For PostgreSQL set only RAIN_DATABASE_URL. Review rain plan --postgres. Do not copy SQLite history or expose connection URLs. Back up before migration. See Rain OPERATIONS.md for production restrictions.
 19. Generate systemd examples with rain deploy. Check rain deploy --check and run rain release. Verify the manifest digest, migrate once and supervise serve and jobs worker separately. Inspect rain ready, rain metrics and rain jobs health per queue. Probe /_rain/live and /_rain/ready. Correlate X-Request-ID with JSON events.
 20. Discover multipart limits with rain content. Diagnose offsets and image workers via rain storage explain [space id] and rain jobs health images. Never log upload headers.
 21. Database storage needs no configuration. Check rain storage, rain storage --source and rain content. For S3, test rain storage check and schedule rain storage prune. Treat grant URLs as secrets. Bind begin_upload and verify_upload to the same principal and parent. Check current access before returning cached images.

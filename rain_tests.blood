@@ -1,5 +1,13 @@
 namespace rain
 
+test "web and CRUD entrypoints verify SQLite checkpoint policy" {
+    for source in [MAIN_TEXT,web_main()] {
+        assert source.contains("RAIN_SQLITE_CHECKPOINT_PAGES")
+        assert source.contains("Sqlite.pragma_i64")
+        assert source.contains(r"wal_autocheckpoint=$pages")
+    }
+}
+
 test "reject unsafe identifiers and ambiguous declarations" {
     for name in ["", "1Shop", "shop", "A/B", "A;DROP"] {
         assert !valid(Model { name: name.clone(), fields: ["title:string"] })
