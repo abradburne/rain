@@ -12,6 +12,16 @@ rain dev
 
 `rain dev` applies migrations, serves http://127.0.0.1:3000 and processes up to eight jobs per tick on the web loop. Both schedules and retries use the same database tables as release workers. Restart after changing Blood code. For deliberate stepping, run `rain migrate` and `rain serve` instead. In another terminal use `rain jobs schedules`, `rain jobs tick`, `rain jobs list` and `rain jobs run`. The last command claims at most one due job. Check the returned ID (zero means idle) and completed flag.
 
+## Account controls and upgrades
+
+Development defaults to open signup. Set RAIN_REGISTRATION explicitly in production. Choose closed for existing accounts, invite for single-use codes or open for public signup. In invite mode run `rain access invite` privately. Send the returned secret securely and submit it in the invitation field within 24 hours. Keep it out of logs and URLs.
+
+Use `rain access suspend ID` to block an account, `rain access resume ID` to allow a new login or `rain access revoke ID` to terminate its sessions. Use numeric account IDs. On a release host replace rain with ./rain-app. Both session stores require a live fingerprint, so users must sign in again after upgrading from the earlier schema.
+
+Check runtime.pending separately from model migrations. Compare `rain entrypoint --source` with main.blood before adopting the new runtime. Put app-specific data upgrades in web_backfill. Regenerate views and review every call against the sorted parameter list.
+
+Before reopening a restored installation, run `./rain-app access reset --all` to invalidate restored sessions and invitation codes. Reconcile suspensions since the backup, restore matching object versions and verify authorized downloads. Configure RAIN_QUEUES with comma-separated queue names for doctor to check worker coverage even while idle. In Ember use chat,images,maintenance.
+
 ## SQLite release on one host
 
 Build on the target platform. Review the app's permissions, registration policy, dependency versions and secrets first. Plain generated CRUD has no authentication and refuses production serving. Install the web layer before customizing main.blood.
@@ -28,6 +38,7 @@ Ship the resulting rain-app binary. Use a dedicated unprivileged user and a pers
 
 ```sh
 export RAIN_ENV=production
+export RAIN_REGISTRATION=closed
 export RAIN_DB=/var/lib/chat/rain.db
 export RAIN_ORIGIN=https://chat.example.org
 umask 077

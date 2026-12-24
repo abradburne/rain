@@ -167,3 +167,20 @@ test "web diagnostics are discoverable and replay switches to the test adapter" 
     assert !JOBS_TEXT.contains("record_attempt(report)")
     assert HELP_TEXT.contains("replay ID [--test]")
 }
+
+test "same type bindings retain meaning when markup moves" {
+    let a = compile_view("post","<b>{@author}</b><p>{@message}</p>") ?? ""
+    let b = compile_view("post","<p>{@message}</p><b>{@author}</b>") ?? ""
+    let signature = "priv fn view_post(v_author: str, v_message: str)"
+    assert a.starts_with(signature)
+    assert b.starts_with(signature)
+    assert a != b
+}
+
+test "web entrypoint hooks are emitted exactly once" {
+    let source = web_main()
+    for hook in ["return debug_run(args,production)?","return storage_command(args)?","let runtime = runtime_report()?","rain_serve(dev,production)","provide { WebTests }"] {
+        assert source.split(hook).len() == 2
+    }
+    assert source.split("install_runtime()?").len() == 3
+}

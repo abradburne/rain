@@ -112,6 +112,7 @@ priv fn generate(history: Vec<Model>) -> str {
     let models = project(history) ?? return ""
     let out = render(models)
     let code = "// rain 0.0.1 ${std.json.encode(history)}\nnamespace app\n\n"
+    code.push("priv const MODEL_COUNT: u64 = ${history.len()}\n\n")
     code.push(migration_source(history))
     code.push("priv fn endpoints() -> Vec<http.Endpoint> {\n    [http.get_route(\"/\"), http.get_route(\"/openapi.json\"),\n${out.routes}    ]\n}\n\n")
     code.push("priv fn dispatch(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {\n")

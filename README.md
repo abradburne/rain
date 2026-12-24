@@ -108,7 +108,7 @@ Put trusted HTML in views/*.rain. A file named home.rain containing `<h1>Hello, 
 
 ## Runtime boundaries
 
-The server uses Blood's unaudited Argon2id and WebSocket helpers on plain loopback HTTP. Both session modes use HttpOnly SameSite=Strict cookies and an eight-hour lifetime. Login and registration share a limit of 30 attempts per process per minute. The socket hub supports up to 256 local connections and checks session and topic authorization on updates and periodically. Use disposable credentials for development. See [operations](OPERATIONS.md) for single-host production configuration with external TLS. Distributed fanout and password recovery are unavailable.
+The server uses Blood's unaudited Argon2id and WebSocket helpers on plain loopback HTTP. Both session modes use HttpOnly SameSite=Strict cookies and an eight-hour lifetime. Login and registration share a limit of six attempts per name and 60 total per minute in the database. The socket hub supports up to 256 local connections and checks session and topic authorization on updates and periodically. Production requires RAIN_REGISTRATION set to closed, invite or open. Development defaults to open. See [account controls and upgrades](OPERATIONS.md). Use disposable credentials for development. See [operations](OPERATIONS.md) for single-host production configuration with external TLS. Distributed fanout and password recovery are unavailable.
 
 See [AGENTS.md](AGENTS.md) for development and verification commands.
 
@@ -124,14 +124,14 @@ Run `rain migrate` to install the runtime tables alongside sessions. They are id
 
 ### Session boundary
 
-A generated web app selects a Blood `Sessions` provider on startup. Both built-in providers use an eight-hour absolute lifetime, a fresh cookie on login and registration, and immediate logout revocation. A provider supplies `issue(id)`, `resolve(raw)` and `revoke(raw)`. To implement another store, provide a layer implementing those operations around `serve_sessions()`. HTTP and live subscriptions use the same resolver. Never log raw cookies or keys.
+A generated web app selects a Blood `Sessions` provider on startup. Both built-in providers use a 30-minute idle timeout and an eight-hour absolute lifetime, a fresh cookie on login and registration, and immediate logout revocation. A provider supplies `issue(id)`, `resolve(raw)` and `revoke(raw)`. To implement another store, provide a layer implementing those operations around `serve_sessions()`. HTTP and live subscriptions use the same resolver. Never log raw cookies or keys.
 
 | RAIN_SESSION_STORE | Cookie | Server state |
 | --- | --- | --- |
 | database (default) | Random 32-byte token | SHA-256 digest, account and expiry in the selected database |
-| cookie | Authenticated AES-256-GCM envelope containing account ID and expiry | Account lookup and a database denylist of revoked fingerprints until expiry |
+| cookie | Authenticated AES-256-GCM envelope containing account ID and expiry | Account lookup and active session fingerprints with activity and expiry in the database |
 
-Cookie mode uses the design of an encrypted cookie store with Rain's own wire format. It is neither Rails wire-compatible nor stateless. On each resolution it checks revocation and loads the current account. Login and logout retire the presented cookie, and active sockets are invalidated. Store changes do not erase existing data. Returning to an earlier store or restoring an old key can re-enable unexpired sessions. Do not reuse retired keys.
+Cookie mode uses the design of an encrypted cookie store with Rain's own wire format. It is neither Rails wire-compatible nor stateless. Both stores require an active fingerprint. Authenticated HTTP activity refreshes it at most once a minute. A socket alone cannot extend it. On each resolution Rain checks suspension and loads the current account. Login and logout retire the presented cookie, and active sockets are invalidated. Store changes do not erase existing data. Returning to an earlier store or restoring an old key can re-enable unexpired sessions. Do not reuse retired keys.
 
 Set `RAIN_SESSION_STORE=cookie` and inject a dedicated random 32-byte key encoded as 64 hexadecimal characters in `RAIN_SESSION_KEY`. Keep the same secret across restarts and instances sharing a database. For an ephemeral local run on macOS, use the following command from a migrated app.
 
@@ -159,7 +159,7 @@ Each template returns `Markup`. Bind a string with `{@title}` and a rendered com
 <section><h2>{@title}</h2>{+body}</section>
 ```
 
-Pass a compiled component with `view_card("Account", view_logout(csrf))`. The compiler rejects mixed text and slot names, malformed bindings and interpolation in tags, comments, scripts and styles. Templates and manually constructed Markup are trusted source. Never wrap request data in a Markup literal. Compose text through escaped bindings.
+Pass a compiled component with `view_card(view_logout(csrf), "Account")`. Arguments follow generated binding names in sorted order, so moving a binding preserves its position in the function signature. The compiler rejects mixed text and slot names, malformed bindings and interpolation in tags, comments, scripts and styles. Templates and manually constructed Markup are trusted source. Never wrap request data in a Markup literal. Compose text through escaped bindings.
 
 The default layout takes title, flash text, content and runtime in order. Keep the rain-page and rain-flash IDs and place the runtime slot after the page. Register persistent listeners in the layout. Scripts in swapped content are not initialized automatically.
 

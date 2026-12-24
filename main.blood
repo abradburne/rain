@@ -54,6 +54,7 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
     if args[0] == "content" && args.len() == 2 && args[1] == "--source" { std.sys.Stdio.write_out(CONTENT_TEXT)?; return 0 }
     if args[0] == "content" && args.len() == 1 { return emit(CONTENT_INFO)? }
     if args[0] == "jobs" && args.len() == 2 && args[1] == "--source" { std.sys.Stdio.write_out(if std.sys.Fs.exists("rain_web.blood")? { web_jobs() } else { JOBS_TEXT.clone() })?; return 0 }
+    if args[0] == "entrypoint" && args.len() == 2 && args[1] == "--source" { std.sys.Stdio.write_out(web_main())?; return 0 }
     if args[0] == "models" && args.len() == 2 && args[1] == "--source" { std.sys.Stdio.write_out(generate(history))?; return 0 }
     if generate(history) != old { return reject("Generated code differs. Review and restore rain_generated.blood before continuing")? }
     if args[0] == "web" && args.len() == 2 && args[1] == "--source" {
@@ -79,8 +80,9 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
         let .Some(out) = bindings(spec,enabled) else { return reject("Invalid Rain contract. Check paths, methods and unique operationIds")? }
         return write_client(out.client,args.len() == 2,false,out.count)?
     }
-    if args[0] == "doctor" || args[0] == "explain" || args[0] == "watch" || args[0] == "replay" {
+    if args[0] == "access" || args[0] == "doctor" || args[0] == "explain" || args[0] == "watch" || args[0] == "replay" {
         if !enabled { return reject("Install rain web before debugging")? }
+        if !std.sys.Fs.exists("package.lock")? { return reject("Missing package.lock. Run blood pkg lock")? }
         if args[0] == "doctor" {
             for path in ["debug.blood","rain_debug.blood","rain_jobs.blood","rain_content.blood","rain_storage.blood","rain_views.blood","web.json"] {
                 if !std.sys.Fs.exists(path)? { return reject("Missing $path. Restore the file before continuing")? }
@@ -95,7 +97,9 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
     if args[0] == "storage" && !enabled { return reject("Install rain web first")? }
     if args[0] == "storage" || args[0] == "jobs" || (args.len() == 1 && (args[0] == "dev" || args[0] == "build")) {
         if !enabled && args[0] == "dev" { return reject("Install rain web before starting dev")? }
-        if enabled && views(false,true)? != 0 { return 1 }
+        let inspect = args[0] == "storage" || args[0] == "jobs"
+        if inspect && !std.sys.Fs.exists("package.lock")? { return reject("Missing package.lock. Run blood pkg lock")? }
+        if enabled && views(inspect,true)? != 0 { return 1 }
         if !std.sys.Fs.exists("package.lock")? && run_blood(["pkg","lock"])? != 0 { return reject("Dependency resolution failed")? }
         if args[0] == "build" {
             let status = run_blood(["build","-o","rain-app"])?
@@ -125,7 +129,9 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
             return emit(openapi(render(models)))?
         }
         if args[0] == "ready" || args[0] == "metrics" || args[0] == "serve" || args[0] == "status" || args[0] == "migrate" || args[0] == "test" {
-            if std.sys.Fs.exists("views")? && views(false, true)? != 0 { return 1 }
+            let inspect = args[0] == "status" || args[0] == "metrics" || args[0] == "ready"
+            if inspect && !std.sys.Fs.exists("package.lock")? { return reject("Missing package.lock. Run blood pkg lock")? }
+            if std.sys.Fs.exists("views")? && views(inspect, true)? != 0 { return 1 }
             if !std.sys.Fs.exists("package.lock")? {
                 let rc = run_blood(["pkg", "lock"])?
                 if rc != 0 { return reject("Dependency resolution failed. Run blood pkg lock for details")? }
@@ -152,14 +158,14 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
     let next = step_if_valid(history, m) ?? return reject("Invalid change. Check duplicate fields, existing models, parent names and _id suffixes. See rain help")?
     history.push(move m)
     let after = project(history) ?? return reject("Invalid schema")?
+    let scope = if enabled { "internal_model" } else { "public_api" }
+    let changed = !enabled
     if dry {
         let preview = render(after)
-        let scope = if enabled { "internal_model" } else { "public_api" }
-        let changed = !enabled
         return emit("{\"ok\":true,\"dry_run\":true,\"contract_scope\":\"$scope\",\"public_routes_changed\":$changed,\"change\":$info,\"file\":\"$FILE\",\"migration\":${std.json.encode(next)},\"contract\":${openapi(preview)}}")?
     }
     std.sys.Fs.write_atomic(FILE, std.bytes.of_str(generate(history)))?
-    emit("{\"ok\":true,\"changed\":true,\"migration\":${std.json.encode(next)},\"file\":\"$FILE\",\"next\":\"rain test --json\"}")?
+    emit("{\"ok\":true,\"changed\":true,\"contract_scope\":\"$scope\",\"public_routes_changed\":$changed,\"migration\":${std.json.encode(next)},\"file\":\"$FILE\",\"next\":\"rain test --json\"}")?
 }
 
 priv fn step_if_valid(history: Vec<Model>, m: Model) -> Option<Step> {

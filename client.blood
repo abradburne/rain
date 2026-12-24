@@ -89,6 +89,7 @@ priv fn parameters_ok(path: str, operation: std.json.DocNode, group: std.json.Do
             if !list.is_array() { return false }
             for i in 0..list.len() {
                 let .Some(param) = list.at(i) else { return false }
+                if property(param,"in") == "query" && property(param,"name") == "cursor" && operation.get("x-rain-window") is .Some(window) && (window.as_bool() ?? false) { continue }
                 if property(param,"in") == "header" && property(param,"name") == "X-CSRF-Token" { continue }
                 if property(param,"in") == "header" && (property(param,"name") == "X-Rain-Upload" || property(param,"name") == "Upload-Offset") && operation.get("x-rain-part").is_some() { continue }
                 if property(param,"in") == "header" && property(param,"name") == "X-Rain-Filename" { continue }
@@ -111,6 +112,7 @@ priv fn bindings(spec: str, web: bool) -> Option<Bindings> {
     let variants = ""
     let cases = ""
     let registrations = ""
+    let windows = false
     let links = ""
     let calls = ""
     let it = paths.fields()
@@ -143,7 +145,15 @@ priv fn bindings(spec: str, web: bool) -> Option<Bindings> {
             let param = if has_id { "id" } else { "" }
             if has_id { args.push("id: number") }
             let url = path.replace("{id}","' + identifier(id, 1) + '")
-            links.push("  $name: (${std.text.join(args,", ")}) => '$url',\n")
+            let suffix_query = ""
+            if op.get("x-rain-window") is .Some(flag) && (flag.as_bool() ?? false) {
+                if !web || verb != "get" { return .None }
+                windows = true
+                args.push("cursor?: PageWindow")
+                param = if has_id { "id, cursor" } else { "cursor" }
+                suffix_query = " + pageQuery(cursor)"
+            }
+            links.push("  $name: (${std.text.join(args,", ")}) => '$url'$suffix_query,\n")
             let body = ""
             let cap = ".with_max_body(65536)"
             if op.get("requestBody") is .Some(input) && verb != "get" && input.get("content") is .Some(media) && media.get("application/json").is_some() {
@@ -194,20 +204,50 @@ priv fn bindings(spec: str, web: bool) -> Option<Bindings> {
     }
     let builder = if registrations.is_empty() { "_b" } else { "b" }
     server.push("\npriv fn contract_routes(mut $builder: http.RouterBuilder) fails { http.RouteConflict } {\n$registrations}\n")
-    let csrf = if web { CSRF_CLIENT.clone() } else { "" }
+    let uploads = web && (calls.contains("body: File") || calls.contains("body: Blob"))
+    let csrf = if uploads { SCOPED_CSRF_CLIENT.clone() } else if web { CSRF_CLIENT.clone() } else { "" }
     let client = CLIENT_TEXT.replace("%CSRF%",csrf)
-    if web && (calls.contains("body: File") || calls.contains("body: Blob")) { client.push(UPLOAD_CLIENT) }
+    if windows { client.push(WINDOW_CLIENT) }
+    if uploads { client.push(UPLOAD_CLIENT) }
     client.push("\nexport const paths = {\n$links} as const\n\nexport const api = {\n$calls} as const\n")
     .Some(Bindings { client, server, count: names.len() })
 }
 
+priv const WINDOW_CLIENT: str = r###"
+export type PageWindow = {direction: 'before' | 'after' | 'around'; id: number}
+function pageQuery(cursor?: PageWindow): string {
+  if (!cursor) return ''
+  if (!['before', 'after', 'around'].includes(cursor.direction)) throw new RangeError('Invalid cursor')
+  return '?cursor=' + cursor.direction + ':' + identifier(cursor.id,1)
+}
+"###
+
 priv const CSRF_CLIENT: str = r###"  if (method !== 'GET') {
-    const token = await send<{ token: string }>('GET', '/auth/csrf')
-    headers['X-CSRF-Token'] = token.token
+    headers['X-CSRF-Token'] = (await send<{ token: string }>('GET', '/auth/csrf')).token
+  }
+"###
+
+priv const SCOPED_CSRF_CLIENT: str = r###"  if (method !== 'GET') {
+    const upload = body instanceof Object ? uploadScopes.get(body) : undefined
+    const token = upload?.csrf ?? (await send<{ token: string }>('GET', '/auth/csrf')).token
+    if (upload) upload.csrf = token
+    headers['X-CSRF-Token'] = token
   }
 "###
 
 priv const UPLOAD_CLIENT: str = r###"
+// Bind only the payload currently passed to an upload action. The scope never
+// becomes part of the serialized body, and simultaneous uploads remain isolated.
+const uploadScopes = new WeakMap<object, {csrf?: string}>()
+function uploadScope() {
+  const scope = {}
+  return async <B extends object, T>(body: B, action: (payload: B) => Promise<T>): Promise<T> => {
+    uploadScopes.set(body, scope)
+    try { return await action(body) }
+    finally { uploadScopes.delete(body) }
+  }
+}
+
 export type UploadCursor = { token: string; received: number; expires: number }
 
 export async function multipart<T>(file: File, actions: {
@@ -227,18 +267,19 @@ export async function multipart<T>(file: File, actions: {
     hashes += Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('')
   }
   actions.signal?.throwIfAborted()
-  const grant = await actions.resume({filename:file.name, byte_size:file.size, hashes})
+  const scoped = uploadScope()
+  const grant = await scoped({filename:file.name, byte_size:file.size, hashes}, input => actions.resume(input))
   let offset = grant.received
   actions.progress?.(offset, file.size)
   while (offset < file.size) {
     actions.signal?.throwIfAborted()
-    const result = await actions.part(grant.token, offset, file.slice(offset, offset + size))
+    const result = await scoped(file.slice(offset, offset + size), part => actions.part(grant.token, offset, part))
     if (result.token !== grant.token || result.received <= offset || result.received > file.size) throw Error('Unexpected upload offset')
     offset = result.received
     actions.progress?.(offset, file.size)
   }
   actions.signal?.throwIfAborted()
-  return actions.complete({token:grant.token})
+  return scoped({token:grant.token}, input => actions.complete(input))
 }
 
 export async function uploadFile<T>(file: File, actions: {
@@ -249,14 +290,18 @@ export async function uploadFile<T>(file: File, actions: {
   if (!file.size || file.size > 2097152) throw new RangeError('Choose a non-empty file up to 2 MiB')
   const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer())
   const checksum = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('')
-  const grant = await actions.begin({filename:file.name, byte_size:file.size, checksum})
-  if (!grant.url) return actions.relay(file)
+  const scoped = uploadScope()
+  const grant = await scoped({filename:file.name, byte_size:file.size, checksum}, input => actions.begin(input))
+  if (!grant.url) {
+    const payload = new File([file], file.name, {type:file.type, lastModified:file.lastModified})
+    return scoped(payload, input => actions.relay(input))
+  }
   const res = await fetch(grant.url, {
     method:'PUT', credentials:'omit', redirect:'error', referrerPolicy:'no-referrer',
     headers:{'Content-Type':'application/octet-stream'}, body:file
   })
   if (!res.ok) throw new RainError(res.status, 'Object upload failed')
-  return actions.complete({token:grant.token})
+  return scoped({token:grant.token}, input => actions.complete(input))
 }
 "###
 

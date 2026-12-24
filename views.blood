@@ -73,6 +73,8 @@ priv fn compile_view(name: str, src: str) -> Option<str> {
         i += 1
     }
     code.push("    html.push(r#####\"${src[start..]}\"#####)\n    Markup { html }\n}\n\n")
+    // Bindings are canonical by name, independent of template layout.
+    args.sort()
     .Some("priv fn view_$name(${std.text.join(args, ", ")}) -> Markup {\n$code")
 }
 
