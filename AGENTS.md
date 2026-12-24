@@ -13,3 +13,5 @@ Rain is a standalone Blood 0.0.22 application. Work from this checkout, outside 
 - views.blood compiles trusted template files. web.blood contains the generated Blood runtime, default policy, OpenAPI paths and starter views. Maintain the public web.json separately from the internal model inventory.
 
 - For changes to the web runtime, check `rain web --source` against the generated rain_web.blood. Test the WebTests adapter with isolated sessions. Check numeric and personal WebSocket permissions in a live app.
+- client.blood generates typed server routes and the same-origin TypeScript module. Check the public contract with rain views --check and rain client --check. Verify plain CRUD clients separately. Never generate web clients from the private model inventory.
+- Exercise both RAIN_SESSION_STORE providers with temporary credentials. Keep keys and cookies out of logs. Test missing CSRF, session rotation and copied-cookie revocation with live HTTP and WebSockets.

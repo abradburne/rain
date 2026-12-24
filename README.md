@@ -66,7 +66,7 @@ rain migrate
 rain serve
 ```
 
-- POST JSON with `name` and `password` to /auth/register or /auth/login. Passwords must be 12–256 bytes. GET /auth/me reads the current principal. POST /auth/logout revokes the session. Send Origin http://127.0.0.1:3000 on writes and WebSocket upgrades. Use the session cookie, and never put credentials in a URL.
+- First get /auth/csrf, then send the returned token in X-CSRF-Token on writes with the same cookies. POST JSON with `name` and `password` to /auth/register or /auth/login. Passwords must be 12–256 bytes. GET /auth/me reads the current principal. POST /auth/logout revokes the session. Send Origin http://127.0.0.1:3000 on writes and WebSocket upgrades. Use the session cookie, and never put credentials in a URL.
 - Web apps **deny model routes by default**. In web_app.blood implement web_allowed for specific operations, web_action for server-owned fields and web_subscribe for each channel. web_registered runs inside the registration transaction. Edit web.json alongside the policy. This document drives both rain routes and the authenticated /openapi.json response. rain inspect also lists internal model operations. Those are distinct from public routes.
 - Connect a browser WebSocket to /live/{topic}. The default policy permits the signed-in user's numeric id. Call Live.publish(topic) after committing changes. A changed event on connection or update means the client should fetch authorized data over HTTP. Notifications can coalesce. The channel handles control frames and only delivers server notifications. Use HTTP for mutations. Clients must reconnect after disconnects.
 - Run `rain test --json` and test the live server. The generated CRUD tests exercise model operations in isolation and bypass the web policy. Test access rules separately.
@@ -98,11 +98,11 @@ WebTests uses in-memory SQLite and the same cookie lookup, routes and applicatio
 
 Put trusted HTML in views/*.rain. A file named home.rain containing `<h1>Hello, {@name}</h1>` compiles to `view_home(name)`. Each distinct binding becomes a string parameter in order of first appearance. Rain escapes values in text nodes. Bindings inside tags, comments, script and style are rejected. Use Blood functions for logic. There is no arbitrary expression evaluation or raw insertion from user input.
 
-`rain views` writes rain_views.blood. `rain views --check` reports stale files without rewriting them. Test and serve refresh the generated file. Commit the sources and output together. This is a small context scanner, not a full HTML parser. Inspired by [Herb](https://herb-tools.dev/) and [HEEx](https://hexdocs.pm/phoenix_live_view/Phoenix.Component.html).
+`rain views` writes rain_views.blood and rain_client.ts. `rain views --check` reports stale files without rewriting them. Test and serve refresh the generated file. Commit the sources and output together. This is a small context scanner, not a full HTML parser. Inspired by [Herb](https://herb-tools.dev/) and [HEEx](https://hexdocs.pm/phoenix_live_view/Phoenix.Component.html).
 
 ## Local development boundary
 
-The server uses Blood's unaudited Argon2id and WebSocket helpers on plain loopback HTTP. Sessions use 32 random bytes, hashed storage, HttpOnly SameSite=Strict cookies and an eight-hour lifetime. Login and registration share a limit of 30 attempts per process per minute. The socket hub supports up to 256 local connections and checks session and topic authorization on updates and periodically. No TLS, distributed fanout, password recovery or production hardening. Use disposable credentials and keep the server local.
+The server uses Blood's unaudited Argon2id and WebSocket helpers on plain loopback HTTP. Both session modes use HttpOnly SameSite=Strict cookies and an eight-hour lifetime. Login and registration share a limit of 30 attempts per process per minute. The socket hub supports up to 256 local connections and checks session and topic authorization on updates and periodically. No TLS, distributed fanout, password recovery or production hardening. Use disposable credentials and keep the server local.
 
 See [AGENTS.md](AGENTS.md) for development and verification commands.
 
@@ -110,7 +110,7 @@ See [AGENTS.md](AGENTS.md) for development and verification commands.
 
 Run `rain migrate` to install the runtime tables alongside sessions. They are idempotent web infrastructure outside the app migration count. Use the same application service for server-rendered pages and JSON clients.
 
-1. Register extra endpoints in `web_routes(mut b)` using unique route IDs from 1000000. Authorize the session and topic in `web_allowed`. Implement the handler in `web_action`, document it in web.json and compile with `rain views`.
+1. Set x-rain-route to true on extra operations in web.json. Authorize the session and topic in `web_allowed`. Implement the handler in `web_action`, document it in web.json and compile with `rain views`.
 2. In the write transaction, call `record_activity(recipient, topic, event_id, actor, targeted, fallback)` for each authorized recipient. Use increasing positive IDs within a topic. The actor is skipped. Delivery is idempotent. Choose everything, mentions (targeted events only) or nothing. The pending table stores IDs and an alert flag. It grows with unread events times recipients.
 3. After commit call `Live.notify(recipient)`. Treat the socket as an invalidation. Fetch `activity(account, topic, fallback)` on connect, change and reconnect. It returns unread, alerts, first_id, latest_id and preference. Derive account from the session. Verify access even when the client already holds a live connection.
 4. Validate that the acknowledged event belongs to the topic. In a write transaction call `read_through(account, topic, event_id)`. Earlier acknowledgements cannot erase newer activity. Use `set_preference(account, topic, value)` for future deliveries. Call `forget_activity(account, topic)` in the transaction removing access.
@@ -118,4 +118,49 @@ Run `rain migrate` to install the runtime tables alongside sessions. They are id
 
 ### Session boundary
 
-An opaque cookie identifies a server-side SQLite row. Every sign-in issues a fresh token and invalidates the previous browser session. Logout deletes the row and disconnects matching peers. Only the SHA-256 digest of the token is stored. The cookie is a bearer credential. Keep it out of client storage, logs and URLs. Local HTTP omits Secure. Production use requires a reviewed HTTPS deployment and cookie, origin, CSRF, expiry and rate-limit policies. The runtime has no production mode.
+A generated web app selects a Blood `Sessions` provider on startup. Both built-in providers use an eight-hour absolute lifetime, a fresh cookie on login and registration, and immediate logout revocation. A provider supplies `issue(id)`, `resolve(raw)` and `revoke(raw)`. To implement another store, provide a layer implementing those operations around `serve_sessions()`. HTTP and live subscriptions use the same resolver. Never log raw cookies or keys.
+
+| RAIN_SESSION_STORE | Cookie | Server state |
+| --- | --- | --- |
+| database (default) | Random 32-byte token | SHA-256 digest, account and expiry in SQLite |
+| cookie | Authenticated AES-256-GCM envelope containing account ID and expiry | Account lookup and a SQLite denylist of revoked fingerprints until expiry |
+
+Cookie mode uses the design of an encrypted cookie store with Rain's own wire format. It is neither Rails wire-compatible nor stateless. On each resolution it checks revocation and loads the current account. Login and logout retire the presented cookie, and active sockets are invalidated. Store changes do not erase existing data. Returning to an earlier store or restoring an old key can re-enable unexpired sessions. Do not reuse retired keys.
+
+Set `RAIN_SESSION_STORE=cookie` and inject a dedicated random 32-byte key encoded as 64 hexadecimal characters in `RAIN_SESSION_KEY`. Keep the same secret across restarts and instances sharing a database. For an ephemeral local run on macOS, use the following command from a migrated app.
+
+```sh
+RAIN_SESSION_STORE=cookie RAIN_SESSION_KEY="$(openssl rand -hex 32)" rain serve
+```
+
+A missing or malformed key in cookie mode or an unknown store prevents startup. Changing the key signs everyone out. There is no multi-key rotation window. Use only disposable local credentials. Both modes use HttpOnly, SameSite=Strict and Path=/ on loopback HTTP. This omits Secure. Blood's cryptography is unaudited. There is no production mode.
+
+### Request pipeline
+
+The live listener checks Host and enforces the loopback Origin on writes and WebSocket upgrades. A matched HTTP request passes through CSRF verification, `web_before(req)`, session and route policy, then the handler. Returning `.Some(response)` from the before hook short-circuits dispatch. `web_after(req, move response)` can decorate success, rejection and database error responses. Socket upgrades use the separate subscription policy. The listener applies private no-store, nosniff and frame denial.
+
+GET /auth/csrf returns a JSON token. Retain the browser cookies and send the token in X-CSRF-Token on every write, including login, signup and logout. A guest uses a short-lived HttpOnly seed cookie. Once signed in the token derives from the current opaque or encrypted session cookie. Refresh after session changes. The starter forms, TypeScript client and WebTests helper handle this automatically. Use fetch or an HTML interaction library capable of setting headers. Plain form posts without a header are rejected. Never transmit the token in a URL.
+
+For validation, collect failures in `let fields = Validation {}` with `fields.length("title",title,1,96)` (UTF-8 bytes) or `fields.require("status",allowed,"invalid_choice")`. Return `fields.response()` when `!fields.errors.is_empty()`. The 422 JSON response carries code, message and errors with field and code. Malformed JSON is handled separately.
+
+### Typed routing and clients
+
+The public web.json contract drives `rain views`. Each HTTP operation gets a `WebRoute` variant named Op_ followed by its operationId. Use `typed_route(req)` in web_allowed and web_action. It returns None for undocumented operations and invalid path IDs. For example, an operationId of readThrough at PUT /rooms/{id}/read produces `.Op_readThrough(id)` with an i64. Put `"x-rain-route": true` on a new operation to register a custom endpoint. Existing CRUD and framework routes are already registered. Declaring a route grants no access.
+
+```sh
+rain views
+rain views --check
+rain client --check
+rain test --json
+```
+
+Web generation writes rain_views.blood and rain_client.ts. In a plain CRUD app use `rain client` explicitly after model changes. Commit generated files. Both checks return JSON and fail on drift. The TypeScript module exposes `paths`, `api` and `RainError` with status and data. It uses same-origin fetch and native WebSocket. Vue, React and Svelte can import it directly. This example assumes the app exposes room_messages and readThrough.
+
+```ts
+import { api, paths } from './rain_client'
+const address = paths.room_messages(7)
+const messages = await api.room_messages(7)
+if (messages.length) await api.readThrough(7, { message_id: messages[0].id })
+```
+
+The supported OpenAPI subset covers GET, POST, PUT, DELETE, literal path segments, one positive integer {id}, the built-in live topic, JSON objects, required and optional fields, arrays, string enums and local references. Missing response types become unknown. The client checks path IDs for JS safe integer range. Response types are compile-time declarations. Use server validation for untrusted input. This is a browser client, without a frontend framework dependency or an Inertia protocol implementation.

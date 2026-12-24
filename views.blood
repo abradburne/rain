@@ -82,7 +82,9 @@ priv fn views(check: bool, quiet: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio 
     }
     if std.sys.Fs.exists("web.json")? {
         let spec = std.sys.Fs.read_text("web.json")?
-        let _ = std.json.Doc.parse(spec) ?? return reject("Invalid JSON in web.json")?
+        let .Some(routes) = bindings(spec,true) else { return reject("Invalid web.json. Check paths, methods and unique operationIds")? }
+        output.push(routes.server)
+        if write_client(routes.client,check,true,routes.count)? != 0 { return 1 }
         if spec.contains("\"#####") { return reject("Invalid template delimiter in web.json")? }
         output.push("priv fn web_contract() -> str { r#####\"${spec.trim()}\"##### }\n")
     }

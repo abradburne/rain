@@ -1,0 +1,231 @@
+namespace rain
+
+// Generate both sides from the public contract. Never interpolate arbitrary JSON as code.
+priv struct Bindings {
+    client: str,
+    server: str,
+    count: u64,
+}
+
+priv fn property(n: std.json.DocNode, key: str) -> str {
+    let .Some(v) = n.get(key) else { return "" }
+    v.as_str() ?? ""
+}
+
+priv fn reference_type(root: std.json.DocNode, node: std.json.DocNode, parts: Vec<str>, i: u64, depth: u64) -> str {
+    if i == parts.len() { return ts_type(root,node,depth) }
+    if i > 32 { return "unknown" }
+    let .Some(next) = node.get(parts[i].replace("~1","/").replace("~0","~")) else { return "unknown" }
+    reference_type(root,next,parts,i+1,depth)
+}
+
+priv fn ts_type(root: std.json.DocNode, node: std.json.DocNode, depth: u64) -> str {
+    if depth > 16 { return "unknown" }
+    let ref = property(node,"$$ref")
+    if ref.starts_with("#/") {
+        return reference_type(root,root,ref[2..].clone().split("/"),0,depth+1)
+    }
+    if node.get("enum") is .Some(values) {
+        let options: Vec<str> = []
+        for i in 0..values.len() {
+            let .Some(value) = values.at(i) else { return "unknown" }
+            let .Some(s) = value.as_str() else { return "unknown" }
+            options.push(std.json.encode(s))
+        }
+        if !options.is_empty() { return std.text.join(options," | ") }
+    }
+    match property(node,"type") {
+        "integer" | "number" => "number",
+        "boolean" => "boolean",
+        "string" => "string",
+        "array" => {
+            let .Some(item) = node.get("items") else { return "unknown[]" }
+            "Array<${ts_type(root,item,depth+1)}>"
+        },
+        "object" => {
+            let .Some(props) = node.get("properties") else { return "Record<string, unknown>" }
+            let fields: Vec<str> = []
+            let it = props.fields()
+            while it.next(props) is .Some(f) {
+                let name = f.key_str()
+                let opt = "?"
+                if node.get("required") is .Some(required) {
+                    for i in 0..required.len() {
+                        if required.at(i) is .Some(entry) {
+                            if (entry.as_str() ?? "") == name { opt = "" }
+                        }
+                    }
+                }
+                fields.push("${std.json.encode(name)}$opt: ${ts_type(root,f.value,depth+1)}")
+            }
+            "{ ${std.text.join(fields, "; ")} }"
+        },
+        _ => "unknown",
+    }
+}
+
+priv fn payload(root: std.json.DocNode, node: std.json.DocNode) -> str {
+    let .Some(content) = node.get("content") else { return "unknown" }
+    let .Some(json) = content.get("application/json") else { return "unknown" }
+    let .Some(schema) = json.get("schema") else { return "unknown" }
+    ts_type(root,schema,0)
+}
+
+priv fn route_path(path: str) -> bool {
+    if !path.starts_with("/") || path.contains("//") { return false }
+    let seen = false
+    for part in path[1..].clone().split("/") {
+        if part == "{id}" && !seen { seen = true; continue }
+        if part.len() > 128 || !valid_name(part.replace("-","_")) { return false }
+    }
+    true
+}
+
+priv fn parameters_ok(path: str, operation: std.json.DocNode, group: std.json.DocNode) -> bool {
+    let has_id = path.contains("{id}")
+    let found = false
+    for source in [group,operation] {
+        if source.get("parameters") is .Some(list) {
+            if !list.is_array() { return false }
+            for i in 0..list.len() {
+                let .Some(param) = list.at(i) else { return false }
+                if property(param,"in") == "header" && property(param,"name") == "X-CSRF-Token" { continue }
+                if property(param,"in") != "path" || property(param,"name") != "id" || found { return false }
+                let .Some(schema) = param.get("schema") else { return false }
+                if property(schema,"type") != "integer" { return false }
+                found = true
+            }
+        }
+    }
+    found == has_id
+}
+
+priv fn bindings(spec: str, web: bool) -> Option<Bindings> {
+    let doc = std.json.Doc.parse(spec) ?? return .None
+    let root = doc.root()
+    let .Some(paths) = root.get("paths") else { return .None }
+    if !paths.is_object() { return .None }
+    let names: Vec<str> = []
+    let variants = ""
+    let cases = ""
+    let registrations = ""
+    let links = ""
+    let calls = ""
+    let it = paths.fields()
+    while it.next(paths) is .Some(entry) {
+        let path = entry.key_str()
+        let socket = path == "/live/{topic}"
+        if !socket && !route_path(path) { return .None }
+        if !entry.value.is_object() { return .None }
+        let operations = entry.value.fields()
+        while operations.next(entry.value) is .Some(pair) {
+            let verb = pair.key_str()
+            if verb == "parameters" { continue }
+            let method = match verb {
+                "get" => "Get", "put" => "Put", "post" => "Post", "delete" => "Delete",
+                _ => return .None,
+            }
+            let op = pair.value
+            let name = property(op,"operationId")
+            if !valid_name(name) || names.contains(name) { return .None }
+            names.push(name.clone())
+            if socket {
+                if verb != "get" { return .None }
+                links.push("  $name: (topic: number | 'me') => '/live/' + (topic === 'me' ? topic : identifier(topic, 0)),\n")
+                calls.push("  $name: (topic: number | 'me') => new WebSocket(paths.$name(topic)),\n")
+                continue
+            }
+            if !parameters_ok(path,op,entry.value) { return .None }
+            let has_id = path.contains("{id}")
+            let args: Vec<str> = []
+            let param = if has_id { "id" } else { "" }
+            if has_id { args.push("id: number") }
+            let url = path.replace("{id}","' + identifier(id, 1) + '")
+            links.push("  $name: (${std.text.join(args,", ")}) => '$url',\n")
+            let body = ""
+            if op.get("requestBody") is .Some(input) {
+                args.push("body: ${payload(root,input)}")
+                body = ", body"
+            }
+            let .Some(responses) = op.get("responses") else { return .None }
+            let result = "unknown"
+            for status in ["200","201","202","204"] {
+                if responses.get(status) is .Some(response) {
+                    result = if status == "204" { "void" } else { payload(root,response) }
+                    break
+                }
+            }
+            calls.push("  $name: (${std.text.join(args,", ")}) => send<$result>('${std.text.upper(verb)}', paths.$name($param)$body),\n")
+            let variant = "Op_$name"
+            let suffix = if has_id { "(i64)" } else { "" }
+            variants.push("    $variant$suffix,\n")
+            cases.push("    if req.method() == .$method && path == \"$path\" {\n")
+            if has_id {
+                cases.push("        let id = std.num.parse_i64(req.param(0) ?? \"\") ?? return .None\n        if id <= 0 { return .None }\n        return .Some(.$variant(id))\n")
+            } else { cases.push("        return .Some(.$variant)\n") }
+            cases.push("    }\n")
+            if op.get("x-rain-route") is .Some(custom) {
+                if (custom.as_bool() ?? false) {
+                    registrations.push("    b.add_endpoint(http.${verb}_route(\"$path\"),${1000000 + names.len()})?\n")
+                }
+            }
+        }
+    }
+    let server = ""
+    if !variants.is_empty() {
+        server.push("\n@derive(Copy, Eq)\npriv enum WebRoute {\n$variants}\n\npriv fn typed_route(req: http.Request) -> Option<WebRoute> {\n    let path = req.route_pattern() ?? return .None\n$cases    .None\n}\n")
+    }
+    let builder = if registrations.is_empty() { "_b" } else { "b" }
+    server.push("\npriv fn contract_routes(mut $builder: http.RouterBuilder) fails { http.RouteConflict } {\n$registrations}\n")
+    let csrf = if web { CSRF_CLIENT.clone() } else { "" }
+    let client = CLIENT_TEXT.replace("%CSRF%",csrf)
+    client.push("\nexport const paths = {\n$links} as const\n\nexport const api = {\n$calls} as const\n")
+    .Some(Bindings { client, server, count: names.len() })
+}
+
+priv const CSRF_CLIENT: str = r###"  if (method !== 'GET') {
+    const token = await send<{ token: string }>('GET', '/auth/csrf')
+    headers['X-CSRF-Token'] = token.token
+  }
+"###
+
+priv const CLIENT_TEXT: str = r###"// Generated by rain client
+export class RainError extends Error {
+  readonly status: number
+  readonly data: unknown
+  constructor(status: number, data: unknown) {
+    super('Rain HTTP ' + status)
+    this.status = status
+    this.data = data
+  }
+}
+
+function identifier(id: number, min: number): string {
+  if (!Number.isSafeInteger(id) || id < min) throw new RangeError('Invalid path identifier')
+  return String(id)
+}
+
+async function send<T>(method: string, url: string, body?: unknown): Promise<T> {
+  const headers: Record<string, string> = { Accept: 'application/json' }
+  if (body !== undefined) headers['Content-Type'] = 'application/json'
+%CSRF%  const result = await fetch(url, { method, headers, credentials: 'same-origin', mode: 'same-origin',
+    body: body === undefined ? undefined : JSON.stringify(body) })
+  const text = await result.text()
+  let data: unknown
+  try { data = text ? JSON.parse(text) : undefined }
+  catch { throw new RainError(result.status, text) }
+  if (!result.ok) throw new RainError(result.status, data)
+  return data as T
+}
+"###
+
+priv fn write_client(code: str, check: bool, quiet: bool, count: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let path = "rain_client.ts"
+    let old = if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { "" }
+    if !old.is_empty() && !old.starts_with("// Generated by rain client\n") { return reject("Refusing to replace custom rain_client.ts")? }
+    let changed = old != code
+    if check && changed { return reject("Stale rain_client.ts. Run rain client")? }
+    if changed { std.sys.Fs.write_atomic(path,std.bytes.of_str(code))? }
+    if quiet { return 0 }
+    emit("{\"ok\":true,\"file\":\"rain_client.ts\",\"operations\":$count,\"changed\":$changed}")?
+}

@@ -56,6 +56,11 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
         return views(args.len() == 2, false)?
     }
     let enabled = std.sys.Fs.exists("rain_web.blood")?
+    if args[0] == "client" && (args.len() == 1 || (args.len() == 2 && args[1] == "--check")) {
+        let spec = if enabled { std.sys.Fs.read_text("web.json")? } else { openapi(render(models)) }
+        let .Some(out) = bindings(spec,enabled) else { return reject("Invalid Rain contract. Check paths, methods and unique operationIds")? }
+        return write_client(out.client,args.len() == 2,false,out.count)?
+    }
     let json_test = args.len() == 2 && args[0] == "test" && args[1] == "--json"
     if args.len() == 1 || json_test {
         if args[0] == "plan" { return emit(std.json.encode(plan(history)))? }

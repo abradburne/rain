@@ -77,3 +77,30 @@ test "references require earlier parents and unique indexes require actual colum
     assert step_if_valid(history, Model { op: "unique", name: "Post", fields: ["title", "title"] }).is_none()
     assert step_if_valid(history, Model { op: "unique", name: "Post", fields: ["author_id", "title"] }).is_some()
 }
+
+test "public operations produce typed path matching and same-origin clients" {
+    let .Some(output) = bindings(WEB_SPEC,true) else { assert false; return }
+    assert output.client.contains("send<{ \"id\": number")
+    assert output.client.contains("X-CSRF-Token")
+    assert output.server.contains("Op_login")
+    assert bindings(WEB_SPEC.replace("\"login\"","\"register\""),true).is_none()
+    assert bindings(WEB_SPEC.replace("/auth/login","//invalid.example/path"),true).is_none()
+    let shop = Model { name: "Shop", fields: ["name:string"] }
+    let spec = openapi(render([shop]))
+    let .Some(plain) = bindings(spec,false) else { assert false; return }
+    assert plain.server.contains("Op_getShop(i64)")
+    assert plain.client.contains("getShop: (id: number)")
+    assert !plain.client.contains("X-CSRF-Token")
+}
+
+test "client checks fail on drift and preserve hand-written files" {
+    provide { std.sys.MemFs, std.sys.SystemStdio } {
+        let path = "rain_client.ts"
+        assert write_client(CLIENT_TEXT,true,false,0)? == 1
+        assert write_client(CLIENT_TEXT,false,false,0)? == 0
+        assert write_client(CLIENT_TEXT,true,false,0)? == 0
+        std.sys.write_text(path,"mine")?
+        assert write_client(CLIENT_TEXT,false,false,0)? == 1
+        assert std.sys.Fs.read_text(path)? == "mine"
+    }
+}
