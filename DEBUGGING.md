@@ -35,7 +35,21 @@ A matching synthetic request can still have a different body, response or databa
 
 ## Check a delivery retry
 
-Run `rain explain ID` with the response request ID. `WriteKeyInvalid` identifies malformed or unsupported keys, `WriteConflict` indicates changed input or an unavailable original record, and `WriteReplayed` means the authorized retry returned the existing result. A synthetic `rain replay` runs a fixture in isolation. It has no original write key or request body. See [write receipts](WRITES.md).
+Run `rain explain ID` with the response request ID. For a recorded keyed write, read `write.state`. The journal stores decisions without the key, canonical input or receipt. If the state is absent, never assume that a retry is safe.
+
+| State | Action |
+| --- | --- |
+| `committed` | Inspect linked jobs. A skipped flash does not undo a committed write. |
+| `replayed` | The transaction loaded the previous result. No repeat work should appear in the job list. |
+| `input_conflict` | Review the original intent. Do not rotate keys automatically. |
+| `result_unavailable` | Review current policy and record visibility. The public response is the same 409 as an input conflict. |
+| `invalid_key` | Check the operation flag and key format. |
+| `denied` or `validation_failed` | Check access or submitted fields. |
+| `unconfirmed` | Investigate the database and transaction path. Never infer a rollback from a failed response. |
+
+`rain replay ID` and `rain replay ID --test` use a synthetic key in an isolated database. For a duplicate, replay first creates a disposable receipt and repeats the request. For input conflicts, your `debug.blood` fixture must accept two calls with the same account and return different valid bodies for 201 and 409. A 303 fixture supplies URL-encoded form fields without CSRF or a key. For an unavailable result, use an explicit deletion or policy fixture in WebTests. Check `replayable` and `replay_block`.
+
+`rain doctor` reports `write_cleanup_lag_seconds`. Zero means no expired receipt is behind by a full second. A positive value measures the oldest backlog. Check the maintenance worker if the lag grows beyond your schedule. A value of -1 means Rain could not inspect the table. The 24-hour retry window is enforced independently of cleanup. See [write receipts](WRITES.md).
 
 ## Instrument an app
 

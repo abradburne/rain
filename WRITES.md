@@ -64,7 +64,9 @@ write_once(tx,user,req,canonical,|| -> WriteResult<Message> {
 })?
 ```
 
-Map `.Created(value)` to the normal success response. On `.Replayed(value)` return the same status and add `Idempotency-Replayed: true`. Map `.Denied` to 403 and `.Conflict` to 409 without disclosing stored data. Pass failures out of the transaction to roll it back. Keep all effects in the same database transaction, including durable jobs, search changes and notification records. A direct email, third-party API call or object-store write cannot be rolled back by this helper.
+After `sql.tx_write` returns, pass the outcome to `write_response(req,outcome,"/chat/${room.id}","Message sent")`. JSON callers get 201. Native forms with a simple local destination get 303. The optional flash runs once and a failed flash leaves the successful response intact.
+
+For custom responses, map `.Created(value)` to the normal success response. On `.Replayed(value)` return the same status and add `Idempotency-Replayed: true`. Map `.Denied` to 403 and both `.Conflict` and `.Unavailable` to the same 409 without disclosing stored data. Pass failures out of the transaction to roll it back. Keep all effects in the same database transaction, including durable jobs, search changes and notification records. A direct email, third-party API call or object-store write cannot be rolled back by this helper.
 
 ## Retention and operations
 
@@ -74,4 +76,4 @@ A conditional insert claims the receipt before calling the create callback. On S
 
 Run `prune_writes(now)?` from a scheduled job with Unix seconds. It removes up to 1,000 expired receipts per transaction. A true result means the batch was full. Enqueue a follow-up job without an active deduplication key, then return so the next batch gets a new transaction. Monitor the maintenance worker. Expiry applies even if cleanup is delayed. Rate-limit new posts and monitor retained rows according to traffic.
 
-Use `rain explain ID` with the response request ID to distinguish a retry from a new write. Add tests for concurrent submissions, changed input, account isolation, loss of access, rollback and expiry. See [Ember's integration checks](https://github.com/abradburne/ember-rain/blob/main/bench/write-retries.mjs).
+Read `write.state` in `rain explain ID` to distinguish a retry from a new write. Check `write_cleanup_lag_seconds` in `rain doctor`. See [retry diagnostics](DEBUGGING.md#check-a-delivery-retry) for safe replay and test export. Add tests for concurrent submissions, changed input, account isolation, loss of access, rollback and expiry. See [Ember's integration checks](https://github.com/abradburne/ember-rain/blob/main/bench/write-retries.mjs).
