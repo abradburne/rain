@@ -318,8 +318,8 @@ description: Develop Rain apps in Blood. Inspect a route, preview a migration, c
 
 # Locate the change
 
-- `rain context model NAME` returns fields, keys and relationship helpers. `rain context route ID` uses the public operationId and shows parameters, security, status codes and client types. For large lists pass next_offset to `rain context routes OFFSET` or `rain context models OFFSET`.
-- Use `rain inspect` for all capabilities, `rain routes` for full OpenAPI, `rain content` for storage limits. Never infer public web routes from the model inventory.
+- `rain context model NAME` returns fields, keys and relationship helpers. `rain context route ID` uses the public operationId and shows parameters, security, status codes and client types. Use `rain context views` for read-only view signatures, `rain context --snapshot` + `rain context --since REV` for incremental diffs, and `rain graph [--check|TARGET [--impact [remove:FIELD]]]` for semantic dependencies and static policy checks. For large lists pass next_offset to `rain context routes OFFSET` or `rain context models OFFSET`.
+- Use `rain intent plan '<JSON>'` and `rain intent apply '<JSON>' --expect-rev REV` to batch schema and `web.json` route changes deterministically. Use `rain fix --preview` / `rain fix --apply` for safe local regenerations. Use `rain inspect` for all capabilities, `rain routes` for full OpenAPI, `rain content` for storage limits. Never infer public web routes from the model inventory.
 
 # Models and migrations
 
@@ -343,7 +343,7 @@ Scope uploads, downloads, image variants and search results to authorized record
 
 # Diagnose and hand off
 
-Start with `rain doctor`, `rain watch --once --errors` and `rain explain ID`. Use `rain replay ID --test` for synthetic fixtures. Never paste private request data. Inspect `rain runtime --check` and compare `rain entrypoint --source` with main.blood before migration. Keep app-owned hooks.
+Start with `rain doctor`, `rain watch --once --errors` and `rain explain ID`. Use `rain replay ID [--as anonymous|outsider] [--duplicate] [--test]` for synthetic fixtures and access/idempotency probes. Never paste private request data. Inspect `rain runtime --check` and compare `rain entrypoint --source` with main.blood before migration. Keep app-owned hooks.
 
 Use `rain test --list -k TEXT` with package.lock for test names. Tests can resolve dependencies and refresh generated views and clients. Use `rain verify` first to detect drift. Use `rain test --json -k TEXT` for full details after a brief failure. Pass rerun_argv as arguments, never shell text. Full reports may contain test data. Scoped verification considers only supplied paths. For releases use `rain help deploy` and `rain help release`. Verify digests, worker health, readiness and restored storage before admitting traffic.
 "####

@@ -8,7 +8,7 @@ An agent-first web framework for [Blood](https://github.com/anomalyco/blood). Ra
 
 ## Debug a web request
 
-Run `rain doctor` and `rain watch --once --errors`. Give the response’s X-Request-ID to `rain explain ID` to see where it failed and which jobs followed. Use `rain replay ID` to compare a synthetic request in memory or `rain replay ID --test` to generate a Blood test. See [debugging and privacy](DEBUGGING.md).
+Run `rain doctor` and `rain watch --once --errors`. Give the response’s X-Request-ID to `rain explain ID` to see where it failed and which jobs followed. Use `rain replay ID` to compare a synthetic request in memory, `rain replay ID --as anonymous`, `--as outsider` or `--duplicate` to probe access and idempotency, or `--test` to generate a Blood test. See [debugging and privacy](DEBUGGING.md).
 
 ## Start with an API
 
@@ -53,10 +53,14 @@ Start in the app directory. Read AGENTS.md and follow the relevant section of th
 
 ```sh
 rain context
+rain context --snapshot
 rain context find task
 rain context model Task
 rain context route createTask
-rain generate model Note body:string --dry-run --brief
+rain context views
+rain graph --check
+rain intent plan '{"op":"add_model","name":"Milestone","fields":["title:string"]}'
+rain fix --preview
 rain verify --plan
 ```
 
@@ -123,7 +127,7 @@ Put trusted HTML in views/*.rain. A file named home.rain containing `<h1>Hello, 
 
 ## Runtime boundaries
 
-The server uses Blood's unaudited Argon2id and WebSocket helpers on plain loopback HTTP. Both session modes use HttpOnly SameSite=Strict cookies and an eight-hour lifetime. Login, registration and recovery share a limit of six attempts per name and 60 total per minute in the database. The socket hub supports up to 256 local connections and checks session and topic authorization on updates and periodically. Production requires RAIN_REGISTRATION set to closed, invite or open. Development defaults to open. See [account controls and upgrades](OPERATIONS.md). Use disposable credentials for development. See [operations](OPERATIONS.md) for single-host production configuration with external TLS. To recover a verified account, follow the [operator recovery guide](OPERATIONS.md#recover-an-account). A signed-out user submits a private code and new password through the sign-in page. Successful recovery terminates every session for that account.
+The server uses Blood's unaudited Argon2id and WebSocket helpers on plain loopback HTTP. Both session modes use HttpOnly SameSite=Strict cookies and an eight-hour lifetime. Account names are 1–48 printable ASCII bytes and matched case-insensitively. Login, registration and recovery enforce per-client-IP (60/min, IPv6 normalized to `/64`), per-(IP, account) (6/min) and global safety-valve (300/min) limits in the database. The socket hub supports up to 256 local connections (at most 8 per account) and checks session and topic authorization on updates and periodically. Production requires RAIN_REGISTRATION set to closed, invite or open. Development defaults to open. See [account controls and upgrades](OPERATIONS.md). Use disposable credentials for development. See [operations](OPERATIONS.md) for single-host production configuration with external TLS. To recover a verified account, follow the [operator recovery guide](OPERATIONS.md#recover-an-account). A signed-out user submits a private code and new password through the sign-in page. Successful recovery terminates every session for that account.
 
 See [AGENTS.md](AGENTS.md) for development and verification commands.
 
@@ -162,7 +166,7 @@ A missing or malformed key in cookie mode or an unknown store prevents startup. 
 
 The live listener checks Host and enforces the configured Origin on writes and WebSocket upgrades. Repeated security headers such as Cookie and X-CSRF-Token are rejected before middleware. A matched HTTP request passes through CSRF verification, `web_before(req)`, session and route policy, then the handler. Returning `.Some(response)` from the before hook short-circuits dispatch. `web_after(req, move response)` can decorate success, rejection and database error responses. Socket upgrades use the separate subscription policy. Both the listener and WebTests apply private no-store, nosniff and frame denial. Cross-Origin-Resource-Policy and Referrer-Policy default to same-origin.
 
-Rain generates a Content-Security-Policy for HTML. Scripts may come from the same origin or match a static script body in the trusted templates or framework browser helper. Inline event attributes, plug-ins, foreign form targets and base URL overrides are blocked. Use `addEventListener` and rerun `rain views` when scripts change. The compiler hashes source text before rendering. It never adds untrusted rendered strings to the policy. To set a different policy, return the header from `web_after` and review the full replacement in a browser.
+Rain generates a Content-Security-Policy for HTML (`default-src 'self'`, `frame-ancestors 'none'`, `frame-src 'none'`, `object-src 'none'`, `form-action 'self'`, `img-src 'self' data: blob:`, `connect-src 'self' https: http://127.0.0.1:*`, hashed static `<style>` and `<script>` blocks, and `script-src-attr 'none'`). Inline event attributes, plug-ins, foreign form targets and base URL overrides are blocked. In production (`Cookies.secure()`), Rain also emits `Strict-Transport-Security`. Use `addEventListener` and rerun `rain views` when scripts or styles change. The compiler hashes source text before rendering. It never adds untrusted rendered strings to the policy. To set a different policy, return the header from `web_after` and review the full replacement in a browser.
 
 GET /auth/csrf returns a JSON token. Retain the browser cookies and send the token in X-CSRF-Token on every write, including login, signup, recovery and logout. A guest uses a short-lived HttpOnly seed cookie. Once signed in the token derives from the current opaque or encrypted session cookie. Sign-in and registration clear the guest seed. Logout clears both cookies. Fetch a fresh token after each transition. In production the authenticated `/openapi.json` endpoint advertises the deployed cookie name. The local contract keeps the default name and records the deployment name in `x-rain-production-name`. The starter forms, TypeScript client and WebTests helper handle this automatically. URL-encoded native POST forms use exactly one hidden _csrf field instead. Sending both the field and header fails CSRF verification. Sign-in, registration and recovery accept up to 8,192 bytes of JSON or URL-encoded form data with no query string. JSON credential keys must be unique. Never transmit the token in a URL.
 
@@ -212,7 +216,7 @@ For a JSON resource offering an optional HTML representation use `wants_fragment
 
 ### Typed routing and clients
 
-The public web.json contract drives `rain views`. Each HTTP operation gets a `WebRoute` variant named Op_ followed by its operationId. Use `typed_route(req)` in web_allowed and web_action. It returns None for undocumented operations and invalid path IDs. For example, an operationId of readThrough at PUT /rooms/{id}/read produces `.Op_readThrough(id)` with an i64. Put `"x-rain-route": true` on a new operation to register a custom endpoint. Existing CRUD and framework routes are already registered. Declaring a route grants no access.
+The public web.json contract drives `rain views`. Each HTTP operation gets a `WebRoute` variant named Op_ followed by its operationId. Use `typed_route(req)` in web_allowed and web_action. It returns None for undocumented operations and invalid path IDs. For example, an operationId of readThrough at PUT /rooms/{id}/read produces `.Op_readThrough(id)` with an i64. Put `"x-rain-route": true` on every custom operation in web.json to mount it on the web router (internal model CRUD endpoints are not mounted automatically in web apps; only `/`, `/openapi.json`, `/auth/*`, `/live/{topic}` and `x-rain-route: true` routes are mounted). Declaring a route grants no access. Run `rain graph --check` to catch unmounted or unhandled routes.
 
 ```sh
 rain views
@@ -287,7 +291,7 @@ Use Unix seconds for now. Keep application code in models.blood and jobs.blood. 
 
 Leave both database variables unset for SQLite at rain.db. Set RAIN_DB for another SQLite file or inject RAIN_DATABASE_URL for PostgreSQL. Supplying both fails. This chooses a database for the entire process, including sessions, migrations and jobs. It does not move existing data. Use `rain plan` for SQLite SQL and `rain plan --postgres` for PostgreSQL SQL.
 
-Use `rain runtime --check` for an inventory of generated runtime hashes and app-owned files. Review main.blood separately, as custom entrypoints are allowed. Run `rain deploy` in a web app to generate Linux service units and example settings. Run `rain release` on the target platform to check those files, verify generated code, test and build. It prints a JSON manifest. Use `rain ready` and `rain metrics` to inspect a running installation's database. See [operations](OPERATIONS.md) for setup, request events and limits.
+Use `rain runtime --check` for an inventory of generated runtime hashes and app-owned files, or `rain upgrade [--dry-run]` to atomically refresh generated runtime files while preserving migration history. Review main.blood separately with `rain entrypoint --source`, as custom entrypoints are allowed. Run `rain deploy` in a web app to generate Linux service units and example settings. Run `rain release` on the target platform to check those files, verify generated code, test and build. It prints a JSON manifest. Use `rain ready` and `rain metrics` to inspect a running installation's database. See [operations](OPERATIONS.md) for setup, request events and limits.
 
 ## Files and full-text search
 
