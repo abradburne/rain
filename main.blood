@@ -211,7 +211,11 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
     }
     if args[0] == "access" || args[0] == "doctor" || args[0] == "explain" || args[0] == "watch" || args[0] == "replay" || args[0] == "probe" || args[0] == "audit" {
         if !enabled { return reject("Install rain web before debugging","web_required","rain help web")? }
-        if !std.sys.Fs.exists("package.lock")? { return reject("Missing package.lock. Run blood pkg lock","missing_lock","blood pkg lock")? }
+        let auto_lock = args[0] == "probe" || args[0] == "audit"
+        if !std.sys.Fs.exists("package.lock")? {
+            if !auto_lock { return reject("Missing package.lock. Run blood pkg lock","missing_lock","blood pkg lock")? }
+            if run_blood(["pkg","lock"])? != 0 { return reject("Dependency resolution failed","lock_failed","blood pkg lock")? }
+        }
         if check_runtime(old,true)? != 0 { return 1 }
         if views(true,true)? != 0 { return 1 }
         return run_dev_app(args)?
