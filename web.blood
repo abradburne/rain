@@ -507,7 +507,7 @@ priv fn private_variant(move response: http.Response) -> http.Response {
 }
 
 test "activity isolates topics, ignores self, retries and late events, and keeps newer alerts" {
-    provide { WebTests } {
+    provide { FrameworkTests } {
         migrate()?
         web_schema()?
         let _ = test_session("Reader")?
@@ -1012,9 +1012,11 @@ pub enum WriteOutcome<T> { Created(T), Replayed(T), Conflict, Unavailable, Denie
 @derive(sql.Row)
 priv struct WriteReceipt { signature: str, result_id: i64 }
 
-/// Call inside sql.tx_write with sql.InTx after locking and authorizing the
-/// resource. The canonical callback runs only for a keyed write. Bind every
-/// effect to the normalized input, including path IDs.
+/// Call inside `sql.tx_write`, binding `let tx_id = tx.id()` and placing
+/// `provide { sql.InTx(tx_id) }` inside the `create` and `reload` closures
+/// (not wrapping `write_once`). Keys must be 16–128 ASCII letters, digits,
+/// underscores or hyphens. The canonical callback runs only for a keyed write.
+/// Bind every effect to the normalized input, including path IDs.
 /// The callback must keep all effects in this transaction and return a stable,
 /// positive result id. The replay callback must reauthorize and reload that
 /// id. Returning None prevents a deleted or changed result from being resent.
@@ -1412,33 +1414,38 @@ priv fn served_contract(move spec: str) -> str needs { Cookies } {
     out
 }
 
-priv fn web_reply(req: http.Request, token: str, registration: str) -> http.Response
+priv enum BuiltinReply {
+    Done(http.Response),
+    Custom(Principal),
+}
+
+priv fn web_reply_builtin(req: http.Request, token: str, registration: str) -> BuiltinReply
     needs { Cookies, Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace } fails { sql.Error }
 {
-    if !csrf_valid(req,token) { Trace.mark(.CsrfDenied); return http.Response.error_json(403,"csrf","Fetch /auth/csrf and send X-CSRF-Token") }
+    if !csrf_valid(req,token) { Trace.mark(.CsrfDenied); return .Done(http.Response.error_json(403,"csrf","Fetch /auth/csrf and send X-CSRF-Token")) }
     Trace.mark(if req.method() == .Get || req.method() == .Head { .CsrfSkipped } else { .CsrfPassed })
     if req.method() != .Get && req.method() != .Head {
         let .Some(key) = write_key(req) else {
             Trace.mark(.WriteKeyInvalid)
-            return http.Response.error_json(400,"idempotency_key","Send one optional key on an enabled operation, using 16 to 128 letters, digits, underscores or hyphens")
+            return .Done(http.Response.error_json(400,"idempotency_key","Send one optional key on an enabled operation, using 16 to 128 letters, digits, underscores or hyphens"))
         }
         if !key.is_empty() { Trace.mark(.WriteKeyed) }
     }
-    if web_before(req) is .Some(early) { Trace.mark(.MiddlewareDenied); return early }
+    if web_before(req) is .Some(early) { Trace.mark(.MiddlewareDenied); return .Done(early) }
     let route = req.route_id()
-    if route == 900006 { return csrf_reply(req,token)? }
+    if route == 900006 { return .Done(csrf_reply(req,token)?) }
     if route == 900001 || route == 900002 || route == 900009 {
         Trace.mark(.Authentication)
-        if !req.query().is_empty() { return http.Response.error_json(400,"credentials","Use the request body only") }
-        if !form_request(req) && (req.header("content-type") ?? "").split(";")[0].trim() != "application/json" { return http.Response.error_json(415,"content_type","Use application/json or a native form") }
-        if route == 900009 { return recover_account(req,token)? }
-        return authenticate(req, route == 900001,registration)?
+        if !req.query().is_empty() { return .Done(http.Response.error_json(400,"credentials","Use the request body only")) }
+        if !form_request(req) && (req.header("content-type") ?? "").split(";")[0].trim() != "application/json" { return .Done(http.Response.error_json(415,"content_type","Use application/json or a native form")) }
+        if route == 900009 { return .Done(recover_account(req,token)?) }
+        return .Done(authenticate(req, route == 900001,registration)?)
     }
     if route == 900003 {
         Sessions.revoke(token)?
         Live.revoke(token)
         let response = if form_request(req) { http.Response.empty(303).with_header("Location","/") } else { http.Response.empty(204) }
-        return clear_guest(response.with_header("Set-Cookie",browser_cookie("rain_session","",0)))
+        return .Done(clear_guest(response.with_header("Set-Cookie",browser_cookie("rain_session","",0))))
     }
     let actor = Sessions.resolve(token,true)?
     Trace.mark(if actor.is_some() { .SignedIn } else { .Anonymous })
@@ -1452,16 +1459,27 @@ priv fn web_reply(req: http.Request, token: str, registration: str) -> http.Resp
             let secure = Cookies.secure()
             provide { CookiePolicy(secure,true) } {
                 let response = web_page(req,.None,csrf_field(req,seed),registration_form(registration))?
-                return guest_response(move response,seed)
+                return .Done(guest_response(move response,seed))
             }
         }
         let response = web_page(req,actor,csrf_field(req,seed),registration_form(registration))?
-        if token.is_empty() { return response.with_header("Set-Cookie",browser_cookie("rain_csrf",seed,1800)) }
-        return response
+        if token.is_empty() { return .Done(response.with_header("Set-Cookie",browser_cookie("rain_csrf",seed,1800))) }
+        return .Done(response)
     }
-    let .Some(user) = actor else { return unauthorized() }
-    if route == 900004 { return http.Response.json(200,user) }
-    if route == 1 { return http.Response.text(200,served_contract(web_contract())).with_content_type("application/json") }
+    let .Some(user) = actor else { return .Done(unauthorized()) }
+    if route == 900004 { return .Done(http.Response.json(200,user)) }
+    if route == 1 { return .Done(http.Response.text(200,served_contract(web_contract())).with_content_type("application/json")) }
+    .Custom(user)
+}
+
+priv fn web_reply(req: http.Request, token: str, registration: str) -> http.Response
+    needs { Cookies, Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace } fails { sql.Error }
+{
+    let user = match web_reply_builtin(req, token, registration)? {
+        .Done(res) => return res,
+        .Custom(u) => u,
+    }
+    let route = req.route_id()
     if !web_allowed(user,req)? { Trace.mark(.PolicyDenied); return forbidden() }
     Trace.mark(.PolicyPassed)
     Trace.mark(.Handler)
@@ -1470,13 +1488,9 @@ priv fn web_reply(req: http.Request, token: str, registration: str) -> http.Resp
     }
 }
 
-priv fn guarded(req: http.Request, token: str, registration: str) -> http.Response needs { Cookies, Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace } {
-    let response = web_reply(req, token,registration) catch {
-        sql.Error.UniqueViolation => { Trace.mark(.DatabaseError); http.Response.error_json(409,"unique","Already exists") },
-        sql.Error.ForeignKeyViolation => { Trace.mark(.DatabaseError); http.Response.error_json(409,"reference","Missing parent or dependent records") },
-        sql.Error.Constraint => { Trace.mark(.DatabaseError); http.Response.error_json(409,"constraint","Conflicting record") },
-        err => { Trace.mark(.DatabaseError); database_error(err) },
-    }
+priv fn guarded_finish(req: http.Request, token: str, move response: http.Response) -> http.Response
+    needs { Cookies, Sessions, sql.Db, std.sys.Clock, std.sys.Random, Trace }
+{
     if response.status == 429 { Trace.mark(.RateLimited) }
     if response.status == 422 { Trace.mark(.Validation) }
     if form_request(req) && req.route_id() == 900009 && response.status >= 400 && response.status < 500 {
@@ -1501,6 +1515,29 @@ priv fn guarded(req: http.Request, token: str, registration: str) -> http.Respon
         return web_after(req,http.Response.empty(303).with_header("Location","/"))
     }
     web_after(req,move response)
+}
+
+priv fn guarded(req: http.Request, token: str, registration: str) -> http.Response needs { Cookies, Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace } {
+    let response = web_reply(req, token,registration) catch {
+        sql.Error.UniqueViolation => { Trace.mark(.DatabaseError); http.Response.error_json(409,"unique","Already exists") },
+        sql.Error.ForeignKeyViolation => { Trace.mark(.DatabaseError); http.Response.error_json(409,"reference","Missing parent or dependent records") },
+        sql.Error.Constraint => { Trace.mark(.DatabaseError); http.Response.error_json(409,"constraint","Conflicting record") },
+        err => { Trace.mark(.DatabaseError); database_error(err) },
+    }
+    guarded_finish(req, token, move response)
+}
+
+priv fn guarded_framework(req: http.Request, token: str, registration: str) -> http.Response needs { Cookies, Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace } {
+    let response = match web_reply_builtin(req, token, registration) catch {
+        sql.Error.UniqueViolation => .Done({ Trace.mark(.DatabaseError); http.Response.error_json(409,"unique","Already exists") }),
+        sql.Error.ForeignKeyViolation => .Done({ Trace.mark(.DatabaseError); http.Response.error_json(409,"reference","Missing parent or dependent records") }),
+        sql.Error.Constraint => .Done({ Trace.mark(.DatabaseError); http.Response.error_json(409,"constraint","Conflicting record") }),
+        err => .Done({ Trace.mark(.DatabaseError); database_error(err) }),
+    } {
+        .Done(res) => res,
+        .Custom(_) => forbidden(),
+    }
+    guarded_finish(req, token, move response)
 }
 
 // The counter is locked until the enclosing transaction commits. PostgreSQL
@@ -2033,6 +2070,27 @@ priv layer PolicyTest: http.App needs { Cookies, Sessions, sql.Db, std.sys.Clock
     }
 }
 
+// In-memory HTTP adapter for built-in framework tests. Does not reference
+// app-owned `web_allowed`/`web_action`/`slice_*` so edits to app slices do not
+// fan out to unrelated auth/session/flash/recovery framework tests under `test --affected`.
+priv layer FrameworkPolicyTest: http.App needs { Cookies, Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_routes(mut b)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if ambiguous_request(req) { Trace.mark(.AmbiguousHeaders); return protect_response(invalid_headers()) }
+        if http.unmatched_response(req) is .Some(res) { return protect_response(move res) }
+        let res = provide { sql.QueryBudget(std.u64.MAX) } {
+            let handled = guarded_framework(req,session_key(req),"open")
+            Trace.set_queries(sql.QueryBudgetCtrl.used().to_i64())
+            handled
+        }
+        protect_response(move res)
+    }
+}
+
+priv layer FrameworkTests = { std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Random.Live, sql.sqlite.Memory, DatabaseStorage, DatabaseSessions, LiveHub, Recorder, LocalCookies, FrameworkPolicyTest }
+
 priv layer WebTests = { std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Random.Live, sql.sqlite.Memory, DatabaseStorage, DatabaseSessions, LiveHub, Recorder, LocalCookies, PolicyTest }
 
 priv fn test_session(name: str) -> str needs { Sessions, sql.Db, std.sys.Random } fails { sql.Error } {
@@ -2080,7 +2138,7 @@ priv fn exercise_access() needs { sql.Db, Sessions, std.sys.Clock } fails { sql.
 }
 
 test "session lifecycle is enforced for database and encrypted cookies" {
-    provide { WebTests } {
+    provide { FrameworkTests } {
         install_runtime()?
         let _ = signup("Identity","sample","sample")?
         exercise_access()?
@@ -2090,7 +2148,7 @@ test "session lifecycle is enforced for database and encrypted cookies" {
 }
 
 test "write cleanup uses only expired receipts and native redirects stay local" {
-    provide { WebTests } {
+    provide { FrameworkTests } {
         install_runtime()?
         let _ = test_session("Writer")?
         assert write_cleanup_lag(100)? == 0
@@ -2106,7 +2164,7 @@ test "write cleanup uses only expired receipts and native redirects stay local" 
 }
 
 test "runtime 4 installs write receipts once on existing runtime 3 databases" {
-    provide { WebTests } {
+    provide { FrameworkTests } {
         install_runtime()?
         let cookie = test_session("Writer")?
         sql.exec_script("DROP TABLE rain_writes; DELETE FROM rain_runtime; INSERT INTO rain_runtime(version) VALUES(3)")?
@@ -2121,7 +2179,7 @@ test "runtime 4 installs write receipts once on existing runtime 3 databases" {
 }
 
 test "runtime 3 upgrades an existing account without replaying application backfill" {
-    provide { WebTests } {
+    provide { FrameworkTests } {
         install_runtime()?
         let cookie = test_session("Existing")?
         sql.exec_script("DROP TABLE rain_recoveries; DELETE FROM rain_runtime; INSERT INTO rain_runtime(version) VALUES(2)")?
@@ -2138,7 +2196,7 @@ test "runtime 3 upgrades an existing account without replaying application backf
 test "operator status counts live grants without exposing credentials or refreshing activity" {
     for bad in ["0","01","-1","+1"," 1","1 ","1x","9223372036854775808"] { assert operator_id(bad) == 0 }
     assert operator_id("19") == 19
-    provide { WebTests } {
+    provide { FrameworkTests } {
         install_runtime()?
         let cookie = test_session("Private Name")?
         let now = web_now()
@@ -2169,7 +2227,7 @@ test "operator status counts live grants without exposing credentials or refresh
 }
 
 test "replacement, expiration, suspension, revoke and restore cancel recovery codes" {
-    provide { WebTests } {
+    provide { FrameworkTests } {
         install_runtime()?
         let _ = test_session("Recover")?
         let _ = test_session("Other")?
@@ -2196,7 +2254,7 @@ test "replacement, expiration, suspension, revoke and restore cancel recovery co
 }
 
 test "recovery rollback preserves both the active session and unused code" {
-    provide { WebTests } {
+    provide { FrameworkTests } {
         install_runtime()?
         let cookie = test_session("Recover")?
         let token = fingerprint(nonce()?)
@@ -2213,7 +2271,7 @@ test "recovery rollback preserves both the active session and unused code" {
 }
 
 test "password recovery revokes both providers and rejects stale password checks" {
-    provide { WebTests } {
+    provide { FrameworkTests } {
         install_runtime()?
         let old = test_session("Recover")?
         let spare = test_session("Other")?
@@ -2240,7 +2298,7 @@ priv fn recovery_request(seed: str, body: str) -> http.TestReq {
 }
 
 test "JSON credential fields reject repeated names including escaped keys" {
-    provide { WebTests } {
+    provide { FrameworkTests } {
         install_runtime()?
         let seed = fingerprint("guest")
         let body = r#"{"name":"Member","password":"first password","pass\u0077ord":"other password"}"#
@@ -2254,7 +2312,7 @@ test "JSON credential fields reject repeated names including escaped keys" {
 }
 
 test "a flash failure cannot hide successful recovery or a fresh session" {
-    provide { WebTests } {
+    provide { FrameworkTests } {
         install_runtime()?
         let _ = test_session("Member")?
         let code = fingerprint("single-use")
@@ -2279,7 +2337,7 @@ test "a flash failure cannot hide successful recovery or a fresh session" {
 }
 
 test "native recovery failure preserves status and never echoes credentials" {
-    provide { WebTests } {
+    provide { FrameworkTests } {
         install_runtime()?
         let seed = fingerprint("guest")
         let code = fingerprint("example")
@@ -2296,7 +2354,7 @@ test "native recovery failure preserves status and never echoes credentials" {
 }
 
 test "recovery requires CSRF and a signed-out browser, then requires login with the new password" {
-    provide { WebTests } {
+    provide { FrameworkTests } {
         install_runtime()?
         let old = test_session("Recover")?
         let seed = nonce()?
@@ -2331,7 +2389,7 @@ priv fn credential_request(path: str, name: str, password: str) -> http.TestReq 
 }
 
 test "login accepts only the exact password of the named account" {
-    provide { WebTests } {
+    provide { FrameworkTests } {
         install_runtime()?
         let secret = "Correct horse battery"
         let other = "a different password"
@@ -2367,7 +2425,7 @@ test "login accepts only the exact password of the named account" {
 }
 
 test "a native form with a wrong password redirects without a session" {
-    provide { WebTests } {
+    provide { FrameworkTests } {
         install_runtime()?
         assert http.call_req(credential_request("/auth/register","Ada","Correct horse battery")).status == 200
         let sessions = sql"SELECT count(*) FROM rain_sessions".scalar<i64>()?
@@ -2386,7 +2444,7 @@ test "a native form with a wrong password redirects without a session" {
 }
 
 test "invitations expire and a consumed code cannot be reused" {
-    provide { WebTests } {
+    provide { FrameworkTests } {
         install_runtime()?
         let raw = nonce()?
         let token = fingerprint(raw)
@@ -2412,7 +2470,7 @@ priv fn abort_live_change() needs { sql.Db } fails { sql.Error } {
 }
 
 test "live cursor respects rollback, duplicates, scoped refreshes and retention gaps" {
-    provide { WebTests } {
+    provide { FrameworkTests } {
         live_schema()?
         assert (try abort_live_change()).is_err()
         assert live_sequence()? == 0
@@ -2438,7 +2496,7 @@ test "live cursor respects rollback, duplicates, scoped refreshes and retention 
 }
 
 test "runtime install is repeatable and a missing scheduled worker is visible at idle" {
-    provide { WebTests } {
+    provide { FrameworkTests } {
         migrate()?
         web_schema()?
         assert !runtime_ready()?
@@ -2454,7 +2512,7 @@ test "runtime install is repeatable and a missing scheduled worker is visible at
 }
 
 test "policy adapter rejects anonymous access and revokes real sessions" {
-    provide { WebTests } {
+    provide { FrameworkTests } {
         migrate()?
         web_schema()?
         let cookie = test_session("Sample")?
@@ -2465,7 +2523,7 @@ test "policy adapter rejects anonymous access and revokes real sessions" {
 }
 
 test "database sessions expire" {
-    provide { WebTests } {
+    provide { FrameworkTests } {
         migrate()?
         web_schema()?
         let cookie = test_session("Expired")?
@@ -2508,7 +2566,7 @@ test "production OpenAPI scopes only the session scheme" {
 }
 
 test "authentication clears guest state and logout cannot restore a previous seed" {
-    provide { WebTests } {
+    provide { FrameworkTests } {
         install_runtime()?
         let first = http.call_req(http.TestReq.new(.Get,"/auth/csrf"))
         let seed = cookie_value(first.header("Set-Cookie") ?? "","rain_csrf")
@@ -2549,7 +2607,7 @@ test "cookie names and flags are scoped to the deployment" {
 }
 
 test "production rejects the development namespace for identity and guest CSRF" {
-    provide { std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Random.Live, sql.sqlite.Memory, DatabaseStorage, DatabaseSessions, LiveHub, Recorder, CookiePolicy(true,false), PolicyTest } {
+    provide { std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Random.Live, sql.sqlite.Memory, DatabaseStorage, DatabaseSessions, LiveHub, Recorder, CookiePolicy(true,false), FrameworkPolicyTest } {
         migrate()?
         web_schema()?
         let plain = test_session("Secure")?
@@ -2570,7 +2628,7 @@ test "production rejects the development namespace for identity and guest CSRF" 
 }
 
 test "security fields are singletons before middleware and logout" {
-    provide { WebTests } {
+    provide { FrameworkTests } {
         migrate()?
         web_schema()?
         let cookie = test_session("One")?
@@ -2598,7 +2656,7 @@ test "scalar form values reject repeated decoded names" {
 }
 
 test "unsafe requests require the current session CSRF token" {
-    provide { WebTests } {
+    provide { FrameworkTests } {
         migrate()?
         web_schema()?
         let a = test_session("One")?
@@ -2613,7 +2671,7 @@ test "unsafe requests require the current session CSRF token" {
 }
 
 test "flash is scoped to one session and consumed only by full page or visit" {
-    provide { WebTests } {
+    provide { FrameworkTests } {
         migrate()?
         web_schema()?
         let a = test_session("First")?
@@ -2657,7 +2715,7 @@ test "response protections cover documents and errors and respect stricter appli
 }
 
 test "revoked cookies cannot read a pending flash and receive new guest credentials" {
-    provide { WebTests } {
+    provide { FrameworkTests } {
         migrate()?
         web_schema()?
         let cookie = test_session("Revoked")?
@@ -2680,7 +2738,7 @@ test "revoked cookies cannot read a pending flash and receive new guest credenti
 }
 
 test "native forms require CSRF and redirect after logout" {
-    provide { WebTests } {
+    provide { FrameworkTests } {
         migrate()?
         web_schema()?
         let cookie = test_session("Form")?

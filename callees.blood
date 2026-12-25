@@ -324,13 +324,15 @@ priv struct TraversalTask {
     chain: Vec<str>,
 }
 
-priv fn is_enum_shorthand_ctor(call: CalleeSite) -> bool {
+// Compiler-synthesized `.clone()` and shorthand enum constructors (`.Some`, `.Ok`, `.Err`)
+// are currently emitted by `show --callees` as `kind: "unresolved"` with empty target/file.
+priv fn is_synthesized_builtin(call: CalleeSite) -> bool {
     call.kind == "unresolved" && call.target.is_empty() && call.file.is_empty() &&
-        (call.member == "Some" || call.member == "Ok" || call.member == "Err")
+        (call.member.is_empty() || call.member == "Some" || call.member == "Ok" || call.member == "Err")
 }
 
 priv fn is_uncertain_call(call: CalleeSite) -> bool {
-    is_uncertain_kind(call.kind) && !is_enum_shorthand_ctor(call)
+    is_uncertain_kind(call.kind) && !is_synthesized_builtin(call)
 }
 
 priv fn item_calls_target(item: CalleeItem, target: str) -> bool {

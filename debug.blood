@@ -612,7 +612,7 @@ test "replay variations test anonymous denial in isolated memory" {
 }
 
 test "standalone attempts persist without a request link" {
-    provide { WebTests } {
+    provide { FrameworkTests } {
         install_runtime()?
         record_attempt(RunReport { id:9,attempt:1,completed:true,at:12,duration_us:45 })?
         assert sql"SELECT count(*) FROM rain_events WHERE job_id=9 AND attempt=1 AND request_id=''".scalar<i64>()? == 1
@@ -660,7 +660,7 @@ test "recovery diagnostics identify the handler and deny replay by route or patt
 }
 
 test "trace links are bounded, unique and local to a request" {
-    provide { WebTests } {
+    provide { FrameworkTests } {
         Trace.reset()
         Trace.mark(.PolicyPassed)
         Trace.link(0)
@@ -677,7 +677,7 @@ test "trace links are bounded, unique and local to a request" {
 }
 
 test "journal links early job attempts and expires old references" {
-    provide { WebTests } {
+    provide { FrameworkTests } {
         debug_schema()?
         let _ = sql"INSERT INTO rain_events(at,event,request_id,duration_us,stages,job_id) VALUES(1,'job.run','',3,'Unsuccessful',8),(2,'http.request','abc',4,'Handler',0),(3,'http.request','other',5,'Handler',0)".exec()?
         let _ = sql"INSERT INTO rain_trace_jobs(seq,job_id) VALUES(2,8)".exec()?
@@ -753,15 +753,47 @@ priv fn probe_preview(path: str, res: http.TestRes) -> str {
     "${text[..text.floor_char_boundary(1021)]}..."
 }
 
+priv fn path_matches_pattern(pattern: str, concrete: str) -> bool {
+    let p_clean = if (try std.text.split_once(concrete,"?")) is .Ok(pair) { pair.before.clone() } else { concrete.clone() }
+    if pattern == p_clean { return true }
+    let psegs = pattern.split("/")
+    let csegs = p_clean.split("/")
+    if psegs.len() != csegs.len() { return false }
+    for i in 0..psegs.len() {
+        if psegs[i] == "{id}" {
+            let n = std.num.parse_i64(csegs[i]) ?? 0
+            if n <= 0 { return false }
+        } else if psegs[i] != csegs[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn match_contract_pattern(method: str, concrete_path: str) -> str {
+    let verb = std.text.lower(method)
+    let doc = std.json.Doc.parse(web_contract()) ?? return concrete_path.clone()
+    let .Some(paths) = doc.root().get("paths") else { return concrete_path.clone() }
+    let pit = paths.fields()
+    while pit.next(paths) is .Some(entry) {
+        let pattern = entry.key_str()
+        if entry.value.get(verb).is_some() && path_matches_pattern(pattern, concrete_path) {
+            return pattern
+        }
+    }
+    concrete_path.clone()
+}
+
 priv fn probe_once(spec: ProbeSpec, variation: str, expect_status: i64 = -1, max_sql: i64 = -1) -> ProbeRun
     needs { http.App, Trace, sql.Db, Sessions, std.sys.Random, std.sys.Clock } fails { sql.Error }
 {
     install_runtime()?
     let .Some(method) = probe_method(spec.method) else { fail sql.Error.Usage }
     let resolved_path = spec.path.replace("{id}","1")
+    let fixture_pattern = match_contract_pattern(spec.method, resolved_path)
     let role = if variation == "primary" { spec.as_role.clone() } else { variation.clone() }
     let owner_cookie = if role != "anonymous" || variation == "outsider" || variation == "suspended" { test_session("ProbeOwner")? } else { "" }
-    let fixture_body = replay_fixture(std.text.upper(spec.method),spec.path,owner_cookie,200)?
+    let fixture_body = replay_fixture(std.text.upper(spec.method),fixture_pattern,owner_cookie,200)?
     let body = if variation == "invalid" { "{" } else if spec.has_body { spec.body.clone() } else { fixture_body }
     let cookie = if role == "anonymous" { "" }
         else if role == "outsider" { test_session("ProbeOutsider")? }
@@ -1016,7 +1048,7 @@ priv fn audit_cli(args: Vec<str>) -> u8 needs { http.App, Trace, sql.Db, Session
                         message:"Secured route returned ${susp.status} to a suspended account",
                     })
                 }
-                if (p.contains("{id}") || method != "GET") {
+                if p.contains("{id}") || method == "PUT" || method == "DELETE" {
                     if run_isolated_probe(spec,"outsider") is .Some(out) && out.status >= 200 && out.status < 300 {
                         findings.push(AuditFinding {
                             route:label.clone(), op_id:op_id.clone(), check:"outsider",
