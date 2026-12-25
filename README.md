@@ -118,7 +118,7 @@ Read [Agent workflows](AGENT_WORKFLOWS.md) for paging, failure handling, coverag
 
 ## Migration limits
 
-Rain 0.0.1 supports forward-only table creation, scalar column additions, indexes and unique constraints via unique indexes. Added columns backfill with zero or an empty string. Define required references when creating a table. Review uniqueness against existing data first. No automatic down migrations, arbitrary SQL editing or schema introspection. Checksums verify migration history, not manual changes to live tables.
+Rain 0.0.2 supports forward-only table creation, scalar column additions, indexes and unique constraints via unique indexes. Added columns backfill with zero or an empty string. Define required references when creating a table. Review uniqueness against existing data first. No automatic down migrations, arbitrary SQL editing or schema introspection. Checksums verify migration history, not manual changes to live tables.
 
 ## Accounts, authorization and WebSockets
 

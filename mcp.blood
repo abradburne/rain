@@ -209,9 +209,7 @@ priv fn mcp_tool_result(id_raw: str, report: AgentReport) -> str {
 priv fn load_app_state() -> Option<(Vec<Model>, Vec<Model>)> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     if !std.sys.Fs.exists(FILE)? { return .None }
     let old = std.sys.Fs.read_text(FILE)?
-    if !old.starts_with("// rain 0.0.1 ") { return .None }
-    let header = std.text.split_once(old, "\n") ?? return .None
-    let history = std.json.decode<Vec<Model>>(header.before.replace("// rain 0.0.1 ", "")) ?? return .None
+    let history = parse_generated_history(old) ?? return .None
     let .Some(models) = project(history) else { return .None }
     .Some((models, history))
 }
@@ -331,7 +329,7 @@ priv fn mcp_handle_line(line: str) -> Option<str>
     }
     if method == "initialize" {
         let comp = compiler_summary_json(compiler_info())
-        return .Some(mcp_ok(id_raw, "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"rain\",\"version\":\"0.0.1\",\"compiler\":$comp}}"))
+        return .Some(mcp_ok(id_raw, "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"rain\",\"version\":\"$RAIN_VERSION\",\"compiler\":$comp}}"))
     }
     if method == "ping" {
         return .Some(mcp_ok(id_raw, "{}"))

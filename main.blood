@@ -162,15 +162,13 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
     }
     if (args[0] == "version" || args[0] == "--version") && args.len() == 1 {
         let comp = compiler_summary_json(compiler_info())
-        return emit("{\"schema_version\":1,\"ok\":true,\"version\":\"0.0.1\",\"compiler\":$comp}")?
+        return emit("{\"schema_version\":1,\"ok\":true,\"version\":\"$RAIN_VERSION\",\"compiler\":$comp}")?
     }
     if args[0] == "mcp" && args.len() == 1 { return mcp_serve()? }
     if args[0] == "new" && args.len() == 2 { return create(args[1])? }
     if !std.sys.Fs.exists(FILE)? { return reject("Run from a Rain app root. See rain help","not_in_app","rain help")? }
     let old = std.sys.Fs.read_text(FILE)?
-    if !old.starts_with("// rain 0.0.1 ") { return reject("Invalid Rain header","invalid_history","rain help models")? }
-    let header = std.text.split_once(old, "\n") ?? return reject("Invalid generated header","invalid_history","rain help models")?
-    let history = std.json.decode<Vec<Model>>(header.before.replace("// rain 0.0.1 ", "")) ?? return reject("Invalid model metadata","invalid_history","rain help models")?
+    let history = parse_generated_history(old) ?? return reject("Invalid Rain header or model metadata","invalid_history","rain help models")?
     let .Some(models) = project(history) else { return reject("Invalid migration history","invalid_history","rain help models")? }
     if args[0] == "verify" { return verify_app(args,history,models)? }
     if args[0] == "debug" && args.len() == 2 && args[1] == "--source" { std.sys.Stdio.write_out(DEBUG_TEXT)?; return 0 }
@@ -264,7 +262,7 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
             let jobs = r#"{"runtime":"rain_jobs.blood","registry":"jobs.blood","commands":["status","health","list","schedules","tick","run","worker","cancel","retry"],"lease_seconds":60,"clock":"unix seconds","dev":"rain dev","release":"rain build"}"#
             let links = std.text.join(render(models).relations, ",")
             let comp = compiler_summary_json(compiler_info())
-            return emit("{\"version\":\"0.0.1\",\"compiler\":$comp,\"database\":{\"default\":\"sqlite\",\"sqlite\":\"RAIN_DB\",\"checkpoint_pages\":{\"env\":\"RAIN_SQLITE_CHECKPOINT_PAGES\",\"min\":1,\"max\":65536,\"sqlite_only\":true},\"postgres\":\"RAIN_DATABASE_URL\"},\"operations\":[\"metrics\",\"ready\",\"deploy --check\",\"release\"],\"content\":$content,\"web\":$web,\"orm\":$data,\"jobs\":$jobs,\"models\":${std.json.encode(models)},\"relationships\":[$links],\"version_count\":${history.len()}}")? }
+            return emit("{\"version\":\"$RAIN_VERSION\",\"compiler\":$comp,\"database\":{\"default\":\"sqlite\",\"sqlite\":\"RAIN_DB\",\"checkpoint_pages\":{\"env\":\"RAIN_SQLITE_CHECKPOINT_PAGES\",\"min\":1,\"max\":65536,\"sqlite_only\":true},\"postgres\":\"RAIN_DATABASE_URL\"},\"operations\":[\"metrics\",\"ready\",\"deploy --check\",\"release\"],\"content\":$content,\"web\":$web,\"orm\":$data,\"jobs\":$jobs,\"models\":${std.json.encode(models)},\"relationships\":[$links],\"version_count\":${history.len()}}")? }
         if args[0] == "routes" {
             if enabled {
                 let spec = std.sys.Fs.read_text("web.json")?

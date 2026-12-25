@@ -245,6 +245,9 @@ test "new apps accept hyphenated directory names and reject reserved model names
         assert cli(["generate","model","Ticket","title:string"])? == 1
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert out.contains("reserved_model_name") && out.contains("Ticket")
+        assert parse_generated_history("// rain 0.0.1 []\nnamespace app\n").is_some()
+        assert parse_generated_history("// rain 0.0.2 []\nnamespace app\n").is_some()
+        assert parse_generated_history("// rain 9.9.9 []\nnamespace app\n").is_none()
     }
 }
 

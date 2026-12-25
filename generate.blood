@@ -107,15 +107,31 @@ priv fn render(models: Vec<Model>) -> Output {
     out
 }
 
+priv const RAIN_VERSION: str = "0.0.2"
+
+priv fn parse_generated_history(src: str) -> Option<Vec<Model>> {
+    let header = std.text.split_once(src, "\n") ?? return .None
+    let line = header.before.clone()
+    let payload = if line.starts_with("// rain 0.0.2 ") {
+        line[14..].clone()
+    } else if line.starts_with("// rain 0.0.1 ") {
+        line[14..].clone()
+    } else {
+        return .None
+    }
+    let decoded = std.json.decode<Vec<Model>>(payload) ?? return .None
+    .Some(move decoded)
+}
+
 priv fn openapi(out: Output) -> str {
     let paths = std.text.join(out.paths, ",")
-    "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"Rain\",\"version\":\"0.0.1\"},\"paths\":{$paths}}"
+    "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"Rain\",\"version\":\"$RAIN_VERSION\"},\"paths\":{$paths}}"
 }
 
 priv fn generate(history: Vec<Model>) -> str {
     let models = project(history) ?? return ""
     let out = render(models)
-    let code = "// rain 0.0.1 ${std.json.encode(history)}\nnamespace app\n\n"
+    let code = "// rain $RAIN_VERSION ${std.json.encode(history)}\nnamespace app\n\n"
     code.push("priv const MODEL_COUNT: u64 = ${history.len()}\n\n")
     code.push(migration_source(history))
     code.push("priv fn endpoints() -> Vec<http.Endpoint> {\n    [http.get_route(\"/\"), http.get_route(\"/openapi.json\"),\n${out.routes}    ]\n}\n\n")
