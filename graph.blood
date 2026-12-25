@@ -271,10 +271,11 @@ priv fn build_graph_with(models: Vec<Model>, history: Vec<Model>, evidence_opt: 
                         fix:GraphFix { effect:"source_edit", auto_safe:false, command:"Ensure ${shape.name} calls write_once() inside sql.tx_write and verify with duplicate replay" },
                     })
                 } else {
+                    let loc = if rev.dispatch_helpers.contains("app.handle_${shape.name}") { slice_filename(shape.name) } else { "web_app.blood" }
                     diagnostics.push(GraphDiagnostic {
                         code:"idempotency_without_write_once", severity:"error", target:shape.name.clone(),
                         message:"Route ${shape.name} declares x-rain-idempotency: true, but compiler call-graph found no call to app.write_once in its dispatch chain",
-                        fix:GraphFix { effect:"source_edit", auto_safe:false, command:"Wrap the ${shape.name} write transaction in write_once() in web_app.blood" },
+                        fix:GraphFix { effect:"source_edit", auto_safe:false, command:"Wrap the ${shape.name} write transaction in write_once() in $loc" },
                     })
                 }
             }

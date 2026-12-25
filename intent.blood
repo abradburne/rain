@@ -342,7 +342,7 @@ priv fn generate_slice_source(op: IntentOp, models: Vec<Model>) -> Option<str> {
     }
     out.push("priv fn allow_${op.id}($allow_user, _req: http.Request$id_param) -> bool needs { sql.Db } fails { sql.Error } {\n")
     out.push("    $allow_body\n}\n\n")
-    out.push("priv fn handle_${op.id}(_user: Principal, req: http.Request$id_param) -> http.Response needs { Authorized, Trace, sql.Db, Live, std.sys.Clock } fails { sql.Error } {\n")
+    out.push("priv fn handle_${op.id}(_user: Principal, req: http.Request$id_param) -> http.Response needs { Authorized, Cookies, Trace, sql.Db, Live, std.sys.Clock } fails { sql.Error } {\n")
     if op.collection && !op.res_model.is_empty() {
         out.push("    let q = ${op.res_model}Query {}\n")
         out.push("    q.collection(req, collection_op_${op.id}())?\n")
@@ -402,9 +402,16 @@ priv fn intent_command(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) 
                 "add_index" => "index",
                 _ => "unique",
             }
-            let target = if item.op == "add_model" { item.name.clone() } else { item.model.clone() }
+            let target = if item.op == "add_model" {
+                if !item.name.is_empty() { item.name.clone() } else { item.model.clone() }
+            } else {
+                if !item.model.is_empty() { item.model.clone() } else { item.name.clone() }
+            }
             if target.is_empty() || item.fields.is_empty() {
                 return reject("Intent ${item.op} requires target model name and non-empty fields","invalid_intent","rain help intent")?
+            }
+            if item.op == "add_model" && is_reserved_model_name(target) {
+                return reject("Model name '$target' is reserved by Rain's runtime. Choose a different model name (you can still use any public route path in web.json).","reserved_model_name","rain context models")?
             }
             let m = Model { op:gen_op, name:target.clone(), fields:item.fields.clone() }
             let encoded = std.json.encode(m)

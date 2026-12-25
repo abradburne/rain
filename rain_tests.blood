@@ -235,6 +235,19 @@ test "binary response preserves request body in generated client" {
     assert out.client.contains("renderPng: (body: { \"text\": string }) => send<Blob>('POST', paths.renderPng(), body, true)")
 }
 
+test "new apps accept hyphenated directory names and reject reserved model names explicitly" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
+        assert create("board-rain")? == 0
+        assert std.sys.Fs.read_text("board-rain/package.blood")?.contains("name: \"board_rain\"")
+        assert create("-bad")? == 1 && create("bad-")? == 1
+        std.sys.write_text(FILE,generate([]))?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert cli(["generate","model","Ticket","title:string"])? == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("reserved_model_name") && out.contains("Ticket")
+    }
+}
+
 test "upgrade refreshes drifted generated files while preserving migration history" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
         let models: Vec<Model> = [Model { name:"Milestone", fields:["title:string"] }]

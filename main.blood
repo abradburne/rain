@@ -11,10 +11,23 @@ priv fn reject(message: str, code: str = "invalid_request", next: str = "rain he
     write_agent(agent_error(code,message,next))?
 }
 
+priv fn valid_dir_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    let first = name.byte(0)
+    if !(std.text.is_ascii_alpha(first) || first == '_') { return false }
+    if name.ends_with("-") { return false }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '-') { return false }
+    }
+    true
+}
+
 priv fn create(name: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    if !valid_name(name) || std.sys.Fs.exists(name)? { return reject("Use a new app directory with a simple identifier","invalid_directory","rain help new")? }
+    if !valid_dir_name(name) || std.sys.Fs.exists(name)? { return reject("Use a new app directory name starting with a letter or underscore (letters, digits, '_' or '-')","invalid_directory","rain help new")? }
+    let pkg_name = name.replace("-", "_")
     std.sys.Fs.make_dir_all("$name/.agents/skills/rain")?
-    std.sys.write_text("$name/package.blood", MANIFEST_TEXT.replace("APPNAME", name))?
+    std.sys.write_text("$name/package.blood", MANIFEST_TEXT.replace("APPNAME", pkg_name))?
     std.sys.write_text("$name/main.blood", MAIN_TEXT)?
     std.sys.write_text("$name/rain_jobs.blood", JOBS_TEXT)?
     std.sys.write_text("$name/jobs.blood", WORKERS_TEXT)?
@@ -300,6 +313,9 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
     let info = std.json.encode(m)
     for existing in history {
         if std.json.encode(existing) == info { return emit(r#"{"schema_version":1,"ok":true,"changed":false}"#)? }
+    }
+    if m.op == "create" && is_reserved_model_name(args[2]) {
+        return reject("Model name '${args[2]}' is reserved by Rain's runtime. Choose a different model name (you can still use any public route path in web.json).","reserved_model_name","rain context models")?
     }
     let next = step_if_valid(history, m) ?? return reject("Invalid change. Check duplicate fields, existing models, parent names and _id suffixes. See rain help","invalid_change","rain context models")?
     history.push(move m)

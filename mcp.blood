@@ -59,9 +59,16 @@ priv fn try_intent_report(ops_json: str, run_test: bool, models: Vec<Model>, his
     for item in ops {
         if item.op == "add_model" || item.op == "add_fields" || item.op == "add_index" || item.op == "add_unique" {
             let gen_op = match item.op { "add_model" => "create", "add_fields" => "add", "add_index" => "index", _ => "unique" }
-            let target = if item.op == "add_model" { item.name.clone() } else { item.model.clone() }
+            let target = if item.op == "add_model" {
+                if !item.name.is_empty() { item.name.clone() } else { item.model.clone() }
+            } else {
+                if !item.model.is_empty() { item.model.clone() } else { item.name.clone() }
+            }
             if target.is_empty() || item.fields.is_empty() {
                 return agent_error("invalid_intent","Intent ${item.op} requires target model name and non-empty fields","rain help intent")
+            }
+            if item.op == "add_model" && is_reserved_model_name(target) {
+                return agent_error("reserved_model_name","Model name '$target' is reserved by Rain's runtime. Choose a different model name (you can still use any public route path in web.json).","rain context models")
             }
             let m = Model { op:gen_op, name:target.clone(), fields:item.fields.clone() }
             let encoded = std.json.encode(m)

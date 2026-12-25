@@ -2725,7 +2725,7 @@ priv fn web_allowed(user: Principal, req: http.Request) -> bool needs { sql.Db }
 
 priv fn web_subscribe(user: Principal, topic: i64) -> bool needs { sql.Db } fails { sql.Error } { topic == user.id }
 
-priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { Authorized, Trace, sql.Db, Live, std.sys.Clock } fails { sql.Error } {
+priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { Authorized, Cookies, Trace, sql.Db, Live, std.sys.Clock } fails { sql.Error } {
     if slice_action(user, req)? is .Some(res) { return res }
     // Match typed_route(req) to handle routes declared with x-rain-route in web.json.
     forbidden()
