@@ -183,7 +183,7 @@ priv fn insert_web_route(spec: str, op: IntentOp) -> Option<str> {
 }
 
 priv fn intent_command(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -> u8
-    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed }
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed }
 {
     if args.len() < 3 || (args[1] != "plan" && args[1] != "apply") {
         return reject("Expected rain intent plan '<JSON>' or rain intent apply '<JSON>' [--expect-rev REV]","intent_usage","rain help intent")?

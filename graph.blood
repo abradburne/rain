@@ -22,7 +22,15 @@ priv struct GraphRoute {
     client_args: str,
     client_result: str,
     mounted: bool,
-    handled: bool,
+    auth_evidence: str,
+    dispatch_evidence: str,
+    auth_helpers: Vec<str> = [],
+    dispatch_helpers: Vec<str> = [],
+    models: Vec<str> = [],
+    views: Vec<str> = [],
+    primitives: Vec<str> = [],
+    chains: Vec<Vec<str>> = [],
+    unresolved: Vec<str> = [],
 }
 
 @derive(std.Json)
@@ -53,10 +61,12 @@ priv struct GraphDiagnostic {
 priv struct SemanticSnapshot {
     rev: str,
     mode: str,
+    evidence_status: str,
     models: Vec<GraphModel>,
     routes: Vec<GraphRoute>,
     views: Vec<GraphView>,
     jobs: Vec<str>,
+    symbol_hashes: Vec<SymbolHash>,
     diagnostics: Vec<GraphDiagnostic>,
 }
 
@@ -100,7 +110,29 @@ priv fn route_flags(spec: str, path: str, method: str) -> Vec<str> {
     flags
 }
 
+priv fn find_route_ev(routes: Vec<RouteEvidence>, op_id: str) -> RouteEvidence {
+    for r in routes { if r.op_id == op_id { return r.clone() } }
+    RouteEvidence { op_id:op_id.clone(), auth_status:"unavailable", dispatch_status:"unavailable" }
+}
+
 priv fn build_graph(models: Vec<Model>, history: Vec<Model>) -> Option<SemanticSnapshot>
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed }
+{
+    let has_spec = std.sys.Fs.exists("web.json")?
+    let has_web = std.sys.Fs.exists("rain_web.blood")?
+    if has_spec != has_web { return .None }
+    if !has_web { return build_graph_with(models,history,.None)? }
+    let spec = std.sys.Fs.read_text("web.json")?
+    let .Some(bound) = bindings(spec,true,true) else { return .None }
+    let op_ids: Vec<str> = []
+    for s in bound.shapes {
+        if !builtin_web_path(s.path) { op_ids.push(s.name.clone()) }
+    }
+    let ev = collect_compiler_evidence(op_ids,models)?
+    build_graph_with(models,history,.Some(move ev))?
+}
+
+priv fn build_graph_with(models: Vec<Model>, history: Vec<Model>, evidence_opt: Option<CompilerEvidence>) -> Option<SemanticSnapshot>
     needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed }
 {
     let has_spec = std.sys.Fs.exists("web.json")?
@@ -110,8 +142,16 @@ priv fn build_graph(models: Vec<Model>, history: Vec<Model>) -> Option<SemanticS
     let mode = if web { "web" } else { "crud" }
     let spec = if web { std.sys.Fs.read_text("web.json")? } else { openapi(render(models)) }
     let .Some(bound) = bindings(spec,web,true) else { return .None }
-    let web_app = read_optional("web_app.blood")?
     let jobs_src = read_optional("jobs.blood")?
+
+    let ev = match evidence_opt {
+        .Some(e) => e,
+        .None => CompilerEvidence {
+            status: if web { "unavailable" } else { "crud_only" },
+            error_code: if web { "compiler_evidence_unavailable" } else { "" },
+            error_message: if web { "Compiler evidence was not collected." } else { "" },
+        },
+    }
 
     let gmodels: Vec<GraphModel> = []
     for i in 0..models.len() {
@@ -148,20 +188,43 @@ priv fn build_graph(models: Vec<Model>, history: Vec<Model>) -> Option<SemanticS
     let groutes: Vec<GraphRoute> = []
     let diagnostics: Vec<GraphDiagnostic> = []
     let has_idempotency = false
+
+    if web && ev.status == "unavailable" {
+        let cmd = if ev.error_code == "missing_lock" { "blood pkg lock" } else { "blood --json show --callees app.web_allowed app.web_action" }
+        diagnostics.push(GraphDiagnostic {
+            code:"compiler_evidence_unavailable", severity:"error", target:"compiler",
+            message:ev.error_message.clone(),
+            fix:GraphFix { effect:"dependency_lock", auto_safe:false, command:cmd },
+        })
+    }
+
     for i in 0..bound.shapes.len() {
         let shape = bound.shapes[i].clone()
         let flags = route_flags(spec,shape.path,shape.method)
         let is_builtin = builtin_web_path(shape.path)
         let mounted = !web || is_builtin || flags.contains("x-rain-route")
         let op_variant = "Op_${shape.name}"
-        let handled = !web || is_builtin || web_app.contains(op_variant)
         if flags.contains("x-rain-idempotency") { has_idempotency = true }
+
+        let rev = if !web || is_builtin {
+            RouteEvidence { op_id:shape.name.clone(), auth_status:"builtin", dispatch_status:"builtin" }
+        } else if ev.status == "unavailable" {
+            RouteEvidence { op_id:shape.name.clone(), auth_status:"unavailable", dispatch_status:"unavailable" }
+        } else {
+            find_route_ev(ev.routes, shape.name)
+        }
+
         let rid = "R${i+1}"
         groutes.push(GraphRoute {
             id:rid.clone(), op_id:shape.name.clone(), method:std.text.upper(shape.method),
             path:shape.path.clone(), flags:flags.clone(), client_args:shape.arguments.clone(),
-            client_result:shape.result.clone(), mounted, handled,
+            client_result:shape.result.clone(), mounted,
+            auth_evidence:rev.auth_status.clone(), dispatch_evidence:rev.dispatch_status.clone(),
+            auth_helpers:rev.auth_helpers.clone(), dispatch_helpers:rev.dispatch_helpers.clone(),
+            models:rev.models.clone(), views:rev.views.clone(), primitives:rev.primitives.clone(),
+            chains:rev.chains.clone(), unresolved:rev.unresolved.clone(),
         })
+
         if web && !mounted {
             diagnostics.push(GraphDiagnostic {
                 code:"unmounted_route", severity:"error", target:shape.name.clone(),
@@ -169,25 +232,68 @@ priv fn build_graph(models: Vec<Model>, history: Vec<Model>) -> Option<SemanticS
                 fix:GraphFix { effect:"source_edit", auto_safe:false, command:"Add \"x-rain-route\": true to ${shape.name} in web.json then run rain views" },
             })
         }
-        if web && mounted && !is_builtin && !handled {
-            diagnostics.push(GraphDiagnostic {
-                code:"unhandled_route", severity:"warning", target:shape.name.clone(),
-                message:"Mounted route ${shape.name} has no $op_variant handler in web_app.blood",
-                fix:GraphFix { effect:"security_policy", auto_safe:false, command:"Authorize and dispatch .$op_variant in web_app.blood" },
-            })
+        if web && mounted && !is_builtin && ev.status != "unavailable" {
+            if rev.dispatch_status == "missing" {
+                diagnostics.push(GraphDiagnostic {
+                    code:"unhandled_route", severity:"error", target:shape.name.clone(),
+                    message:"Mounted route ${shape.name} has no .$op_variant arm in app.web_action",
+                    fix:GraphFix { effect:"security_policy", auto_safe:false, command:"Handle .$op_variant in match typed_route(req) inside app.web_action" },
+                })
+            } else if rev.dispatch_status == "incomplete" || rev.dispatch_status == "guarded_arm" {
+                diagnostics.push(GraphDiagnostic {
+                    code:"incomplete_dispatch", severity:"warning", target:shape.name.clone(),
+                    message:"Dispatch analysis for ${shape.name} is incomplete (${rev.dispatch_status}); match directly on typed_route(req) for full compiler evidence",
+                    fix:GraphFix { effect:"source_edit", auto_safe:false, command:"Review .$op_variant dispatch in app.web_action" },
+                })
+            }
+            if rev.auth_status == "missing" {
+                diagnostics.push(GraphDiagnostic {
+                    code:"missing_authorization", severity:"warning", target:shape.name.clone(),
+                    message:"Mounted route ${shape.name} has no explicit .$op_variant arm in app.web_allowed",
+                    fix:GraphFix { effect:"security_policy", auto_safe:false, command:"Add explicit .$op_variant authorization in app.web_allowed" },
+                })
+            } else if rev.auth_status == "incomplete" || rev.auth_status == "guarded_arm" {
+                diagnostics.push(GraphDiagnostic {
+                    code:"incomplete_authorization", severity:"warning", target:shape.name.clone(),
+                    message:"Authorization analysis for ${shape.name} is incomplete (${rev.auth_status})",
+                    fix:GraphFix { effect:"security_policy", auto_safe:false, command:"Review .$op_variant authorization in app.web_allowed" },
+                })
+            }
+            if flags.contains("x-rain-idempotency") && !rev.primitives.contains("write_once") {
+                if rev.incomplete || rev.dispatch_status == "incomplete" || rev.dispatch_status == "guarded_arm" {
+                    diagnostics.push(GraphDiagnostic {
+                        code:"idempotency_incomplete", severity:"warning", target:shape.name.clone(),
+                        message:"Route ${shape.name} declares x-rain-idempotency: true, but call-graph evidence is incomplete; cannot confirm write_once",
+                        fix:GraphFix { effect:"source_edit", auto_safe:false, command:"Ensure ${shape.name} calls write_once() inside sql.tx_write and verify with duplicate replay" },
+                    })
+                } else {
+                    diagnostics.push(GraphDiagnostic {
+                        code:"idempotency_without_write_once", severity:"error", target:shape.name.clone(),
+                        message:"Route ${shape.name} declares x-rain-idempotency: true, but compiler call-graph found no call to app.write_once in its dispatch chain",
+                        fix:GraphFix { effect:"source_edit", auto_safe:false, command:"Wrap the ${shape.name} write transaction in write_once() in web_app.blood" },
+                    })
+                }
+            }
+            if flags.contains("x-rain-window") && !rev.primitives.contains("page_window") && !rev.incomplete && rev.dispatch_status == "explicit_arm" {
+                diagnostics.push(GraphDiagnostic {
+                    code:"window_without_page_window", severity:"warning", target:shape.name.clone(),
+                    message:"Route ${shape.name} declares x-rain-window: true, but compiler call-graph found no call to app.page_window in its dispatch chain",
+                    fix:GraphFix { effect:"source_edit", auto_safe:false, command:"Parse the cursor parameter with page_window(req) in ${shape.name}" },
+                })
+            }
         }
     }
-    if web && has_idempotency && !web_app.contains("write_once(") {
+
+    if web && has_idempotency && ev.status != "unavailable" && !ev.jobs_prune_writes {
+        let code = if ev.jobs_incomplete { "prune_writes_incomplete" } else { "idempotency_without_prune_writes" }
+        let msg = if ev.jobs_incomplete {
+            "web.json declares x-rain-idempotency: true, and job call-graph analysis is incomplete; cannot confirm prune_writes()"
+        } else {
+            "web.json declares x-rain-idempotency: true, but compiler call-graph found no call to app.prune_writes in app.perform_job"
+        }
         diagnostics.push(GraphDiagnostic {
-            code:"idempotency_without_write_once", severity:"error", target:"web_app.blood",
-            message:"web.json declares x-rain-idempotency: true, but web_app.blood does not call write_once()",
-            fix:GraphFix { effect:"source_edit", auto_safe:false, command:"Wrap the idempotent POST transaction in write_once() in web_app.blood" },
-        })
-    }
-    if web && has_idempotency && !jobs_src.contains("prune_writes(") {
-        diagnostics.push(GraphDiagnostic {
-            code:"idempotency_without_prune_writes", severity:"warning", target:"jobs.blood",
-            message:"web.json declares x-rain-idempotency: true, but jobs.blood does not schedule prune_writes()",
+            code, severity:"warning", target:"jobs.blood",
+            message:msg,
             fix:GraphFix { effect:"source_edit", auto_safe:false, command:"Schedule a maintenance worker calling prune_writes(now) in jobs.blood" },
         })
     }
@@ -213,11 +319,17 @@ priv fn build_graph(models: Vec<Model>, history: Vec<Model>) -> Option<SemanticS
 
     let jobs = extract_jobs(jobs_src)
     let raw = std.json.encode(SemanticSnapshot {
-        rev:"", mode:mode.clone(), models:gmodels.clone(), routes:groutes.clone(),
-        views:gviews.clone(), jobs:jobs.clone(), diagnostics:diagnostics.clone(),
+        rev:"", mode:mode.clone(), evidence_status:ev.status.clone(),
+        models:gmodels.clone(), routes:groutes.clone(),
+        views:gviews.clone(), jobs:jobs.clone(),
+        symbol_hashes:ev.symbol_hashes.clone(), diagnostics:diagnostics.clone(),
     })
     let rev = std.enc.hex_32(std.crypto.sha256(raw))[0..12].clone()
-    .Some(SemanticSnapshot { rev, mode, models:gmodels, routes:groutes, views:gviews, jobs, diagnostics })
+    .Some(SemanticSnapshot {
+        rev, mode, evidence_status:ev.status,
+        models:gmodels, routes:groutes, views:gviews, jobs,
+        symbol_hashes:ev.symbol_hashes, diagnostics,
+    })
 }
 
 priv fn save_snapshot(snap: SemanticSnapshot) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -285,8 +397,27 @@ priv fn diff_snapshots(before: SemanticSnapshot, after: SemanticSnapshot) -> Age
         if !present { view_changes.push("-${old.id} ${old.file}") }
     }
 
+    let helper_changes: Vec<str> = []
+    for h in after.symbol_hashes {
+        let found = false
+        let same = false
+        for old in before.symbol_hashes {
+            if old.name == h.name {
+                found = true
+                if old.hash == h.hash { same = true }
+            }
+        }
+        if !found { helper_changes.push("+${h.name}") }
+        else if !same { helper_changes.push("~${h.name}") }
+    }
+    for old in before.symbol_hashes {
+        let present = false
+        for h in after.symbol_hashes { if h.name == old.name { present = true } }
+        if !present { helper_changes.push("-${old.name}") }
+    }
+
     let changed = before.rev != after.rev
-    let data = "\"from\":${std.json.encode(before.rev)},\"to\":${std.json.encode(after.rev)},\"changed\":$changed,\"models\":${std.json.encode(model_changes)},\"routes\":${std.json.encode(route_changes)},\"views\":${std.json.encode(view_changes)},\"diagnostics\":${std.json.encode(after.diagnostics)}"
+    let data = "\"from\":${std.json.encode(before.rev)},\"to\":${std.json.encode(after.rev)},\"changed\":$changed,\"evidence_status\":${std.json.encode(after.evidence_status)},\"models\":${std.json.encode(model_changes)},\"routes\":${std.json.encode(route_changes)},\"views\":${std.json.encode(view_changes)},\"helpers\":${std.json.encode(helper_changes)},\"diagnostics\":${std.json.encode(after.diagnostics)}"
     context_reply("diff",data,"rain graph")
 }
 
@@ -304,6 +435,10 @@ priv fn graph_impact(snap: SemanticSnapshot, target: str, action: str) -> AgentR
         for u in model.unique { if u.contains(field) { affected_indexes.push("unique(${std.text.join(u,",")})") } }
         for idx in model.indexes { if idx.contains(field) { affected_indexes.push("index(${std.text.join(idx,",")})") } }
     }
+    let affected_routes: Vec<str> = []
+    for r in snap.routes {
+        if r.models.contains(model.name) { affected_routes.push("${r.id}:${r.op_id}") }
+    }
     let files_to_scan: Vec<str> = ["web_app.blood","models.blood","jobs.blood","main.blood"]
     let needle = if field.is_empty() { model.name.clone() } else { field.clone() }
     let code_refs: Vec<str> = []
@@ -317,7 +452,7 @@ priv fn graph_impact(snap: SemanticSnapshot, target: str, action: str) -> AgentR
         if src.contains(needle) { view_refs.push(v.file.clone()) }
     }
     let blocked = !blocking_fks.is_empty()
-    let data = "\"target\":${std.json.encode(model.name)},\"id\":${std.json.encode(model.id)},\"action\":${std.json.encode(action)},\"blocked\":$blocked,\"blocking_fks\":${std.json.encode(blocking_fks)},\"affected_indexes\":${std.json.encode(affected_indexes)},\"code_refs\":${std.json.encode(code_refs)},\"view_refs\":${std.json.encode(view_refs)}"
+    let data = "\"target\":${std.json.encode(model.name)},\"id\":${std.json.encode(model.id)},\"action\":${std.json.encode(action)},\"evidence_status\":${std.json.encode(snap.evidence_status)},\"blocked\":$blocked,\"blocking_fks\":${std.json.encode(blocking_fks)},\"affected_indexes\":${std.json.encode(affected_indexes)},\"affected_routes\":${std.json.encode(affected_routes)},\"code_refs\":${std.json.encode(code_refs)},\"view_refs\":${std.json.encode(view_refs)}"
     context_reply("impact",data,"rain graph")
 }
 
@@ -327,9 +462,15 @@ priv fn find_graph_model(models: Vec<GraphModel>, key: str) -> Option<GraphModel
 }
 
 priv fn graph_command(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -> AgentReport
-    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed }
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed }
 {
     let .Some(snap) = build_graph(models,history)? else { return bad_contract() }
+    graph_reply(args,snap)?
+}
+
+priv fn graph_reply(args: Vec<str>, snap: SemanticSnapshot) -> AgentReport
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed }
+{
     if args.len() == 1 {
         let m_refs: Vec<str> = []
         for m in snap.models { m_refs.push("${m.id}:${m.name}") }
@@ -337,7 +478,7 @@ priv fn graph_command(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -
         for r in snap.routes { r_refs.push("${r.id}:${r.method} ${r.path} (${r.op_id})") }
         let v_refs: Vec<str> = []
         for v in snap.views { v_refs.push("${v.id}:${v.file}") }
-        let data = "\"rev\":${std.json.encode(snap.rev)},\"mode\":${std.json.encode(snap.mode)},\"models\":${std.json.encode(m_refs)},\"routes\":${std.json.encode(r_refs)},\"views\":${std.json.encode(v_refs)},\"jobs\":${std.json.encode(snap.jobs)},\"diagnostics\":${std.json.encode(snap.diagnostics)}"
+        let data = "\"rev\":${std.json.encode(snap.rev)},\"mode\":${std.json.encode(snap.mode)},\"evidence_status\":${std.json.encode(snap.evidence_status)},\"models\":${std.json.encode(m_refs)},\"routes\":${std.json.encode(r_refs)},\"views\":${std.json.encode(v_refs)},\"jobs\":${std.json.encode(snap.jobs)},\"diagnostics\":${std.json.encode(snap.diagnostics)}"
         return context_reply("graph",data,"rain inspect")
     }
     if args.len() == 2 && args[1] == "--check" {
@@ -347,7 +488,7 @@ priv fn graph_command(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -
         let status = if ok { 0u8 } else { 1u8 }
         return AgentReport {
             status,
-            body:"{\"schema_version\":1,\"ok\":$ok,\"kind\":\"graph_check\",\"rev\":${std.json.encode(snap.rev)},\"error_count\":$errors,\"diagnostics\":${std.json.encode(snap.diagnostics)}}",
+            body:"{\"schema_version\":1,\"ok\":$ok,\"kind\":\"graph_check\",\"rev\":${std.json.encode(snap.rev)},\"evidence_status\":${std.json.encode(snap.evidence_status)},\"error_count\":$errors,\"diagnostics\":${std.json.encode(snap.diagnostics)}}",
         }
     }
     if args.len() == 3 && args[2] == "--impact" {
@@ -359,37 +500,32 @@ priv fn graph_command(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -
     if args.len() == 2 {
         let target = args[1].clone()
         if find_graph_model(snap.models,target) is .Some(m) {
-            let web_app = read_optional("web_app.blood")?
             let models_src = read_optional("models.blood")?
             let has_validation = models_src.contains("For${m.name}")
             let related_routes: Vec<str> = []
             for r in snap.routes {
-                if r.path.contains(m.table) || r.op_id.contains(m.name) || r.op_id.contains(m.table) {
+                if r.models.contains(m.name) {
                     related_routes.push("${r.id}:${r.op_id}")
                 }
             }
-            let data = "\"rev\":${std.json.encode(snap.rev)},\"node\":${std.json.encode(m)},\"custom_validation\":$has_validation,\"web_app_referenced\":${web_app.contains(m.name) || web_app.contains(m.table)},\"related_routes\":${std.json.encode(related_routes)}"
+            let data = "\"rev\":${std.json.encode(snap.rev)},\"evidence_status\":${std.json.encode(snap.evidence_status)},\"node\":${std.json.encode(m)},\"custom_validation\":$has_validation,\"related_routes\":${std.json.encode(related_routes)}"
             return context_reply("graph_model",data,"rain context model ${m.name}")
         }
         for r in snap.routes {
             if r.op_id == target || r.id == target {
-                let web_app = read_optional("web_app.blood")?
-                let uses: Vec<str> = []
-                for helper in ["write_once(","live_change(","record_activity(","matching_ids(","attach(","image_variant(","render_page(","refresh_fragment("] {
-                    if web_app.contains(helper) { uses.push(helper[0..helper.len()-1].clone()) }
-                }
                 let route_diags: Vec<GraphDiagnostic> = []
                 for d in snap.diagnostics { if d.target == r.op_id { route_diags.push(d.clone()) } }
-                let data = "\"rev\":${std.json.encode(snap.rev)},\"node\":${std.json.encode(r)},\"web_app_helpers\":${std.json.encode(uses)},\"diagnostics\":${std.json.encode(route_diags)}"
+                let data = "\"rev\":${std.json.encode(snap.rev)},\"evidence_status\":${std.json.encode(snap.evidence_status)},\"node\":${std.json.encode(r)},\"diagnostics\":${std.json.encode(route_diags)}"
                 return context_reply("graph_route",data,"rain context route ${r.op_id}")
             }
         }
         for v in snap.views {
             if v.name == target || v.file == target || v.id == target {
-                let web_app = read_optional("web_app.blood")?
                 let callers: Vec<str> = []
-                if web_app.contains("view_${v.name}(") || web_app.contains("append_view_${v.name}(") { callers.push("web_app.blood") }
-                let data = "\"rev\":${std.json.encode(snap.rev)},\"node\":${std.json.encode(v)},\"callers\":${std.json.encode(callers)}"
+                for r in snap.routes {
+                    if r.views.contains(v.name) { callers.push("${r.id}:${r.op_id}") }
+                }
+                let data = "\"rev\":${std.json.encode(snap.rev)},\"evidence_status\":${std.json.encode(snap.evidence_status)},\"node\":${std.json.encode(v)},\"called_by_routes\":${std.json.encode(callers)}"
                 return context_reply("graph_view",data,"rain context views")
             }
         }

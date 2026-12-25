@@ -25,7 +25,7 @@ priv fn context_reply(kind: str, data: str, fallback: str) -> AgentReport {
 }
 
 priv fn context_usage() -> AgentReport {
-    agent_error("context_usage","Expected context [--snapshot|--since REV|find TEXT [OFFSET]|models [OFFSET]|model NAME|routes [OFFSET]|route OPERATION_ID|views [OFFSET]]","rain context")
+    agent_error("context_usage","Expected context [--snapshot|--since REV|find TEXT [OFFSET]|models [OFFSET]|model NAME|routes [OFFSET]|route OPERATION_ID|collection OPERATION_ID|views [OFFSET]]","rain context")
 }
 
 priv fn bad_contract() -> AgentReport {
@@ -141,7 +141,7 @@ priv fn route_context(spec: str, shape: ClientShape, item: RouteItem, web: bool)
     let sends: Vec<str> = []
     if responses.get(shape.status) is .Some(response) && response.get("content") is .Some(content) { sends = field_names(content) }
     let flags: Vec<str> = []
-    for key in ["x-rain-route","x-rain-window","x-rain-transfer","x-rain-part","x-rain-idempotency"] {
+    for key in ["x-rain-route","x-rain-collection","x-rain-window","x-rain-transfer","x-rain-part","x-rain-idempotency"] {
         if op.get(key) is .Some(flag) && (flag.as_bool() ?? false) { flags.push(key.clone()) }
     }
     let source = if web { "web.json" } else { "rain_generated.blood" }
@@ -164,7 +164,7 @@ priv fn public_context(spec: str, web: bool, args: Vec<str>, models: Vec<Model>,
         let names: Vec<str> = []
         for model in models { if names.len() == CONTEXT_PAGE { break }; names.push(model.name.clone()) }
         let truncated = models.len() > CONTEXT_PAGE
-        let data = "\"mode\":\"$mode\",\"version_count\":$versions,\"model_count\":${models.len()},\"models\":${std.json.encode(names)},\"models_truncated\":$truncated,\"operation_count\":${bound.count},\"edit\":${std.json.encode(edit)},\"lookups\":[\"rain context find TEXT\",\"rain context models\",\"rain context model NAME\",\"rain context routes\",\"rain context route OPERATION_ID\",\"rain context views\"],\"checks\":[\"rain verify\",\"rain test --brief\"]"
+        let data = "\"mode\":\"$mode\",\"version_count\":$versions,\"model_count\":${models.len()},\"models\":${std.json.encode(names)},\"models_truncated\":$truncated,\"operation_count\":${bound.count},\"edit\":${std.json.encode(edit)},\"lookups\":[\"rain context find TEXT\",\"rain context models\",\"rain context model NAME\",\"rain context routes\",\"rain context route OPERATION_ID\",\"rain context collection OPERATION_ID\",\"rain context views\"],\"checks\":[\"rain verify\",\"rain test --brief\"]"
         return context_reply("overview",data,"rain inspect")
     }
     let items: Vec<str> = []
@@ -177,8 +177,18 @@ priv fn public_context(spec: str, web: bool, args: Vec<str>, models: Vec<Model>,
     }
     for shape in bound.shapes {
         if search && !std.text.lower("${shape.method} ${shape.path} ${shape.name}").contains(term) { continue }
-        if args[1] == "route" && shape.name != args[2] { continue }
+        if (args[1] == "route" || args[1] == "collection") && shape.name != args[2] { continue }
         let item = RouteItem { id:shape.name.clone(), method:std.text.upper(shape.method), path:shape.path.clone() }
+        if args[1] == "collection" {
+            let doc = std.json.Doc.parse(spec) ?? return bad_contract()
+            let root = doc.root()
+            let .Some(paths) = root.get("paths") else { return bad_contract() }
+            let .Some(path) = paths.get(shape.path) else { return bad_contract() }
+            let .Some(op) = path.get(shape.method) else { return bad_contract() }
+            let .Some(binding) = collection_binding(root,op) else { return agent_error("not_collection","Operation has no collection contract","rain context routes") }
+            let data = "\"route\":${std.json.encode(item)},\"args\":${std.json.encode(binding.args)},\"sort\":\"${binding.default_sort}\",\"size\":25,\"max\":100,\"one_of\":[\"before\",\"after\",\"page\"],\"counts\":\"page only\",\"links\":[\"meta.previous\",\"meta.next\"]"
+            return context_reply("collection",data,"rain context route ${shape.name}")
+        }
         if args[1] == "route" { return route_context(spec,shape,item,web) }
         items.push(std.json.encode(item))
     }
@@ -186,7 +196,7 @@ priv fn public_context(spec: str, web: bool, args: Vec<str>, models: Vec<Model>,
     agent_error("unknown_operation","Choose an exact, case-sensitive public operationId.","rain context routes")
 }
 
-priv fn context(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -> AgentReport needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+priv fn context(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -> AgentReport needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
     let contract = std.sys.Fs.exists("web.json")?
     let runtime = std.sys.Fs.exists("rain_web.blood")?
     let web = contract || runtime
@@ -233,7 +243,7 @@ priv fn context(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -> Agen
         }
         if args[1] == "find" {
             if args.len() < 3 || args.len() > 4 || args[2].len() > 128 || args[2].trim().is_empty() { return context_usage() }
-        } else if !(args[1] == "routes" && args.len() <= 3) && !(args[1] == "route" && args.len() == 3) { return context_usage() }
+        } else if !(args[1] == "routes" && args.len() <= 3) && !((args[1] == "route" || args[1] == "collection") && args.len() == 3) { return context_usage() }
     }
     if contract != runtime { return agent_error("incomplete_web","The web runtime and web.json must both be present.","rain runtime --check") }
     let spec = if web { std.sys.Fs.read_text("web.json")? } else { openapi(render(models)) }

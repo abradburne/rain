@@ -1,59 +1,230 @@
 namespace rain
 
-test "semantic graph builds stable IDs, detects policy diagnostics and analyzes impact" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
-        let history: Vec<Model> = [
-            Model { name:"Team", fields:["name:string"] },
-            Model { name:"Task", fields:["team_id:Team","body:string"] },
-            Model { op:"index", name:"Task", fields:["team_id","id"] },
-        ]
+priv fn make_typed_call(expr: u64) -> CalleeSite {
+    CalleeSite { expr, arm:0, kind:"direct", target:"app.typed_route", file:"rain_views.blood", member:"" }
+}
+
+priv fn make_arm(id: u64, parent: u64, match_expr: u64, scrutinee: u64, variants: Vec<str>, guarded: bool = false) -> CalleeArm {
+    CalleeArm { id, parent, match_expr, scrutinee, guarded, variants:variants.clone() }
+}
+
+priv fn make_call(expr: u64, arm: u64, kind: str, target: str, file: str) -> CalleeSite {
+    CalleeSite { expr, arm, kind:kind.clone(), target:target.clone(), file:file.clone(), member:"" }
+}
+
+test "two idempotent routes isolate write_once per arm and swap cleanly" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        let history: Vec<Model> = [Model { name:"Post", fields:["title:string"] }]
         let models = project(history) ?? []
-        let spec = r#"{"paths":{"/tasks":{"get":{"operationId":"listTasks","responses":{"200":{"content":{"application/json":{"schema":{"type":"array","items":{"type":"string"}}}}}}},"post":{"operationId":"createTask","x-rain-route":true,"x-rain-idempotency":true,"parameters":[{"name":"Idempotency-Key","in":"header","required":false,"schema":{"type":"string","pattern":"^[A-Za-z0-9_-]{16,128}$"}}],"requestBody":{"content":{"application/json":{"schema":{"type":"string"}}}},"responses":{"201":{},"400":{},"409":{}}}}}}"#
+        let spec = r#"{"paths":{"/a":{"post":{"operationId":"postA","x-rain-route":true,"x-rain-idempotency":true,"parameters":[{"name":"Idempotency-Key","in":"header","required":false,"schema":{"type":"string","pattern":"^[A-Za-z0-9_-]{16,128}$"}}],"requestBody":{"content":{"application/json":{"schema":{"type":"string"}}}},"responses":{"201":{},"400":{},"409":{}}}},"/b":{"post":{"operationId":"postB","x-rain-route":true,"x-rain-idempotency":true,"parameters":[{"name":"Idempotency-Key","in":"header","required":false,"schema":{"type":"string","pattern":"^[A-Za-z0-9_-]{16,128}$"}}],"requestBody":{"content":{"application/json":{"schema":{"type":"string"}}}},"responses":{"201":{},"400":{},"409":{}}}}}}"#
         std.sys.write_text("web.json",spec)?
         std.sys.write_text("rain_web.blood",WEB_RUNTIME_TEXT)?
-        std.sys.write_text("web_app.blood","namespace app\npriv fn web_action() { /* no handler */ }\n")?
+        // Misleading comments in web_app.blood must have zero effect.
+        std.sys.write_text("web_app.blood","// write_once( Op_postB\n")?
         std.sys.write_text("jobs.blood","namespace app\n")?
 
-        let overview = graph_command(["graph"],models,history)?
-        assert overview.status == 0
-        assert overview.body.contains("M1:Team") && overview.body.contains("M2:Task")
-        assert overview.body.contains("unmounted_route")
-        assert overview.body.contains("unhandled_route")
-        assert overview.body.contains("idempotency_without_write_once")
-        assert overview.body.contains("idempotency_without_prune_writes")
+        let allowed = CalleeItem {
+            name:"app.web_allowed", file:"web_app.blood", hash:"h_allow",
+            arms:[
+                make_arm(1,0,10,1,["Some","Op_postA"]),
+                make_arm(2,0,10,1,["Some","Op_postB"]),
+            ],
+            calls:[make_typed_call(1)],
+        }
+        let action_a_has_wo = CalleeItem {
+            name:"app.web_action", file:"web_app.blood", hash:"h_act1",
+            arms:[
+                make_arm(1,0,20,2,["Some","Op_postA"]),
+                make_arm(2,0,20,2,["Some","Op_postB"]),
+            ],
+            calls:[
+                make_typed_call(2),
+                make_call(30,1,"direct","app.helper_a","web_app.blood"),
+                make_call(31,2,"direct","app.save_posts","rain_generated.blood"),
+            ],
+        }
+        let jobs = CalleeItem {
+            name:"app.perform_job", file:"jobs.blood", hash:"h_job",
+            arms:[], calls:[make_call(40,0,"direct","app.prune_writes","rain_web.blood")],
+        }
+        let sched = CalleeItem { name:"app.schedules", file:"jobs.blood", hash:"h_sched", arms:[], calls:[] }
+        let helpers: Map<str, CalleeItem> = Map.new()
+        helpers.insert("app.helper_a", CalleeItem {
+            name:"app.helper_a", file:"web_app.blood", hash:"h_ha",
+            arms:[], calls:[make_call(50,0,"direct","app.write_once","rain_web.blood")],
+        })
 
-        let check = graph_command(["graph","--check"],models,history)?
-        assert check.status == 1 && check.body.contains("\"error_count\":2")
+        let ev1 = assemble_evidence([allowed.clone(), action_a_has_wo, jobs.clone(), sched.clone()], ["postA","postB"], models, false, helpers)
+        let .Some(snap1) = build_graph_with(models, history, .Some(ev1))? else { assert false; return }
+        let check1 = graph_reply(["graph","--check"], snap1)?
+        assert check1.status == 1
+        assert check1.body.contains("\"target\":\"postB\"") && check1.body.contains("idempotency_without_write_once")
+        assert !check1.body.contains("\"target\":\"postA\"")
 
-        let impact = graph_command(["graph","Team","--impact"],models,history)?
-        assert impact.status == 0 && impact.body.contains("\"blocked\":true") && impact.body.contains("Task.team_id")
-
-        let field_impact = graph_command(["graph","Task","--impact","remove:team_id"],models,history)?
-        assert field_impact.status == 0 && field_impact.body.contains("index(team_id,id)")
+        // Swap implementations: now postB calls helper_a and postA does not.
+        let action_b_has_wo = CalleeItem {
+            name:"app.web_action", file:"web_app.blood", hash:"h_act2",
+            arms:[
+                make_arm(1,0,20,2,["Some","Op_postA"]),
+                make_arm(2,0,20,2,["Some","Op_postB"]),
+            ],
+            calls:[
+                make_typed_call(2),
+                make_call(30,1,"direct","app.save_posts","rain_generated.blood"),
+                make_call(31,2,"direct","app.helper_a","web_app.blood"),
+            ],
+        }
+        let ev2 = assemble_evidence([allowed, action_b_has_wo, jobs, sched], ["postA","postB"], models, false, helpers)
+        let .Some(snap2) = build_graph_with(models, history, .Some(ev2))? else { assert false; return }
+        let check2 = graph_reply(["graph","--check"], snap2)?
+        assert check2.status == 1
+        assert check2.body.contains("\"target\":\"postA\"") && check2.body.contains("idempotency_without_write_once")
+        assert !check2.body.contains("\"target\":\"postB\"")
     }
 }
 
-test "incremental context snapshot and --since diff report semantic changes" {
+test "multi-hop helpers, recursion, nested arms, literal auth, and unrelated matches" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        let history: Vec<Model> = [Model { name:"Comment", fields:["body:string"] }]
+        let models = project(history) ?? []
+        let spec = r#"{"paths":{"/comments":{"post":{"operationId":"createComment","x-rain-route":true,"x-rain-idempotency":true,"parameters":[{"name":"Idempotency-Key","in":"header","required":false,"schema":{"type":"string","pattern":"^[A-Za-z0-9_-]{16,128}$"}}],"requestBody":{"content":{"application/json":{"schema":{"type":"string"}}}},"responses":{"201":{},"400":{},"409":{}}}},"/comments/{id}":{"get":{"operationId":"getComment","x-rain-route":true,"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{}}}}}}"#
+        std.sys.write_text("web.json",spec)?
+        std.sys.write_text("rain_web.blood",WEB_RUNTIME_TEXT)?
+
+        // Auth: createComment has literal arm (no calls), getComment calls auth helper.
+        // Also an unrelated match (scrutinee 99 != typed_route 1) has Op_createComment.
+        let allowed = CalleeItem {
+            name:"app.web_allowed", file:"web_app.blood", hash:"h_allow",
+            arms:[
+                make_arm(1,0,10,1,["Some","Op_createComment"]),
+                make_arm(2,0,10,1,["Some","Op_getComment"]),
+            ],
+            calls:[
+                make_typed_call(1),
+                make_call(12,2,"direct","app.can_read_comment","web_app.blood"),
+            ],
+        }
+        // Dispatch: createComment has nested match arm (id=3, parent=1) calling 3-hop helper -> write_once.
+        // getComment calls mutually recursive helpers rec_a <-> rec_b.
+        // Unrelated match (scrutinee 999) calls live_change — must NOT attach to either route!
+        let action = CalleeItem {
+            name:"app.web_action", file:"web_app.blood", hash:"h_act",
+            arms:[
+                make_arm(1,0,20,2,["Some","Op_createComment"]),
+                make_arm(3,1,21,22,["Ok"]),
+                make_arm(2,0,20,2,["Some","Op_getComment"]),
+                make_arm(4,0,998,999,["OtherVariant"]),
+            ],
+            calls:[
+                make_typed_call(2),
+                make_call(30,3,"direct","app.h1","web_app.blood"),
+                make_call(31,2,"direct","app.rec_a","web_app.blood"),
+                make_call(32,4,"direct","app.live_change","rain_web.blood"),
+            ],
+        }
+        let jobs = CalleeItem { name:"app.perform_job", file:"jobs.blood", hash:"h_job", arms:[], calls:[make_call(40,0,"direct","app.prune_writes","rain_web.blood")] }
+        let sched = CalleeItem { name:"app.schedules", file:"jobs.blood", hash:"h_sched", arms:[], calls:[] }
+
+        let helpers: Map<str, CalleeItem> = Map.new()
+        helpers.insert("app.can_read_comment", CalleeItem { name:"app.can_read_comment", file:"web_app.blood", hash:"h_cr", arms:[], calls:[make_call(60,0,"direct","app.find_comments","rain_generated.blood")] })
+        helpers.insert("app.h1", CalleeItem { name:"app.h1", file:"web_app.blood", hash:"h_1", arms:[], calls:[make_call(61,0,"direct","app.h2","web_app.blood")] })
+        helpers.insert("app.h2", CalleeItem { name:"app.h2", file:"web_app.blood", hash:"h_2", arms:[], calls:[make_call(62,0,"direct","app.h3","web_app.blood")] })
+        helpers.insert("app.h3", CalleeItem { name:"app.h3", file:"web_app.blood", hash:"h_3", arms:[], calls:[make_call(63,0,"direct","app.write_once","rain_web.blood"), make_call(64,0,"direct","app.save_comments","rain_generated.blood")] })
+        helpers.insert("app.rec_a", CalleeItem { name:"app.rec_a", file:"web_app.blood", hash:"h_ra", arms:[], calls:[make_call(65,0,"direct","app.rec_b","web_app.blood"), make_call(66,0,"direct","app.view_comment","rain_views.blood")] })
+        helpers.insert("app.rec_b", CalleeItem { name:"app.rec_b", file:"web_app.blood", hash:"h_rb", arms:[], calls:[make_call(67,0,"direct","app.rec_a","web_app.blood")] })
+
+        let ev = assemble_evidence([allowed.clone(), action.clone(), jobs.clone(), sched.clone()], ["createComment","getComment"], models, false, helpers)
+        let .Some(snap) = build_graph_with(models, history, .Some(ev))? else { assert false; return }
+
+        // Determinism: repeating produces identical rev and JSON.
+        let ev_repeat = assemble_evidence([allowed.clone(), action.clone(), jobs.clone(), sched.clone()], ["createComment","getComment"], models, false, helpers)
+        let .Some(snap_repeat) = build_graph_with(models, history, .Some(ev_repeat))? else { assert false; return }
+        assert snap.rev == snap_repeat.rev
+
+        let check = graph_reply(["graph","--check"], snap)?
+        assert check.status == 0 && check.body.contains("\"error_count\":0")
+
+        let create_rep = graph_reply(["graph","createComment"], snap)?
+        assert create_rep.body.contains("\"auth_evidence\":\"explicit_literal\"")
+        assert create_rep.body.contains("\"dispatch_evidence\":\"explicit_arm\"")
+        assert create_rep.body.contains("write_once")
+        assert create_rep.body.contains("app.h1") && create_rep.body.contains("app.h2") && create_rep.body.contains("app.h3")
+        assert !create_rep.body.contains("live_change")
+        assert !create_rep.body.contains("can_read_comment")
+
+        let get_rep = graph_reply(["graph","getComment"], snap)?
+        assert get_rep.body.contains("\"auth_evidence\":\"explicit_arm\"")
+        assert get_rep.body.contains("app.can_read_comment")
+        assert get_rep.body.contains("app.rec_a") && get_rep.body.contains("app.rec_b")
+        assert get_rep.body.contains("\"views\":[\"comment\"]")
+        assert !get_rep.body.contains("write_once")
+
+        // Changing a helper hash without modifying web.json or schema must change snapshot rev and diff!
+        helpers.insert("app.h3", CalleeItem { name:"app.h3", file:"web_app.blood", hash:"h_3_changed", arms:[], calls:[make_call(63,0,"direct","app.write_once","rain_web.blood")] })
+        let ev_changed = assemble_evidence([allowed, action, jobs, sched], ["createComment","getComment"], models, false, helpers)
+        let .Some(snap_changed) = build_graph_with(models, history, .Some(ev_changed))? else { assert false; return }
+        assert snap.rev != snap_changed.rev
+        let diff = diff_snapshots(snap, snap_changed)
+        assert diff.body.contains("\"changed\":true") && diff.body.contains("~app.h3")
+    }
+}
+
+test "compiler failures, malformed JSON, and unresolved calls never silently pass" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        // Malformed JSON / wrong schema_version / ok:false / missing item rejected by parse_callees_batch.
+        assert parse_callees_batch("not json", ["app.web_allowed"]).is_none()
+        assert parse_callees_batch(r#"{"schema_version":2,"ok":true,"items":[]}"#, []).is_none()
+        assert parse_callees_batch(r#"{"schema_version":1,"ok":false,"items":[]}"#, []).is_none()
+        assert parse_callees_batch(r#"{"schema_version":1,"ok":true,"items":[]}"#, ["app.web_allowed"]).is_none()
+
+        let history: Vec<Model> = [Model { name:"Team", fields:["name:string"] }]
+        let models = project(history) ?? []
+        let spec = r#"{"paths":{"/teams":{"post":{"operationId":"createTeam","x-rain-route":true,"x-rain-idempotency":true,"parameters":[{"name":"Idempotency-Key","in":"header","required":false,"schema":{"type":"string","pattern":"^[A-Za-z0-9_-]{16,128}$"}}],"requestBody":{"content":{"application/json":{"schema":{"type":"string"}}}},"responses":{"201":{},"400":{},"409":{}}}}}}"#
+        std.sys.write_text("web.json",spec)?
+        std.sys.write_text("rain_web.blood",WEB_RUNTIME_TEXT)?
+
+        // Unavailable compiler evidence must fail graph --check (never silently pass).
+        let .Some(unavail) = build_graph_with(models, history, .None)? else { assert false; return }
+        let unavail_check = graph_reply(["graph","--check"], unavail)?
+        assert unavail_check.status == 1 && unavail_check.body.contains("compiler_evidence_unavailable")
+
+        // Unresolved / indirect call inside route arm marks evidence incomplete instead of clean pass.
+        let allowed = CalleeItem { name:"app.web_allowed", file:"web_app.blood", hash:"h1", arms:[make_arm(1,0,10,1,["Some","Op_createTeam"])], calls:[make_typed_call(1)] }
+        let action = CalleeItem { name:"app.web_action", file:"web_app.blood", hash:"h2", arms:[make_arm(1,0,20,2,["Some","Op_createTeam"])], calls:[make_typed_call(2), make_call(30,1,"indirect","","web_app.blood")] }
+        let jobs = CalleeItem { name:"app.perform_job", file:"jobs.blood", hash:"h3", arms:[], calls:[] }
+        let sched = CalleeItem { name:"app.schedules", file:"jobs.blood", hash:"h4", arms:[], calls:[] }
+        let empty: Map<str, CalleeItem> = Map.new()
+        let ev = assemble_evidence([allowed, action, jobs, sched], ["createTeam"], models, false, empty)
+        let .Some(inc_snap) = build_graph_with(models, history, .Some(ev))? else { assert false; return }
+        assert inc_snap.evidence_status == "incomplete"
+        let inc_check = graph_reply(["graph","--check"], inc_snap)?
+        assert inc_check.body.contains("idempotency_incomplete")
+    }
+}
+
+test "CRUD-only apps work with zero compiler overhead and incremental context diffs" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
         let h1: Vec<Model> = [Model { name:"Team", fields:["name:string"] }]
         let m1 = project(h1) ?? []
         std.sys.write_text(FILE,generate(h1))?
-        let snap1 = context(["context","--snapshot"],m1,h1)?
-        assert snap1.status == 0 && snap1.body.contains("\"saved\":true")
-        let doc = std.json.Doc.parse(snap1.body)?
-        let rev1 = property(doc.root(),"rev")
-        assert rev1.len() == 12
+        let .Some(snap1) = build_graph_with(m1, h1, .None)? else { assert false; return }
+        assert snap1.evidence_status == "crud_only"
+        let overview = graph_reply(["graph"], snap1)?
+        assert overview.status == 0 && overview.body.contains("M1:Team")
 
         let h2: Vec<Model> = [
             Model { name:"Team", fields:["name:string"] },
             Model { name:"Task", fields:["team_id:Team","title:string"] },
+            Model { op:"index", name:"Task", fields:["team_id","id"] },
         ]
         let m2 = project(h2) ?? []
-        std.sys.write_text(FILE,generate(h2))?
-        let diff = context(["context","--since",rev1],m2,h2)?
-        assert diff.status == 0
-        assert diff.body.contains("\"changed\":true")
-        assert diff.body.contains("+M2 Task")
-        assert diff.body.contains("+R")
+        let .Some(snap2) = build_graph_with(m2, h2, .None)? else { assert false; return }
+        let diff = diff_snapshots(snap1, snap2)
+        assert diff.status == 0 && diff.body.contains("\"changed\":true") && diff.body.contains("+M2 Task")
+
+        let impact = graph_reply(["graph","Team","--impact"], snap2)?
+        assert impact.status == 0 && impact.body.contains("\"blocked\":true") && impact.body.contains("Task.team_id")
+        let field_impact = graph_reply(["graph","Task","--impact","remove:team_id"], snap2)?
+        assert field_impact.status == 0 && field_impact.body.contains("index(team_id,id)")
     }
 }

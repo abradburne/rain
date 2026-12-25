@@ -1,7 +1,7 @@
 namespace rain
 
 test "compact CRUD inventory, exact lookup and relationship projections" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
         let history: Vec<Model> = [
             Model { name:"Author", fields:["name:string"] },
             Model { name:"Post", fields:["author_id:Author","title:string"] },
@@ -25,7 +25,7 @@ test "compact CRUD inventory, exact lookup and relationship projections" {
 }
 
 test "web inventory is contract only, even when the model inventory disagrees" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
         let models: Vec<Model> = [Model { name:"Private",fields:["secret:string"] }]
         let spec = r#"{"security":[{"session":[]}],"paths":{"/about":{"get":{"operationId":"about","responses":{"200":{"description":"secret example"}}}},"/login":{"post":{"security":[],"operationId":"login","responses":{"204":{}}}}}}"#
         std.sys.write_text("web.json",spec)?
@@ -77,7 +77,7 @@ test "focused command help and compact errors work outside an app" {
 }
 
 test "find searches models, method, public path and ID while preserving case for the selector" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
         let models: Vec<Model> = [Model { name:"Post",fields:["title:string"] }]
         let spec = r#"{"paths":{"/send":{"post":{"operationId":"createPost","responses":{"201":{}}}}}}"#
         std.sys.write_text("web.json",spec)?

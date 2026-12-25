@@ -38,14 +38,51 @@ Use singular PascalCase names. Table and collection names lowercase the model an
 
 | Request | Result |
 | --- | --- |
-| GET /tasks | First 100 tasks by id |
+| GET /tasks | Collection of tasks in ID order |
 | POST /tasks | Create a task |
 | GET, PUT, DELETE /tasks/1 | Read, fully replace or delete |
-| GET /projects/1/tasks | Latest 100 tasks in project 1, newest first |
+| GET /projects/1/tasks | Tasks scoped to project 1, use sort=-id for newest first |
 | GET /tasks/1/relationships/creator_id | The user who created task 1 |
 | GET /openapi.json | Same document as `rain routes` |
 
 `rain inspect` lists exact paths and typed functions including `tasks_by_project_id` and `parent_tasks_creator_id`. Call them from any Blood function with `needs { sql.Db }`. The second reference to the same parent gets a `/by_FIELD` suffix on its collection path.
+
+## Collections
+
+Start with `rain context collection listTask`. It shows the public sort values, filter types, size limits and links without loading the entire API. For an existing app run `rain upgrade --dry-run`, review the change from bare arrays to `{ items, meta }`, then run `rain upgrade` and regenerate the client. The plain CRUD list and has-many endpoints use this envelope. The low-level `list_*` and relationship convenience functions still return at most 100 records. Use the query API for paging.
+
+```sh
+curl 'http://127.0.0.1:3000/projects/1/tasks?size=20&sort=-id&contains_body=ship'
+curl 'http://127.0.0.1:3000/tasks?eq_creator_id=1&gt_id=10&page=2&size=10'
+```
+
+- Start without a page number for keyset pagination. Follow `meta.next` or `meta.previous` on the same path, replacing its query. Empty strings mark boundaries. Each query reads at most one extra **result** row and skips the count. A continuation also resolves its numeric anchor inside the filtered scope. These IDs are public positions, never credentials. Removed or inaccessible anchors give HTTP 400 with `stale_cursor`. Restart at the first page. Changing a sort value while paging can move a row.
+- Use `page=1` through `1000000` for numbered pages with an exact filtered count, offset and `meta.pages`. Counts and rows are separate statements. Cursor mode returns page 0 and -1 for total and pages. Size defaults to 25 and accepts 1–100.
+- Use `sort=name` or `sort=-name` for ascending or descending order. ID breaks ties in the same direction. Index the scope, sort column and ID for frequent queries. Combine `eq_FIELD`, numeric `gt_FIELD` and `lt_FIELD`, and text `contains_FIELD` with AND. Contains escapes LIKE wildcards and uses database lowercasing. It can scan rows and Unicode case handling differs by engine.
+- Unknown keys, empty values, duplicates, malformed encoding and mixed page/before/after return 400. Reset pagination when changing filters. Keep values within 256 UTF-8 bytes and queries within 4096 bytes including encoding.
+
+### Web collections
+
+See [Ember's GET /users](https://github.com/abradburne/ember-rain/blob/main/web.json). Put `"x-rain-collection": true` on a GET operation. Copy its five paging and sort parameters, set the sort enum and default, and list only permitted filters and response fields. Keep types aligned with your model. Run `rain views` to generate the policy and typed client. Check access on every request, then scope the query **before** paging. The JSON helper serializes whole model rows. For sensitive columns project the items yourself with `collect`.
+
+```blood
+let users = UserQuery {}
+let account = user.id
+users.filter(sql"id <> $account")
+return users.collection(req,collection_op_list_users())?
+```
+
+For HTML, call `users.collect(raw_query,collection_op_list_users())?`, handle `.Err(code)` with a 400, then render `pagination(page.meta)` into a trusted slot. Query links work without JavaScript. For dialogs, `Rain.pagination(nav, meta, load)` updates Previous and Next buttons and calls load with the query suffix.
+
+```ts
+const result = await api.list_users({ sort: "name", contains_name: "Ada", size: 12 })
+if (result.meta.next) {
+  const next = await api.list_users({
+    sort: "name", contains_name: "Ada", size: 12,
+    after: result.items[result.items.length - 1].id
+  })
+}
+```
 
 ## Agent workflow
 
@@ -216,7 +253,7 @@ For a JSON resource offering an optional HTML representation use `wants_fragment
 
 ### Typed routing and clients
 
-The public web.json contract drives `rain views`. Each HTTP operation gets a `WebRoute` variant named Op_ followed by its operationId. Use `typed_route(req)` in web_allowed and web_action. It returns None for undocumented operations and invalid path IDs. For example, an operationId of readThrough at PUT /rooms/{id}/read produces `.Op_readThrough(id)` with an i64. Put `"x-rain-route": true` on every custom operation in web.json to mount it on the web router (internal model CRUD endpoints are not mounted automatically in web apps; only `/`, `/openapi.json`, `/auth/*`, `/live/{topic}` and `x-rain-route: true` routes are mounted). Declaring a route grants no access. Run `rain graph --check` to catch unmounted or unhandled routes.
+The public web.json contract drives `rain views`. Each HTTP operation gets a `WebRoute` variant named Op_ followed by its operationId. Use `match typed_route(req)` in `web_allowed` and `web_action` (it returns None for undocumented operations and invalid path IDs). For example, an operationId of readThrough at PUT /rooms/{id}/read produces `.Op_readThrough(id)` with an i64. Put `"x-rain-route": true` on every custom operation in web.json to mount it on the web router (internal model CRUD endpoints are not mounted automatically in web apps; only `/`, `/openapi.json`, `/auth/*`, `/live/{topic}` and `x-rain-route: true` routes are mounted). Declaring a route grants no access. Run `rain graph --check` to verify per-route compiler-backed dispatch, authorization, and `write_once` evidence.
 
 ```sh
 rain views

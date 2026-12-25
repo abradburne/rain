@@ -91,6 +91,7 @@ priv fn parameters_ok(path: str, operation: std.json.DocNode, group: std.json.Do
             if !list.is_array() { return false }
             for i in 0..list.len() {
                 let .Some(param) = list.at(i) else { return false }
+                if property(param,"in") == "query" && operation.get("x-rain-collection").is_some() { continue }
                 if property(param,"in") == "query" && property(param,"name") == "cursor" && operation.get("x-rain-window") is .Some(window) && (window.as_bool() ?? false) { continue }
                 if property(param,"in") == "header" && property(param,"name") == "X-CSRF-Token" { continue }
                 if property(param,"in") == "header" && property(param,"name") == "Idempotency-Key" {
@@ -130,12 +131,14 @@ priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings
     let cases = ""
     let registrations = ""
     let writes = ""
+    let collections = ""
     let windows = false
     let sockets = false
     let links = ""
     let calls = ""
     let it = paths.fields()
     let seen_paths: Vec<str> = []
+    let seen_verbs: Vec<str> = []
     while it.next(paths) is .Some(entry) {
         let path = entry.key_str()
         if seen_paths.contains(path) { return .None }
@@ -144,7 +147,7 @@ priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings
         if !socket && !route_path(path) { return .None }
         if !entry.value.is_object() { return .None }
         let operations = entry.value.fields()
-        let seen_verbs: Vec<str> = []
+        seen_verbs.clear()
         while operations.next(entry.value) is .Some(pair) {
             let verb = pair.key_str()
             if seen_verbs.contains(verb) { return .None }
@@ -178,6 +181,14 @@ priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings
             if has_id { args.push("id: number") }
             let url = path.replace("{id}","' + identifier(id, 1) + '")
             let suffix_query = ""
+            if op.get("x-rain-collection").is_some() {
+                if verb != "get" { return .None }
+                let .Some(binding) = collection_binding(root,op) else { return .None }
+                args.push("query?: ${binding.args} & PageDirection")
+                param = if has_id { "id, query" } else { "query" }
+                suffix_query = " + collectionQuery(query)"
+                collections.push("\npub fn collection_op_$name() -> Collection { ${binding.policy} }\n")
+            }
             if op.get("x-rain-window") is .Some(flag) && (flag.as_bool() ?? false) {
                 if !web || verb != "get" { return .None }
                 windows = true
@@ -244,7 +255,7 @@ priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings
             }
         }
     }
-    let server = ""
+    let server = if web { collections.clone() } else { "" }
     if !variants.is_empty() {
         server.push("\n@derive(Copy, Eq)\npriv enum WebRoute {\n$variants}\n\npriv fn typed_route(req: http.Request) -> Option<WebRoute> {\n    let path = req.route_pattern() ?? return .None\n$cases    .None\n}\n")
     }
@@ -263,6 +274,7 @@ priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings
     let key_header = if writes.is_empty() { "" } else { KEY_HEADER }
     let client = CLIENT_TEXT.replace("%CSRF%",csrf).replace("%KEY_ARG%",key_arg).replace("%KEY_HEADER%",key_header)
     if !writes.is_empty() { client.push(WRITE_CLIENT) }
+    if !collections.is_empty() { client.push(COLLECTION_CLIENT) }
     if windows { client.push(WINDOW_CLIENT) }
     if sockets { client.push(LIVE_CLIENT) }
     if uploads { client.push(UPLOAD_CLIENT) }

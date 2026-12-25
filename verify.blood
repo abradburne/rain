@@ -22,6 +22,7 @@ priv fn verification_steps(paths: Vec<str>, web: bool, deployed: bool, client: b
     if web && (full || contract) { checks.push("views+client") }
     if !web && (contract || (full && client)) { checks.push("client") }
     if web && (deployment || (full && deployed)) { checks.push("deploy") }
+    if web && (full || contract) { checks.push("graph") }
     if code || full { checks.push("test"); checks.push("check") }
     checks
 }
@@ -52,6 +53,9 @@ priv fn verify_app(args: Vec<str>, history: Vec<Model>, models: Vec<Model>) -> u
             if write_client(routes.client,true,true,routes.count)? != 0 { return 1 }
         } else if check == "deploy" {
             if deploy(true,true)? != 0 { return 1 }
+        } else if check == "graph" {
+            let report = graph_command(["graph","--check"],models,history)?
+            if report.status != 0 { return write_agent(report)? }
         } else if check == "test" || check == "check" {
             if !std.sys.Fs.exists("package.lock")? { return reject("Missing package.lock. Run blood pkg lock","missing_lock","blood pkg lock")? }
             if check == "test" {
@@ -76,10 +80,10 @@ priv fn verify_app(args: Vec<str>, history: Vec<Model>, models: Vec<Model>) -> u
 }
 
 test "verification narrows only known paths and deduplicates checks" {
-    assert verification_steps([],true,true,true) == ["runtime","views+client","deploy","test","check"]
+    assert verification_steps([],true,true,true) == ["runtime","views+client","deploy","graph","test","check"]
     assert verification_steps(["deploy/app.env.example"],true,true,true) == ["runtime","deploy"]
     assert verification_steps(["rain_client.ts"],false,false,true) == ["runtime","client"]
-    assert verification_steps(["views/chat.rain","views/post.rain"],true,true,true) == ["runtime","views+client","test","check"]
+    assert verification_steps(["views/chat.rain","views/post.rain"],true,true,true) == ["runtime","views+client","graph","test","check"]
     assert verification_steps(["deploy/../main.blood"],true,true,true) == verification_steps([],true,true,true)
     assert verification_steps(["rain_client.ts","web.json"],true,true,true) == verification_steps([],true,true,true)
 }
