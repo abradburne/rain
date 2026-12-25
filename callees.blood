@@ -2,9 +2,12 @@ namespace rain
 
 // Compiler-backed call-graph adapter using `blood --json show --callees SYM...`.
 // Never falls back to whole-file substring search on compiler failure.
+// Caches assembled evidence in `.blood/rain-callees-cache.json` keyed by a
+// content digest of the Blood version, package.lock, web.json, and all *.blood files.
 
 priv const MAX_HELPER_DEPTH: u64 = 8
 priv const MAX_HELPER_NODES: u64 = 64
+priv const CALLEES_CACHE_PATH: str = ".blood/rain-callees-cache.json"
 
 @derive(std.Json)
 priv struct CalleeArm {
@@ -64,6 +67,7 @@ priv struct RouteEvidence {
     incomplete: bool = false,
 }
 
+@derive(std.Json)
 priv struct CompilerEvidence {
     status: str = "unavailable",
     error_code: str = "",
@@ -73,10 +77,19 @@ priv struct CompilerEvidence {
     jobs_prune_writes: bool = false,
     jobs_prune_chain: Vec<str> = [],
     jobs_incomplete: bool = false,
+    web_page_models: Vec<str> = [],
+    web_page_views: Vec<str> = [],
+    web_subscribe_models: Vec<str> = [],
+    jobs_models: Vec<str> = [],
     routes: Vec<RouteEvidence> = [],
     symbol_hashes: Vec<SymbolHash> = [],
-    all_model_refs: Vec<(str, str)> = [],
-    all_view_refs: Vec<(str, str)> = [],
+}
+
+@derive(std.Json)
+priv struct CalleeCache {
+    schema_version: u64 = 1,
+    workspace_digest: str,
+    evidence: CompilerEvidence,
 }
 
 priv fn parse_callees_batch(raw: str, expected: Vec<str>) -> Option<Vec<CalleeItem>> {
@@ -100,6 +113,59 @@ priv fn invoke_callees(symbols: Vec<str>) -> Option<Vec<CalleeItem>> needs { std
     parse_callees_batch(out.stdout, symbols)
 }
 
+priv fn blood_version_banner() -> Option<str> needs { std.sys.Process } {
+    let command = std.sys.argv_command(["blood","-V"])
+    command.stdout = .Capture
+    command.stderr = .Capture
+    let out = std.sys.Process.run_status(command) ?? return .None
+    if !(out.status is .Code { code: 0 }) { return .None }
+    let banner = out.stdout.trim().clone()
+    if banner.is_empty() { return .None }
+    .Some(move banner)
+}
+
+// Hash compiler version, package.lock, web.json, and every *.blood file in the project root.
+// Any edit to a transitive helper invalidates the cache deterministically.
+priv fn workspace_digest(compiler_banner: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<str> = []
+    let entries = match try std.sys.Fs.list(".") {
+        .Ok(v) => v,
+        .Err(_) => match try std.sys.Fs.list("") { .Ok(v) => v, .Err(_) => [] },
+    }
+    for entry in entries {
+        if entry.name.ends_with(".blood") || entry.name == "web.json" || entry.name == "package.lock" {
+            if !files.contains(entry.name) { files.push(entry.name.clone()) }
+        }
+    }
+    if files.is_empty() {
+        for known in ["web.json","package.lock","main.blood","web_app.blood","models.blood","jobs.blood","debug.blood","storage.blood","rain_generated.blood","rain_web.blood","rain_views.blood","rain_jobs.blood","rain_storage.blood","rain_content.blood","rain_debug.blood"] {
+            if std.sys.Fs.exists(known)? { files.push(known.clone()) }
+        }
+    }
+    files.sort()
+    let manifest = "rain-callees-v2\n$compiler_banner\n"
+    for name in files {
+        if (try digest(name)) is .Ok(h) {
+            manifest.push("$name:$h\n")
+        }
+    }
+    std.enc.hex_32(std.crypto.sha256(manifest))
+}
+
+priv fn load_callees_cache(expected_digest: str) -> Option<CompilerEvidence> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(CALLEES_CACHE_PATH)? { return .None }
+    let raw = std.sys.Fs.read_text(CALLEES_CACHE_PATH)?
+    let cached = std.json.decode<CalleeCache>(raw) ?? return .None
+    if cached.schema_version != 1 || cached.workspace_digest != expected_digest { return .None }
+    .Some(cached.evidence)
+}
+
+priv fn save_callees_cache(digest_hex: str, evidence: CompilerEvidence) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(".blood")?
+    let payload = std.json.encode(CalleeCache { schema_version:1, workspace_digest:digest_hex.clone(), evidence:evidence.clone() })
+    std.sys.Fs.write_atomic(CALLEES_CACHE_PATH, std.bytes.of_str(payload))?
+}
+
 priv fn is_framework_file(file: str) -> bool {
     file == "rain_web.blood" || file == "rain_generated.blood" || file == "rain_views.blood" ||
         file == "rain_jobs.blood" || file == "rain_content.blood" || file == "rain_storage.blood" ||
@@ -111,8 +177,14 @@ priv fn is_app_helper(call: CalleeSite) -> bool {
 }
 
 priv fn framework_primitive(call: CalleeSite) -> str {
+    if call.kind == "dot" && call.file == "rain_generated.blood" && call.target.ends_with("Query.collection") {
+        return "collection"
+    }
     if call.kind != "direct" { return "" }
     let t = call.target.clone()
+    if call.file == "rain_generated.blood" && t.starts_with("app.collection_") {
+        return "collection"
+    }
     if call.file == "rain_web.blood" {
         for p in ["write_once","write_response","live_change","record_activity","record_activity_batch","read_through","set_preference","forget_activity","can_manage","account_set","render_page","refresh_fragment","fragment_response","page_window","prune_writes","still_authorized"] {
             if t == "app.$p" { return p.clone() }
@@ -137,12 +209,21 @@ priv fn framework_primitive(call: CalleeSite) -> str {
 }
 
 priv fn model_from_call(call: CalleeSite, models: Vec<Model>) -> str {
-    if call.kind != "direct" || call.file != "rain_generated.blood" || !call.target.starts_with("app.") { return "" }
+    if call.file != "rain_generated.blood" || !call.target.starts_with("app.") { return "" }
     let fname = call.target[4..].clone()
+    if call.kind == "dot" {
+        for m in models {
+            if fname.starts_with("${m.name}Query.") || fname.starts_with("Draft${m.name}.") {
+                return m.name.clone()
+            }
+        }
+        return ""
+    }
+    if call.kind != "direct" { return "" }
     for m in models {
         let tbl = table_for(m.name)
         if fname == "list_$tbl" || fname == "find_$tbl" || fname == "save_$tbl" || fname == "delete_$tbl" ||
-            fname == "insert_all_$tbl" || fname.starts_with("preload_${tbl}_") ||
+            fname == "insert_all_$tbl" || fname == "collection_$tbl" || fname.starts_with("preload_${tbl}_") ||
             fname.starts_with("${tbl}_by_") || fname.starts_with("parent_${tbl}_") {
             return m.name.clone()
         }
@@ -171,6 +252,7 @@ priv struct ArmBinding {
 priv struct EntryAnalysis {
     bindings: Vec<ArmBinding>,
     arm_parents: Map<u64, u64>,
+    duplicate_ops: Vec<str>,
     incomplete: bool,
 }
 
@@ -187,6 +269,8 @@ priv fn analyze_entry_arms(item: CalleeItem, op_ids: Vec<str>) -> EntryAnalysis 
     for arm in item.arms { parents.insert(arm.id, arm.parent) }
 
     let bindings: Vec<ArmBinding> = []
+    let seen_ops: Vec<str> = []
+    let duplicate_ops: Vec<str> = []
     let incomplete = false
     for arm in item.arms {
         let matched: Vec<str> = []
@@ -200,6 +284,10 @@ priv fn analyze_entry_arms(item: CalleeItem, op_ids: Vec<str>) -> EntryAnalysis 
         }
         if typed_exprs.contains(arm.scrutinee) {
             if !matched.is_empty() {
+                for op in matched {
+                    if seen_ops.contains(op) { push_unique(mut duplicate_ops, op) }
+                    else { seen_ops.push(op.clone()) }
+                }
                 bindings.push(ArmBinding { arm_id:arm.id, ops:matched, guarded:arm.guarded })
             }
         } else if has_typed_route && !matched.is_empty() {
@@ -217,7 +305,7 @@ priv fn analyze_entry_arms(item: CalleeItem, op_ids: Vec<str>) -> EntryAnalysis 
             }
         }
     }
-    EntryAnalysis { bindings, arm_parents:parents, incomplete }
+    EntryAnalysis { bindings, arm_parents:parents, duplicate_ops, incomplete }
 }
 
 priv fn enclosing_route_ops(call_arm: u64, analysis: EntryAnalysis) -> Vec<str> {
@@ -269,13 +357,20 @@ priv fn assemble_evidence(
     if item_cache.get_view("app.web_allowed") is .Some(allowed_item) {
         let analysis = analyze_entry_arms(allowed_item.clone(), op_ids)
         ev.auth_incomplete = analysis.incomplete
-        // Record explicit arms (including literal arms with zero calls).
         for b in analysis.bindings {
             for op in b.ops {
                 for r in mut ev.routes {
                     if r.op_id == op {
-                        if b.guarded { r.auth_status = "guarded_arm"; r.incomplete = true }
-                        else if r.auth_status == "missing" { r.auth_status = "explicit_literal" }
+                        if analysis.duplicate_ops.contains(op) {
+                            r.auth_status = "incomplete"
+                            r.incomplete = true
+                            push_unique(mut r.unresolved, "auth:duplicate_arm:$op")
+                        } else if b.guarded {
+                            r.auth_status = "guarded_arm"
+                            r.incomplete = true
+                        } else if r.auth_status == "missing" {
+                            r.auth_status = "explicit_literal"
+                        }
                     }
                 }
             }
@@ -320,8 +415,16 @@ priv fn assemble_evidence(
             for op in b.ops {
                 for r in mut ev.routes {
                     if r.op_id == op {
-                        if b.guarded { r.dispatch_status = "guarded_arm"; r.incomplete = true }
-                        else if r.dispatch_status == "missing" { r.dispatch_status = "explicit_arm" }
+                        if analysis.duplicate_ops.contains(op) {
+                            r.dispatch_status = "incomplete"
+                            r.incomplete = true
+                            push_unique(mut r.unresolved, "dispatch:duplicate_arm:$op")
+                        } else if b.guarded {
+                            r.dispatch_status = "guarded_arm"
+                            r.incomplete = true
+                        } else if r.dispatch_status == "missing" {
+                            r.dispatch_status = "explicit_arm"
+                        }
                     }
                 }
             }
@@ -345,15 +448,9 @@ priv fn assemble_evidence(
                             r.chains.push(["app.web_action", call.target.clone()])
                         }
                         let m = model_from_call(call, models)
-                        if !m.is_empty() {
-                            push_unique(mut r.models, m.clone())
-                            ev.all_model_refs.push((m, op.clone()))
-                        }
+                        if !m.is_empty() { push_unique(mut r.models, m) }
                         let v = view_from_call(call)
-                        if !v.is_empty() {
-                            push_unique(mut r.views, v.clone())
-                            ev.all_view_refs.push((v, op.clone()))
-                        }
+                        if !v.is_empty() { push_unique(mut r.views, v) }
                     }
                 }
             }
@@ -365,7 +462,7 @@ priv fn assemble_evidence(
         }
     }
 
-    // 3. Analyze app.perform_job (for prune_writes and job helpers)
+    // 3. Analyze app.perform_job, app.web_page, and app.web_subscribe
     if item_cache.get_view("app.perform_job") is .Some(job_item) {
         for call in job_item.calls {
             if is_uncertain_kind(call.kind) {
@@ -375,6 +472,31 @@ priv fn assemble_evidence(
                 ev.jobs_prune_chain = ["app.perform_job", "app.prune_writes"]
             } else if is_app_helper(call) {
                 frontier.push(TraversalTask { role:"jobs", op_id:"perform_job", symbol:call.target.clone(), depth:1, chain:["app.perform_job", call.target.clone()] })
+            } else {
+                let m = model_from_call(call, models)
+                if !m.is_empty() { push_unique(mut ev.jobs_models, m) }
+            }
+        }
+    }
+    if item_cache.get_view("app.web_page") is .Some(page_item) {
+        for call in page_item.calls {
+            if is_app_helper(call) {
+                frontier.push(TraversalTask { role:"web_page", op_id:"web_page", symbol:call.target.clone(), depth:1, chain:["app.web_page", call.target.clone()] })
+            } else {
+                let m = model_from_call(call, models)
+                if !m.is_empty() { push_unique(mut ev.web_page_models, m) }
+                let v = view_from_call(call)
+                if !v.is_empty() { push_unique(mut ev.web_page_views, v) }
+            }
+        }
+    }
+    if item_cache.get_view("app.web_subscribe") is .Some(sub_item) {
+        for call in sub_item.calls {
+            if is_app_helper(call) {
+                frontier.push(TraversalTask { role:"web_subscribe", op_id:"web_subscribe", symbol:call.target.clone(), depth:1, chain:["app.web_subscribe", call.target.clone()] })
+            } else {
+                let m = model_from_call(call, models)
+                if !m.is_empty() { push_unique(mut ev.web_subscribe_models, m) }
             }
         }
     }
@@ -390,7 +512,7 @@ priv fn assemble_evidence(
             if visited.contains(visit_key) { continue }
             if task.depth > MAX_HELPER_DEPTH {
                 if task.role == "jobs" { ev.jobs_incomplete = true }
-                else {
+                else if task.role == "auth" || task.role == "dispatch" {
                     for r in mut ev.routes {
                         if r.op_id == task.op_id {
                             push_unique(mut r.unresolved, "depth_limit:${task.symbol}")
@@ -404,7 +526,7 @@ priv fn assemble_evidence(
             if !item_cache.contains(task.symbol) && !batch_syms.contains(task.symbol) {
                 if fetched_helpers + batch_syms.len() >= MAX_HELPER_NODES {
                     if task.role == "jobs" { ev.jobs_incomplete = true }
-                    else {
+                    else if task.role == "auth" || task.role == "dispatch" {
                         for r in mut ev.routes {
                             if r.op_id == task.op_id {
                                 push_unique(mut r.unresolved, "node_limit:${task.symbol}")
@@ -449,7 +571,7 @@ priv fn assemble_evidence(
             for call in item.calls {
                 if is_uncertain_kind(call.kind) {
                     if task.role == "jobs" { ev.jobs_incomplete = true }
-                    else {
+                    else if task.role == "auth" || task.role == "dispatch" {
                         for r in mut ev.routes {
                             if r.op_id == task.op_id {
                                 push_unique(mut r.unresolved, "${task.role}:${call.kind}:${call.target}")
@@ -473,6 +595,16 @@ priv fn assemble_evidence(
                         c.push(call.target.clone())
                         ev.jobs_prune_chain = c
                     }
+                    let m = model_from_call(call, models)
+                    if !m.is_empty() { push_unique(mut ev.jobs_models, m) }
+                } else if task.role == "web_page" {
+                    let m = model_from_call(call, models)
+                    if !m.is_empty() { push_unique(mut ev.web_page_models, m) }
+                    let v = view_from_call(call)
+                    if !v.is_empty() { push_unique(mut ev.web_page_views, v) }
+                } else if task.role == "web_subscribe" {
+                    let m = model_from_call(call, models)
+                    if !m.is_empty() { push_unique(mut ev.web_subscribe_models, m) }
                 } else {
                     let prim = framework_primitive(call)
                     let m = model_from_call(call, models)
@@ -485,14 +617,8 @@ priv fn assemble_evidence(
                             c.push(call.target.clone())
                             r.chains.push(c)
                         }
-                        if !m.is_empty() {
-                            push_unique(mut r.models, m)
-                            if task.role == "dispatch" { ev.all_model_refs.push((m.clone(), task.op_id.clone())) }
-                        }
-                        if !v.is_empty() {
-                            push_unique(mut r.views, v)
-                            if task.role == "dispatch" { ev.all_view_refs.push((v.clone(), task.op_id.clone())) }
-                        }
+                        if !m.is_empty() { push_unique(mut r.models, m) }
+                        if !v.is_empty() { push_unique(mut r.views, v) }
                     }
                 }
             }
@@ -508,6 +634,10 @@ priv fn assemble_evidence(
         r.primitives.sort()
         r.unresolved.sort()
     }
+    ev.web_page_models.sort()
+    ev.web_page_views.sort()
+    ev.web_subscribe_models.sort()
+    ev.jobs_models.sort()
     let sorted_hashes: Vec<SymbolHash> = []
     let hash_names: Vec<str> = []
     for h in ev.symbol_hashes { if !hash_names.contains(h.name) { hash_names.push(h.name.clone()) } }
@@ -528,7 +658,7 @@ priv fn assemble_evidence(
 }
 
 priv fn collect_compiler_evidence(op_ids: Vec<str>, models: Vec<Model>) -> CompilerEvidence
-    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError }
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed }
 {
     if !std.sys.Fs.exists("package.lock")? {
         return CompilerEvidence {
@@ -537,14 +667,40 @@ priv fn collect_compiler_evidence(op_ids: Vec<str>, models: Vec<Model>) -> Compi
             error_message:"Compiler evidence requires package.lock. Run blood pkg lock.",
         }
     }
-    let roots: Vec<str> = ["app.web_allowed","app.web_action","app.perform_job","app.schedules"]
-    let .Some(items) = invoke_callees(roots) else {
+    let .Some(banner) = blood_version_banner() else {
         return CompilerEvidence {
             status:"unavailable",
-            error_code:"compiler_callees_failed",
-            error_message:"blood --json show --callees failed or returned invalid output. Ensure Blood supports --callees and the project loads cleanly.",
+            error_code:"compiler_missing",
+            error_message:"Could not execute blood -V. Ensure Blood is on PATH.",
         }
     }
-    let empty_fixtures: Map<str, CalleeItem> = Map.new()
-    assemble_evidence(items, op_ids, models, true, empty_fixtures)
+    let before_digest = workspace_digest(banner)?
+    if load_callees_cache(before_digest)? is .Some(cached) {
+        return cached
+    }
+    let roots: Vec<str> = ["app.web_allowed","app.web_action","app.perform_job","app.schedules","app.web_page","app.web_subscribe"]
+    for _attempt in 0..2 {
+        let start_digest = workspace_digest(banner)?
+        let .Some(items) = invoke_callees(roots) else {
+            return CompilerEvidence {
+                status:"unavailable",
+                error_code:"compiler_callees_failed",
+                error_message:"blood --json show --callees failed or returned invalid output. Ensure Blood supports --callees and the project loads cleanly.",
+            }
+        }
+        let empty_fixtures: Map<str, CalleeItem> = Map.new()
+        let ev = assemble_evidence(items, op_ids, models, true, empty_fixtures)
+        let end_digest = workspace_digest(banner)?
+        if start_digest == end_digest {
+            if ev.status != "unavailable" {
+                save_callees_cache(end_digest, ev)?
+            }
+            return ev
+        }
+    }
+    CompilerEvidence {
+        status:"incomplete",
+        error_code:"checkout_changed",
+        error_message:"Workspace files changed during compiler call-graph traversal. Retry the command.",
+    }
 }

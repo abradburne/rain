@@ -228,3 +228,57 @@ test "CRUD-only apps work with zero compiler overhead and incremental context di
         assert field_impact.status == 0 && field_impact.body.contains("index(team_id,id)")
     }
 }
+
+test "dot ModelQuery calls, web_page/web_subscribe edges, duplicate arms, and workspace cache invalidation" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        let history: Vec<Model> = [Model { name:"Post", fields:["title:string"] }]
+        let models = project(history) ?? []
+        let spec = r#"{"paths":{"/posts":{"get":{"operationId":"listPosts","x-rain-route":true,"responses":{"200":{}}}}}}"#
+        std.sys.write_text("web.json",spec)?
+        std.sys.write_text("rain_web.blood",WEB_RUNTIME_TEXT)?
+        std.sys.write_text("web_app.blood","namespace app\n")?
+        std.sys.write_text("package.lock","lock1")?
+
+        let allowed = CalleeItem { name:"app.web_allowed", file:"web_app.blood", hash:"h1", arms:[make_arm(1,0,10,1,["Some","Op_listPosts"])], calls:[make_typed_call(1)] }
+        let action = CalleeItem {
+            name:"app.web_action", file:"web_app.blood", hash:"h2",
+            arms:[make_arm(1,0,20,2,["Some","Op_listPosts"])],
+            calls:[
+                make_typed_call(2),
+                make_call(30,1,"dot","app.PostQuery.collection","rain_generated.blood"),
+            ],
+        }
+        let page = CalleeItem {
+            name:"app.web_page", file:"web_app.blood", hash:"h3", arms:[],
+            calls:[
+                make_call(40,0,"dot","app.PostQuery.all","rain_generated.blood"),
+                make_call(41,0,"direct","app.view_home","rain_views.blood"),
+            ],
+        }
+        let sub = CalleeItem {
+            name:"app.web_subscribe", file:"web_app.blood", hash:"h4", arms:[],
+            calls:[make_call(50,0,"direct","app.find_posts","rain_generated.blood")],
+        }
+        let jobs = CalleeItem { name:"app.perform_job", file:"jobs.blood", hash:"h5", arms:[], calls:[] }
+        let sched = CalleeItem { name:"app.schedules", file:"jobs.blood", hash:"h6", arms:[], calls:[] }
+        let empty: Map<str, CalleeItem> = Map.new()
+        let ev = assemble_evidence([allowed, action, page, sub, jobs, sched], ["listPosts"], models, false, empty)
+        assert ev.status == "complete"
+        assert ev.web_page_models == ["Post"] && ev.web_page_views == ["home"]
+        assert ev.web_subscribe_models == ["Post"]
+
+        let .Some(snap) = build_graph_with(models, history, .Some(ev.clone()))? else { assert false; return }
+        let post_node = graph_reply(["graph","Post"], snap)?
+        assert post_node.body.contains("R1:listPosts")
+        assert post_node.body.contains("web_page") && post_node.body.contains("web_subscribe")
+
+        // Content-addressed cache round-trips and invalidates immediately when any *.blood file changes.
+        let d1 = workspace_digest("blood 0.0.22")?
+        save_callees_cache(d1, ev)?
+        assert load_callees_cache(d1)?.is_some()
+        std.sys.write_text("web_app.blood","namespace app\n// edited helper\n")?
+        let d2 = workspace_digest("blood 0.0.22")?
+        assert d1 != d2
+        assert load_callees_cache(d2)?.is_none()
+    }
+}

@@ -66,6 +66,10 @@ priv struct SemanticSnapshot {
     routes: Vec<GraphRoute>,
     views: Vec<GraphView>,
     jobs: Vec<str>,
+    web_page_models: Vec<str> = [],
+    web_page_views: Vec<str> = [],
+    web_subscribe_models: Vec<str> = [],
+    jobs_models: Vec<str> = [],
     symbol_hashes: Vec<SymbolHash>,
     diagnostics: Vec<GraphDiagnostic>,
 }
@@ -104,7 +108,7 @@ priv fn route_flags(spec: str, path: str, method: str) -> Vec<str> {
     let .Some(paths) = doc.root().get("paths") else { return flags }
     let .Some(node) = paths.get(path) else { return flags }
     let .Some(op) = node.get(method) else { return flags }
-    for key in ["x-rain-route","x-rain-window","x-rain-transfer","x-rain-part","x-rain-idempotency"] {
+    for key in ["x-rain-route","x-rain-window","x-rain-collection","x-rain-transfer","x-rain-part","x-rain-idempotency"] {
         if op.get(key) is .Some(flag) && (flag.as_bool() ?? false) { flags.push(key.clone()) }
     }
     flags
@@ -281,6 +285,13 @@ priv fn build_graph_with(models: Vec<Model>, history: Vec<Model>, evidence_opt: 
                     fix:GraphFix { effect:"source_edit", auto_safe:false, command:"Parse the cursor parameter with page_window(req) in ${shape.name}" },
                 })
             }
+            if flags.contains("x-rain-collection") && !rev.primitives.contains("collection") && !rev.incomplete && rev.dispatch_status == "explicit_arm" {
+                diagnostics.push(GraphDiagnostic {
+                    code:"collection_without_query", severity:"warning", target:shape.name.clone(),
+                    message:"Route ${shape.name} declares x-rain-collection: true, but compiler call-graph found no call to ModelQuery.collection or collection_* in its dispatch chain",
+                    fix:GraphFix { effect:"source_edit", auto_safe:false, command:"Dispatch ${shape.name} via ModelQuery.collection(req, collection_<table>())" },
+                })
+            }
         }
     }
 
@@ -322,12 +333,16 @@ priv fn build_graph_with(models: Vec<Model>, history: Vec<Model>, evidence_opt: 
         rev:"", mode:mode.clone(), evidence_status:ev.status.clone(),
         models:gmodels.clone(), routes:groutes.clone(),
         views:gviews.clone(), jobs:jobs.clone(),
+        web_page_models:ev.web_page_models.clone(), web_page_views:ev.web_page_views.clone(),
+        web_subscribe_models:ev.web_subscribe_models.clone(), jobs_models:ev.jobs_models.clone(),
         symbol_hashes:ev.symbol_hashes.clone(), diagnostics:diagnostics.clone(),
     })
     let rev = std.enc.hex_32(std.crypto.sha256(raw))[0..12].clone()
     .Some(SemanticSnapshot {
         rev, mode, evidence_status:ev.status,
         models:gmodels, routes:groutes, views:gviews, jobs,
+        web_page_models:ev.web_page_models, web_page_views:ev.web_page_views,
+        web_subscribe_models:ev.web_subscribe_models, jobs_models:ev.jobs_models,
         symbol_hashes:ev.symbol_hashes, diagnostics,
     })
 }
@@ -439,6 +454,10 @@ priv fn graph_impact(snap: SemanticSnapshot, target: str, action: str) -> AgentR
     for r in snap.routes {
         if r.models.contains(model.name) { affected_routes.push("${r.id}:${r.op_id}") }
     }
+    let affected_entrypoints: Vec<str> = []
+    if snap.web_page_models.contains(model.name) { affected_entrypoints.push("web_page") }
+    if snap.web_subscribe_models.contains(model.name) { affected_entrypoints.push("web_subscribe") }
+    if snap.jobs_models.contains(model.name) { affected_entrypoints.push("perform_job") }
     let files_to_scan: Vec<str> = ["web_app.blood","models.blood","jobs.blood","main.blood"]
     let needle = if field.is_empty() { model.name.clone() } else { field.clone() }
     let code_refs: Vec<str> = []
@@ -452,7 +471,7 @@ priv fn graph_impact(snap: SemanticSnapshot, target: str, action: str) -> AgentR
         if src.contains(needle) { view_refs.push(v.file.clone()) }
     }
     let blocked = !blocking_fks.is_empty()
-    let data = "\"target\":${std.json.encode(model.name)},\"id\":${std.json.encode(model.id)},\"action\":${std.json.encode(action)},\"evidence_status\":${std.json.encode(snap.evidence_status)},\"blocked\":$blocked,\"blocking_fks\":${std.json.encode(blocking_fks)},\"affected_indexes\":${std.json.encode(affected_indexes)},\"affected_routes\":${std.json.encode(affected_routes)},\"code_refs\":${std.json.encode(code_refs)},\"view_refs\":${std.json.encode(view_refs)}"
+    let data = "\"target\":${std.json.encode(model.name)},\"id\":${std.json.encode(model.id)},\"action\":${std.json.encode(action)},\"evidence_status\":${std.json.encode(snap.evidence_status)},\"blocked\":$blocked,\"blocking_fks\":${std.json.encode(blocking_fks)},\"affected_indexes\":${std.json.encode(affected_indexes)},\"affected_routes\":${std.json.encode(affected_routes)},\"affected_entrypoints\":${std.json.encode(affected_entrypoints)},\"code_refs\":${std.json.encode(code_refs)},\"view_refs\":${std.json.encode(view_refs)}"
     context_reply("impact",data,"rain graph")
 }
 
@@ -508,7 +527,11 @@ priv fn graph_reply(args: Vec<str>, snap: SemanticSnapshot) -> AgentReport
                     related_routes.push("${r.id}:${r.op_id}")
                 }
             }
-            let data = "\"rev\":${std.json.encode(snap.rev)},\"evidence_status\":${std.json.encode(snap.evidence_status)},\"node\":${std.json.encode(m)},\"custom_validation\":$has_validation,\"related_routes\":${std.json.encode(related_routes)}"
+            let entrypoints: Vec<str> = []
+            if snap.web_page_models.contains(m.name) { entrypoints.push("web_page") }
+            if snap.web_subscribe_models.contains(m.name) { entrypoints.push("web_subscribe") }
+            if snap.jobs_models.contains(m.name) { entrypoints.push("perform_job") }
+            let data = "\"rev\":${std.json.encode(snap.rev)},\"evidence_status\":${std.json.encode(snap.evidence_status)},\"node\":${std.json.encode(m)},\"custom_validation\":$has_validation,\"related_routes\":${std.json.encode(related_routes)},\"used_by_entrypoints\":${std.json.encode(entrypoints)}"
             return context_reply("graph_model",data,"rain context model ${m.name}")
         }
         for r in snap.routes {
@@ -525,7 +548,8 @@ priv fn graph_reply(args: Vec<str>, snap: SemanticSnapshot) -> AgentReport
                 for r in snap.routes {
                     if r.views.contains(v.name) { callers.push("${r.id}:${r.op_id}") }
                 }
-                let data = "\"rev\":${std.json.encode(snap.rev)},\"evidence_status\":${std.json.encode(snap.evidence_status)},\"node\":${std.json.encode(v)},\"called_by_routes\":${std.json.encode(callers)}"
+                let in_web_page = snap.web_page_views.contains(v.name)
+                let data = "\"rev\":${std.json.encode(snap.rev)},\"evidence_status\":${std.json.encode(snap.evidence_status)},\"node\":${std.json.encode(v)},\"called_by_routes\":${std.json.encode(callers)},\"called_by_web_page\":$in_web_page"
                 return context_reply("graph_view",data,"rain context views")
             }
         }
