@@ -1,0 +1,90 @@
+namespace rain
+
+priv struct CollectionBinding { args: str, policy: str, default_sort: str }
+
+priv fn collection_binding(root: std.json.DocNode, op: std.json.DocNode) -> Option<CollectionBinding> {
+    let .Some(flag) = op.get("x-rain-collection") else { return .None }
+    if !(flag.as_bool() ?? false) || op.get("x-rain-window").is_some() { return .None }
+    let .Some(list) = op.get("parameters") else { return .None }
+    let fields: Vec<str> = []
+    let sorts: Vec<str> = []
+    let filters: Vec<str> = []
+    let names: Vec<str> = []
+    let default_sort = ""
+    for i in 0..list.len() {
+        let .Some(param) = list.at(i) else { return .None }
+        if property(param,"in") != "query" { continue }
+        let key = property(param,"name")
+        if names.contains(key) || key.len() > 57 { return .None }
+        if param.get("required") is .Some(flag) && (flag.as_bool() ?? true) { return .None }
+        names.push(key.clone())
+        let .Some(schema) = param.get("schema") else { return .None }
+        let kind = property(schema,"type")
+        if key == "sort" {
+            let .Some(values) = schema.get("enum") else { return .None }
+            default_sort = property(schema,"default")
+            for j in 0..values.len() {
+                let .Some(value) = values.at(j) else { return .None }
+                let s = value.as_str() ?? return .None
+                let bare = if s.starts_with("-") { s[1..].clone() } else { s.clone() }
+                if !valid_name(bare) || sorts.contains(s) { return .None }
+                sorts.push(s.clone())
+            }
+            if kind != "string" || !sorts.contains(default_sort) { return .None }
+        } else if key == "size" || key == "page" || key == "before" || key == "after" {
+            if kind != "integer" { return .None }
+            let .Some(minimum) = schema.get("minimum") else { return .None }
+            if minimum.as_i64() != .Some(1) { return .None }
+            if key == "size" || key == "page" {
+                let .Some(limit) = schema.get("maximum") else { return .None }
+                let max: i64 = if key == "size" { 100 } else { 1000000 }
+                if limit.as_i64() != .Some(max) { return .None }
+            }
+            if key == "size" {
+                let .Some(initial) = schema.get("default") else { return .None }
+                if initial.as_i64() != .Some(25) { return .None }
+            }
+        } else {
+            let pair = std.text.split_once(key,"_") ?? return .None
+            if !valid_name(pair.after) { return .None }
+            let numeric = kind == "integer" || kind == "number"
+            let allowed = match pair.before {
+                "eq" => numeric || kind == "string" || kind == "boolean",
+                "gt" | "lt" => numeric,
+                "contains" => kind == "string",
+                _ => false,
+            }
+            if !allowed { return .None }
+            filters.push(key.clone())
+        }
+        fields.push("$key?: ${ts_type(root,schema,0)}")
+    }
+    for key in ["sort","size","page","before","after"] { if !names.contains(key) { return .None } }
+    let args = "{ ${std.text.join(fields,"; ")} }"
+    let policy = "Collection { sort:\"$default_sort\",sorts:${std.json.encode(sorts)},filters:${std.json.encode(filters)} }"
+    .Some(CollectionBinding { args,policy,default_sort })
+}
+
+priv const COLLECTION_CLIENT: str = r####"
+export type PageDirection =
+  | { before?: number; after?: never; page?: never }
+  | { after: number; before?: never; page?: never }
+  | { page: number; before?: never; after?: never }
+
+export type PageInfo = {
+  size: number; sort: string; previous: string; next: string
+  page: number; total: number; pages: number; base: string
+}
+export type CollectionPage<T> = { items: T[]; meta: PageInfo }
+
+export function collectionQuery(query: Record<string, string | number | boolean | undefined> = {}): string {
+  const params = new URLSearchParams()
+  for (const [key, value] of Object.entries(query)) {
+    if (value !== undefined) params.set(key, String(value))
+  }
+  if (['page', 'before', 'after'].filter(k => params.has(k)).length > 1)
+    throw new RangeError('Choose one pagination direction')
+  const text = params.toString()
+  return text ? '?' + text : ''
+}
+"####

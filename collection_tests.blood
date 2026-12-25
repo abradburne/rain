@@ -1,0 +1,21 @@
+namespace rain
+
+test "collection context, typed filters and child routes share one contract" {
+    let models: Vec<Model> = [
+        Model { name:"Author",fields:["name:string"] },
+        Model { name:"Post",fields:["author_id:Author","title:string","visible:boolean","score:float"] },
+    ]
+    let spec = openapi(render(models))
+    let report = public_context(spec,false,["context","collection","listPost"],models,2)
+    assert report.status == 0 && report.body.contains("contains_title?: string")
+    assert report.body.contains("gt_score?: number") && report.body.contains("eq_visible?: boolean")
+    assert !report.body.contains("gt_visible") && !report.body.contains("contains_score")
+    assert public_context(spec,false,["context","collection","getPost"],models,2).status != 0
+    let .Some(b) = bindings(spec,false) else { assert false; return }
+    assert b.client.contains("posts_by_author_id: (id: number, query?:")
+    assert b.client.contains("collectionQuery(query)")
+    assert !b.client.contains("send<unknown>")
+    assert bindings(spec.replace("\"maximum\":100,","\"maximum\":200,"),false).is_none()
+    assert bindings(spec.replace("eq_title","bad_title"),false).is_none()
+    assert bindings(spec.replace("\"default\":\"id\"","\"default\":\"not_a_field\""),false).is_none()
+}

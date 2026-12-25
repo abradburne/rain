@@ -16,7 +16,7 @@ priv fn valid_name(s: str) -> bool {
 }
 
 priv fn valid(m: Model) -> bool {
-    if m.name.ends_with("Query") || !valid_name(m.name) || !std.text.is_ascii_upper(m.name.byte(0)) || m.fields.is_empty() || m.fields.len() > 32 { return false }
+    if m.name.ends_with("Page") || m.name == "PageInfo" || m.name == "Collection" || m.name == "CollectionInput" || m.name.ends_with("Query") || !valid_name(m.name) || !std.text.is_ascii_upper(m.name.byte(0)) || m.fields.is_empty() || m.fields.len() > 32 { return false }
     let reserved: Vec<str> = ["Access", "AccessCounts", "AccessStatus", "ActiveSession", "Activity", "Audience", "Change", "Changes", "Checkpoint", "Claims", "CleanupDue", "CookiePolicy", "Cookies", "CookieSessions", "Coverage", "CredentialRow", "Credentials", "CsrfToken", "DatabaseSessions", "DatabaseStorage", "Draft", "Event", "EventMarker", "ExternalObject", "FieldError", "FileMeta", "FileReport", "FixtureStorage", "FlashRow", "HubState", "ImageWork", "InvalidFields", "Job", "JobInfo", "JobSpec", "LinkedJob", "Live", "LiveHub", "LiveRow", "LiveTopic", "LocalCookies", "Manifest", "Markup", "MultipartRequest", "None", "NoTrace", "Option", "Original", "PageWindow", "Peer", "PendingFile", "PendingSocket", "PolicyTest", "Principal", "QueueCount", "QueueMetric", "RainApp", "RainStream", "RainVersion", "RecentSearch", "Recorder", "RecoveryInput", "ReplayCase", "ReplayResult", "Result", "RunReport", "S3Config", "S3Storage", "Schedule", "ScheduleInfo", "Self", "SessionConfigError", "Sessions", "Set", "Some", "Step", "Storage", "StorageReport", "StorageSource", "StoredFile", "StoredPart", "StreamProgress", "StreamTicket", "Ticket", "TopicCounts", "TopicPreference", "Trace", "Trail", "UploadCursor", "UploadGrant", "UploadRequest", "Validation", "Variant", "VariantJob", "Vec", "Verification", "Watch", "WebRoute", "WebTests", "Window", "WriteKey", "WriteOutcome", "WriteReceipt", "WriteResult", "Map"]
     if reserved.contains(m.name) || m.name.starts_with("Draft") || m.name.contains("_") { return false }
     let seen: Vec<str> = ["id"]
@@ -88,7 +88,7 @@ priv fn render_model(mut out: Output, m: Model, start: u64) {
     let row = "{\"type\":\"object\",\"required\":[\"id\",$names],\"properties\":{\"id\":{\"type\":\"integer\"},$properties}}"
     let body = "{\"required\":true,\"content\":{\"application/json\":{\"schema\":$draft,\"example\":$example}}}"
     let ok = "{\"description\":\"Record\",\"content\":{\"application/json\":{\"schema\":$row}}}"
-    let spec = SPEC_TEXT.replace("%MODEL%", m.name).replace("%TABLE%", table)
+    let spec = SPEC_TEXT.replace("%PARAMS%",collection_code(m).params).replace("%PAGE%",PAGE_SCHEMA).replace("%MODEL%", m.name).replace("%TABLE%", table)
     out.paths.push(spec.replace("%BODY%", body).replace("%OK%", ok).replace("%ROW%", row))
     let item = "/$table/{id}"
     out.routes.push("        http.get_route(\"/$table\"), http.post_route(\"/$table\"),\n")
@@ -150,7 +150,7 @@ priv fn relate(mut out: Output, m: Model, base: u64) {
         out.handlers.push("    if route == $route { return handle_$fun(req)? }\n")
         out.handlers.push("    if route == ${route + 1} { return handle_$lookup(req)? }\n")
         out.paths.push(PARENT_SPEC.replace("%PATH%", parent_path).replace("%LOOKUP%", lookup).replace("%PARENT%", parent))
-        out.paths.push(RELATION_SPEC.replace("%PATH%", path).replace("%FUN%", fun).replace("%TABLE%", table))
+        out.paths.push(RELATION_SPEC.replace("%PARAMS%",collection_code(m).params).replace("%PATH%", path).replace("%FUN%", fun).replace("%TABLE%", table))
     }
 }
 
@@ -176,11 +176,13 @@ priv fn handle_%FUN%(req: http.Request) -> http.Response needs { sql.Db } fails 
     let id = std.num.parse_i64(raw) ?? 0
     if id <= 0 { return bad_id() }
     if find_%PARENT%(id)?.is_none() { return missing() }
-    http.Response.json(200, %FUN%(id)?)
+    let q = %MODEL%Query {}
+    q.eq_%KEY%(id)
+    q.collection(req,collection_%TABLE%())?
 }
 
 "###
 
-priv const RELATION_SPEC: str = r###""%PATH%":{"get":{"operationId":"%FUN%","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Newest 100 related rows","content":{"application/json":{"schema":{"$ref":"#/paths/~1%TABLE%/get/responses/200/content/application~1json/schema"}}}},"404":{"description":"Parent missing"}}}}"###
+priv const RELATION_SPEC: str = r###""%PATH%":{"get":{"operationId":"%FUN%","x-rain-collection":true,"parameters":[%PARAMS%,{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"400":{"description":"Invalid collection query"},"200":{"description":"Related collection","content":{"application/json":{"schema":{"$ref":"#/paths/~1%TABLE%/get/responses/200/content/application~1json/schema"}}}},"404":{"description":"Parent missing"}}}}"###
 
-priv const PARENT_SPEC: str = r###""%PATH%":{"get":{"operationId":"%LOOKUP%","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Related parent","content":{"application/json":{"schema":{"$ref":"#/paths/~1%PARENT%/get/responses/200/content/application~1json/schema/items"}}}},"404":{"description":"Record missing"}}}}"###
+priv const PARENT_SPEC: str = r###""%PATH%":{"get":{"operationId":"%LOOKUP%","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Related parent","content":{"application/json":{"schema":{"$ref":"#/paths/~1%PARENT%/get/responses/200/content/application~1json/schema/properties/items/items"}}}},"404":{"description":"Record missing"}}}}"###

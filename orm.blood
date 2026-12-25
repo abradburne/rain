@@ -41,6 +41,7 @@ pub struct %M%Query {
     priv order: str = "id",
     priv descending: bool = false,
     priv maximum: i64 = 1000,
+    priv collection_order: bool = false,
     priv skip: i64 = 0,
 }
 
@@ -71,6 +72,7 @@ pub fn %M%Query.select(q: %M%Query) -> sql.Query {
         return sql"SELECT * FROM \"%T%\" $clauses ORDER BY id $direction LIMIT $size OFFSET $offset"
     }
     let field = sql.ident(q.order)
+    if q.collection_order { return sql"SELECT * FROM \"%T%\" $clauses ORDER BY $field $direction, id $direction LIMIT $size OFFSET $offset" }
     sql"SELECT * FROM \"%T%\" $clauses ORDER BY $field $direction, id LIMIT $size OFFSET $offset"
 }
 
@@ -155,6 +157,7 @@ priv fn model_copies(m: Model) -> bool {
 
 priv fn orm_source(models: Vec<Model>) -> str {
     let code = DATA_TEXT.clone()
+    code.push(COLLECTION_TEXT)
     code.push("\npub enum Change {\n    Empty,\n")
     for m in models { code.push("    For${m.name}(Draft${m.name}),\n") }
     code.push("}\n")
@@ -185,6 +188,7 @@ priv fn orm_source(models: Vec<Model>) -> str {
                 code.push("pub fn $q.${op}_$name(mut q: $q, value: $ty) { q.terms.push(sql\"\\\"$name\\\" $sign $$value\") }\n")
             }
         }
+        code.push(collection_code(m).source)
         code.push(QUERY_TEXT.replace("input.clone()", "input$copy").replace("%M%",m.name).replace("%T%",table).replace("%CHECKS%",checks))
     }
     code

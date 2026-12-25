@@ -892,7 +892,22 @@ priv const BROWSER: str = r####"<script>
     }
     return json(complete,{token:grant.token})
   }
-  window.Rain={newWriteKey,multipart,upload,page:JSON.parse(initial.textContent),visit,fragment,seedFragment,submit,announce}
+  function pagination(nav,meta,load) {
+    for(const [key,text] of [['previous','Previous'],['next','Next']]){
+      let button=nav.querySelector('[data-page="'+key+'"]')
+      if(!button){
+        button=document.createElement('button')
+        button.type='button'
+        button.dataset.page=key
+        button.textContent=text
+        nav.append(button)
+      }
+      const query=meta[key]
+      button.disabled=!query||!query.startsWith('?')
+      button.onclick=()=>load(query)
+    }
+  }
+  window.Rain={pagination,newWriteKey,multipart,upload,page:JSON.parse(initial.textContent),visit,fragment,seedFragment,submit,announce}
   initial.remove()
   document.dispatchEvent(new Event('rain:ready'))
 })()

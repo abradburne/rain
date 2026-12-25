@@ -8,6 +8,33 @@ pub struct Markup { pub html: str = "" }
 
 pub fn Markup.append(mut output: Markup, child: Markup) { output.html.push(child.html) }
 
+
+/// Query-only links preserve the current path and filters without JavaScript.
+pub fn pagination(meta: PageInfo, label: str = "Pagination") -> Markup {
+    let html = "<nav aria-label=\"${view_escape(label)}\">"
+    if !meta.previous.is_empty() {
+        html.push("<a rel=\"prev\" href=\"${view_escape(meta.previous)}\">Previous</a> ")
+    }
+    if meta.page > 0 {
+        let start = if meta.page > 3 { meta.page-2 } else { 1 }
+        let n: i64 = start
+        if start > 1 { html.push("<a href=\"${view_escape(meta.base)}&amp;page=1\">1</a> … ") }
+        loop {
+            if n > meta.pages || n > meta.page+2 { break }
+            if n == meta.page { html.push("<span aria-current=\"page\">$n</span> ") }
+            else { html.push("<a href=\"${view_escape(meta.base)}&amp;page=$n\">$n</a> ") }
+            n += 1
+        }
+        if n <= meta.pages { html.push("… <a href=\"${view_escape(meta.base)}&amp;page=${meta.pages}\">${meta.pages}</a> ") }
+        html.push("<span role=\"status\">${meta.total} results</span> ")
+    }
+    if !meta.next.is_empty() {
+        html.push("<a rel=\"next\" href=\"${view_escape(meta.next)}\">Next</a>")
+    }
+    html.push("</nav>")
+    Markup { html:move html }
+}
+
 priv fn view_escape(value: str) -> str {
     let output = http.HtmlBuf.with_capacity(value.len())
     output.text(value)
