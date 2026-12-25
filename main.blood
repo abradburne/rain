@@ -172,6 +172,7 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
     if generate(history) != old { return reject("Generated code differs. Run rain upgrade to refresh generated files while preserving migration history","generated_drift","rain upgrade")? }
     if args[0] == "context" { return write_agent(context(args,models,history)?)? }
     if args[0] == "graph" { return write_agent(graph_command(args,models,history)?)? }
+    if args[0] == "intent" { return intent_command(args,models,history)? }
     if args[0] == "web" && args.len() == 2 && args[1] == "--source" {
         std.sys.Stdio.write_out(WEB_RUNTIME_TEXT)?
         return 0

@@ -1,0 +1,302 @@
+namespace rain
+
+@derive(std.Json)
+priv struct IntentOp {
+    op: str,
+    name: str = "",
+    model: str = "",
+    fields: Vec<str> = [],
+    method: str = "",
+    path: str = "",
+    id: str = "",
+    window: bool = false,
+    idempotent: bool = false,
+    transfer: bool = false,
+    upload: bool = false,
+}
+
+@derive(std.Json)
+priv struct IntentStepReport {
+    op: str,
+    target: str,
+    effect: str,
+    changed: bool,
+    detail: str = "",
+}
+
+priv fn parse_intents(raw: str) -> Option<Vec<IntentOp>> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    if trimmed.starts_with("[") {
+        let ops = std.json.decode<Vec<IntentOp>>(trimmed) ?? return .None
+        if ops.is_empty() || ops.len() > 32 { return .None }
+        return .Some(move ops)
+    }
+    if trimmed.starts_with("{") {
+        let single = std.json.decode<IntentOp>(trimmed) ?? return .None
+        return .Some([single])
+    }
+    .None
+}
+
+// Skip a JSON string starting at opening quote index. Returns index after closing quote.
+priv fn json_skip_string(src: str, start: u64) -> Option<u64> {
+    if start >= src.len() || src.byte(start) != '"' { return .None }
+    let i = start + 1
+    while i < src.len() {
+        let b = src.byte(i)
+        if b == '\\' { i += 2; continue }
+        if b == '"' { return .Some(i + 1) }
+        i += 1
+    }
+    .None
+}
+
+// Find the closing '}' matching the '{' at open_idx.
+priv fn json_object_end(src: str, open_idx: u64) -> Option<u64> {
+    if open_idx >= src.len() || src.byte(open_idx) != '{' { return .None }
+    let depth = 0u64
+    let i = open_idx
+    while i < src.len() {
+        let b = src.byte(i)
+        if b == '"' {
+            i = json_skip_string(src,i) ?? return .None
+            continue
+        }
+        if b == '{' { depth += 1 }
+        else if b == '}' {
+            depth -= 1
+            if depth == 0 { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+// Find the '{' index of a direct child object property `key` inside object starting at obj_open.
+priv fn json_child_object(src: str, obj_open: u64, key: str) -> Option<(u64, u64)> {
+    let obj_end = json_object_end(src,obj_open) ?? return .None
+    let encoded = std.json.encode(key)
+    let depth = 0u64
+    let i = obj_open
+    while i < obj_end {
+        let b = src.byte(i)
+        if b == '"' {
+            let next = json_skip_string(src,i) ?? return .None
+            if depth == 1 && src[i..next] == encoded {
+                let j = next
+                while j < obj_end && (src.byte(j) == ' ' || src.byte(j) == '\t' || src.byte(j) == '\n' || src.byte(j) == '\r') { j += 1 }
+                if j < obj_end && src.byte(j) == ':' {
+                    j += 1
+                    while j < obj_end && (src.byte(j) == ' ' || src.byte(j) == '\t' || src.byte(j) == '\n' || src.byte(j) == '\r') { j += 1 }
+                    if j < obj_end && src.byte(j) == '{' {
+                        let end = json_object_end(src,j) ?? return .None
+                        return .Some((j, end))
+                    }
+                }
+            }
+            i = next
+            continue
+        }
+        if b == '{' || b == '[' { depth += 1 }
+        else if b == '}' || b == ']' { depth -= 1 }
+        i += 1
+    }
+    .None
+}
+
+priv fn json_insert_field(src: str, obj_open: u64, obj_end: u64, key: str, value_json: str) -> str {
+    let inner = src[obj_open+1..obj_end].trim()
+    let sep = if inner.is_empty() { "\n" } else { ",\n" }
+    let entry = "${std.json.encode(key)}: $value_json"
+    "${src[..obj_end]}$sep$entry\n${src[obj_end..]}"
+}
+
+priv fn build_route_operation(op: IntentOp) -> Option<str> {
+    let verb = std.text.lower(op.method.trim())
+    if verb != "get" && verb != "post" && verb != "put" && verb != "delete" { return .None }
+    if !route_path(op.path) || builtin_web_path(op.path) || !valid_name(op.id) { return .None }
+    if op.window && verb != "get" { return .None }
+    if op.idempotent && (verb != "post" || op.upload) { return .None }
+    if op.upload && verb != "post" { return .None }
+
+    let params: Vec<str> = []
+    if op.path.contains("{id}") {
+        params.push(r#"{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}"#)
+    }
+    if op.window {
+        params.push(r#"{"in":"query","name":"cursor","required":false,"schema":{"type":"string"}}"#)
+    }
+    if verb != "get" {
+        params.push(r#"{"in":"header","name":"X-CSRF-Token","required":true,"schema":{"type":"string"}}"#)
+    }
+    if op.idempotent {
+        params.push(r#"{"in":"header","name":"Idempotency-Key","required":false,"schema":{"type":"string","pattern":"^[A-Za-z0-9_-]{16,128}$"}}"#)
+    }
+    if op.upload {
+        params.push(r#"{"in":"header","name":"X-Rain-Filename","required":true,"schema":{"type":"string"}}"#)
+    }
+
+    let parts: Vec<str> = ["\"operationId\":${std.json.encode(op.id)}","\"x-rain-route\":true"]
+    if op.window { parts.push("\"x-rain-window\":true") }
+    if op.idempotent { parts.push("\"x-rain-idempotency\":true") }
+    if op.transfer { parts.push("\"x-rain-transfer\":true") }
+    if !params.is_empty() { parts.push("\"parameters\":[${std.text.join(params,",")}]") }
+    if verb == "post" || verb == "put" {
+        if op.upload {
+            parts.push(r#""requestBody":{"required":true,"content":{"application/octet-stream":{"schema":{"type":"string","format":"binary"}}}}"#)
+        } else {
+            parts.push(r#""requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object"}}}}"#)
+        }
+    }
+    let responses: Vec<str> = []
+    if verb == "post" {
+        responses.push(r#""201":{"description":"Created","content":{"application/json":{"schema":{"type":"object"}}}}"#)
+    } else if verb == "delete" {
+        responses.push(r#""204":{"description":"Deleted"}"#)
+    } else {
+        responses.push(r#""200":{"description":"OK","content":{"application/json":{"schema":{"type":"object"}}}}"#)
+    }
+    if op.idempotent {
+        responses.push(r#""400":{"description":"Invalid idempotency key"}"#)
+        responses.push(r#""409":{"description":"Idempotency conflict"}"#)
+    }
+    parts.push("\"responses\":{${std.text.join(responses,",")}}")
+    .Some("{${std.text.join(parts,",")}}")
+}
+
+priv fn insert_web_route(spec: str, op: IntentOp) -> Option<str> {
+    let verb = std.text.lower(op.method.trim())
+    let .Some(op_json) = build_route_operation(op) else { return .None }
+    let trimmed = spec.trim()
+    let root_open = trimmed.find_from("{",0) ?? return .None
+    let (paths_open, paths_end) = json_child_object(trimmed,root_open,"paths") ?? return .None
+    let updated = if json_child_object(trimmed,paths_open,op.path) is .Some((p_open, p_end)) {
+        json_insert_field(trimmed,p_open,p_end,verb,op_json)
+    } else {
+        let path_obj = "{${std.json.encode(verb)}: $op_json}"
+        json_insert_field(trimmed,paths_open,paths_end,op.path,path_obj)
+    }
+    // Validate full contract (no duplicate keys, valid params, unique operationIds).
+    let _ = bindings(updated,true,true) ?? return .None
+    .Some(move updated)
+}
+
+priv fn intent_command(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed }
+{
+    if args.len() < 3 || (args[1] != "plan" && args[1] != "apply") {
+        return reject("Expected rain intent plan '<JSON>' or rain intent apply '<JSON>' [--expect-rev REV]","intent_usage","rain help intent")?
+    }
+    let apply = args[1] == "apply"
+    let expect_rev = ""
+    if args.len() == 5 && apply && args[3] == "--expect-rev" {
+        expect_rev = args[4].clone()
+    } else if args.len() != 3 {
+        return reject("Expected rain intent plan '<JSON>' or rain intent apply '<JSON>' [--expect-rev REV]","intent_usage","rain help intent")?
+    }
+    let .Some(ops) = parse_intents(args[2]) else {
+        return reject("Expected a JSON intent object or non-empty array of up to 32 intent objects","invalid_intent","rain help intent")?
+    }
+    let has_spec = std.sys.Fs.exists("web.json")?
+    let has_web = std.sys.Fs.exists("rain_web.blood")?
+    if has_spec != has_web {
+        return reject("The web runtime and web.json must both be present.","incomplete_web","rain runtime --check")?
+    }
+    let web = has_web
+    let .Some(before_snap) = build_graph(models,history)? else { return write_agent(bad_contract())? }
+    if apply && !expect_rev.is_empty() && expect_rev != before_snap.rev {
+        return reject("Graph revision changed (expected $expect_rev, current ${before_snap.rev}). Re-run rain intent plan.","rev_mismatch","rain graph")?
+    }
+
+    let next_history = history.clone()
+    let next_spec = if web { std.sys.Fs.read_text("web.json")? } else { "" }
+    let before_spec = if web { next_spec.clone() } else { openapi(render(models)) }
+    let reports: Vec<IntentStepReport> = []
+    let migrations: Vec<Step> = []
+    let policy_stubs: Vec<str> = []
+    let schema_changed = false
+    let contract_changed = false
+
+    for item in ops {
+        if item.op == "add_model" || item.op == "add_fields" || item.op == "add_index" || item.op == "add_unique" {
+            let gen_op = match item.op {
+                "add_model" => "create",
+                "add_fields" => "add",
+                "add_index" => "index",
+                _ => "unique",
+            }
+            let target = if item.op == "add_model" { item.name.clone() } else { item.model.clone() }
+            if target.is_empty() || item.fields.is_empty() {
+                return reject("Intent ${item.op} requires target model name and non-empty fields","invalid_intent","rain help intent")?
+            }
+            let m = Model { op:gen_op, name:target.clone(), fields:item.fields.clone() }
+            let encoded = std.json.encode(m)
+            let duplicate = false
+            for existing in next_history { if std.json.encode(existing) == encoded { duplicate = true } }
+            if duplicate {
+                reports.push(IntentStepReport { op:item.op.clone(), target, effect:"schema_change", changed:false, detail:"already recorded" })
+                continue
+            }
+            let .Some(planned) = step_if_valid(next_history, m) else {
+                return reject("Invalid schema intent ${item.op} on $target. Check field types, duplicates, reserved names and parent models.","invalid_change","rain context models")?
+            }
+            next_history.push(move m)
+            migrations.push(planned.clone())
+            schema_changed = true
+            reports.push(IntentStepReport { op:item.op.clone(), target, effect:"schema_change", changed:true, detail:planned.up.clone() })
+        } else if item.op == "add_route" {
+            if !web {
+                return reject("add_route requires a web app. Run rain web first.","web_required","rain help web")?
+            }
+            let .Some(updated) = insert_web_route(next_spec, item) else {
+                return reject("Invalid add_route intent for ${item.id} (${item.method} ${item.path}). Check method, path, flags and duplicate operationIds.","invalid_route_intent","rain context routes")?
+            }
+            next_spec = move updated
+            contract_changed = true
+            let stub = if item.path.contains("{id}") { ".Op_${item.id}(id)" } else { ".Op_${item.id}" }
+            policy_stubs.push(move stub)
+            reports.push(IntentStepReport { op:"add_route", target:item.id.clone(), effect:"contract_change", changed:true, detail:"${std.text.upper(item.method)} ${item.path}" })
+        } else {
+            return reject("Unknown intent op '${item.op}'. Supported: add_model, add_fields, add_index, add_unique, add_route.","unknown_intent_op","rain help intent")?
+        }
+    }
+
+    let .Some(after_models) = project(next_history) else { return reject("Invalid resulting schema","invalid_schema","rain inspect")? }
+    let after_spec = if web { next_spec.clone() } else { openapi(render(after_models)) }
+    let .Some(before_bound) = bindings(before_spec,web,true) else { return write_agent(bad_contract())? }
+    let .Some(after_bound) = bindings(after_spec,web,true) else { return write_agent(bad_contract())? }
+    let comparison = compare_shapes(before_bound.shapes, after_bound.shapes)
+
+    let files: Vec<str> = []
+    if schema_changed { files.push(FILE.clone()) }
+    if contract_changed { files.push("web.json") }
+    if web && (contract_changed || schema_changed) && std.sys.Fs.exists("views")? {
+        files.push("rain_views.blood")
+        files.push("rain_client.ts")
+    } else if !web && schema_changed && std.sys.Fs.exists("rain_client.ts")? {
+        files.push("rain_client.ts")
+    }
+
+    if !apply {
+        return emit("{\"schema_version\":1,\"ok\":true,\"kind\":\"intent_plan\",\"base_rev\":${std.json.encode(before_snap.rev)},\"files\":${std.json.encode(files)},\"steps\":${std.json.encode(reports)},\"migrations\":${std.json.encode(migrations)},\"client_comparison\":${std.json.encode(comparison)},\"policy_stubs\":${std.json.encode(policy_stubs)},\"next\":\"rain intent apply '<JSON>' --expect-rev ${before_snap.rev}\"}")?
+    }
+
+    if schema_changed {
+        std.sys.Fs.write_atomic(FILE, std.bytes.of_str(generate(next_history)))?
+    }
+    if contract_changed {
+        std.sys.Fs.write_atomic("web.json", std.bytes.of_str(next_spec))?
+    }
+    if web && (contract_changed || schema_changed) && std.sys.Fs.exists("views")? {
+        if views(false,true)? != 0 { return 1 }
+    } else if !web && schema_changed && std.sys.Fs.exists("rain_client.ts")? {
+        if write_client(after_bound.client,false,true,after_bound.count)? != 0 { return 1 }
+    }
+    let after_rev = match build_graph(after_models,next_history)? {
+        .Some(snap) => snap.rev,
+        .None => before_snap.rev.clone(),
+    }
+    let next = if !policy_stubs.is_empty() { "Authorize and handle ${std.text.join(policy_stubs,", ")} in web_app.blood, then run rain verify" } else { "rain verify" }
+    emit("{\"schema_version\":1,\"ok\":true,\"kind\":\"intent_apply\",\"base_rev\":${std.json.encode(before_snap.rev)},\"rev\":${std.json.encode(after_rev)},\"files\":${std.json.encode(files)},\"steps\":${std.json.encode(reports)},\"migrations\":${std.json.encode(migrations)},\"client_comparison\":${std.json.encode(comparison)},\"policy_stubs\":${std.json.encode(policy_stubs)},\"next\":${std.json.encode(next)}}")?
+}

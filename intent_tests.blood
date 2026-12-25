@@ -1,0 +1,43 @@
+namespace rain
+
+test "intent plan and apply batch schema and route ops with optimistic rev check" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+        std.sys.write_text(FILE,generate([]))?
+        std.sys.write_text("web.json",WEB_SPEC)?
+        std.sys.write_text("rain_web.blood",WEB_RUNTIME_TEXT)?
+        std.sys.write_text("web_app.blood",WEB_POLICY_TEXT)?
+        std.sys.write_text("jobs.blood",WORKERS_TEXT)?
+
+        let payload = r#"[{"op":"add_model","name":"Post","fields":["title:string"]},{"op":"add_model","name":"Comment","fields":["post_id:Post","body:string"]},{"op":"add_index","model":"Comment","fields":["post_id","id"]},{"op":"add_route","method":"post","path":"/comments","id":"createComment","idempotent":true},{"op":"add_route","method":"get","path":"/comments","id":"listComments","window":true}]"#
+
+        assert cli(["intent","plan",payload.clone()])? == 0
+        let planned = std.sys.Stdio.Capture.stdout_text()?
+        assert planned.contains("\"kind\":\"intent_plan\"")
+        assert planned.contains("create_posts") && planned.contains("create_comments")
+        assert planned.contains(".Op_createComment") && planned.contains(".Op_listComments")
+        let doc = std.json.Doc.parse(planned)?
+        let base_rev = property(doc.root(),"base_rev")
+        assert base_rev.len() == 12
+        // Plan must be read-only.
+        assert std.sys.Fs.read_text(FILE)? == generate([])
+        assert std.sys.Fs.read_text("web.json")? == WEB_SPEC
+
+        // Wrong --expect-rev must be rejected without mutating files.
+        std.sys.Stdio.Capture.clear_stdout()
+        assert cli(["intent","apply",payload.clone(),"--expect-rev","000000000000"])? == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("rev_mismatch")
+
+        // Matching --expect-rev applies atomically and updates both files.
+        std.sys.Stdio.Capture.clear_stdout()
+        assert cli(["intent","apply",payload,"--expect-rev",base_rev])? == 0
+        let applied = std.sys.Stdio.Capture.stdout_text()?
+        assert applied.contains("\"kind\":\"intent_apply\"")
+        let updated_spec = std.sys.Fs.read_text("web.json")?
+        assert bindings(updated_spec,true,true).is_some()
+        assert updated_spec.contains("\"operationId\":\"createComment\"")
+        assert updated_spec.contains("\"operationId\":\"listComments\"")
+        assert updated_spec.contains("\"x-rain-idempotency\":true")
+        assert updated_spec.contains("\"x-rain-window\":true")
+        assert std.sys.Fs.read_text(FILE)?.contains("create_comments")
+    }
+}
