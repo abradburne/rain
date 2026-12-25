@@ -1,14 +1,21 @@
 # Rain
 
-An agent-first web framework for [Blood](https://github.com/anomalyco/blood). Rain generates typed APIs backed by SQLite (default) or PostgreSQL, a migration history, OpenAPI 3.1 and isolated HTTP tests. The CLI and generated server are written in Blood.
+An **AI-first** web framework for [Blood](https://github.com/anomalyco/blood). Rain is built for agents to write, check, probe, audit, debug, and ship typed web apps at maximum speed—with a native stdio MCP server (`rain mcp`), speculative transactional intents with auto-rollback (`rain try`), co-located vertical slices (`add_slice`), zero-server in-memory route probing & security auditing (`rain probe`, `rain audit`), compile-time `Authorized` capabilities, cached dev binaries, SQLite/PostgreSQL migrations, OpenAPI 3.1, and isolated HTTP tests. The CLI and generated server are written in Blood.
 
 [Developer site](https://bloodrain.dev/) · [Guides](https://bloodrain.dev/docs) · [Agent reference](https://bloodrain.dev/llms.txt) · [Website source](https://github.com/abradburne/rain-website)
 
 [Benchmark SQLite writes](https://github.com/abradburne/ember-rain/blob/main/BENCHMARKS.md) and review [checkpoint latency](OPERATIONS.md#sqlite-checkpoint-latency) before changing `RAIN_SQLITE_CHECKPOINT_PAGES`. See `rain inspect` for the accepted range.
 
-## Debug a web request
+## Probe, audit and debug a web request
 
-Run `rain doctor` and `rain watch --once --errors`. Give the response’s X-Request-ID to `rain explain ID` to see where it failed and which jobs followed. Use `rain replay ID` to compare a synthetic request in memory, `rain replay ID --as anonymous`, `--as outsider` or `--duplicate` to probe access and idempotency, or `--test` to generate a Blood test. See [debugging and privacy](DEBUGGING.md).
+Test any route in isolated in-memory SQLite **without booting a server or creating a database**:
+
+```sh
+rain probe POST /tasks --as owner --body '{"title":"Ship"}' --matrix anonymous,outsider,suspended,duplicate --assert-sql-max 5 --save-test task_tests.blood
+rain audit --max-sql 25
+```
+
+For live server requests, run `rain doctor` and `rain watch --once --errors`. Give the response’s `X-Request-ID` to `rain explain ID` to see where it failed and which jobs followed. Use `rain replay ID` to compare a synthetic request in memory, `rain replay ID --as anonymous`, `--as outsider` or `--duplicate` to probe access and idempotency, or `--test` to generate a Blood test. All runtime and debug commands reuse a content-hashed dev binary (`.blood/rain-dev`) so repeated runs execute in milliseconds. See [debugging and privacy](DEBUGGING.md).
 
 ## Start with an API
 
@@ -86,7 +93,7 @@ if (result.meta.next) {
 
 ## Agent workflow
 
-Start in the app directory. Read AGENTS.md and follow the relevant section of the Rain skill. These commands read source files without connecting to a database or executing the project.
+Start in the app directory—or connect your AI client directly to `rain mcp` (native stdio JSON-RPC 2.0 MCP server exposing `rain_context`, `rain_graph`, `rain_try`, `rain_probe`, `rain_audit`, `rain_test`, and `rain_check`).
 
 ```sh
 rain context
@@ -96,17 +103,16 @@ rain context model Task
 rain context route createTask
 rain context views
 rain graph --check
-rain intent plan '{"op":"add_model","name":"Milestone","fields":["title:string"]}'
-rain fix --preview
-rain verify --plan
+rain try '[{"op":"add_model","name":"Milestone","fields":["title:string"]},{"op":"add_slice","method":"get","path":"/milestones","id":"listMilestones","res_model":"Milestone","collection":true,"policy":"authenticated"}]'
+rain probe GET /milestones --matrix anonymous,suspended --assert-status 200 --assert-sql-max 5
+rain audit --max-sql 25
+rain verify --fix --detail
 ```
 
-The Task example uses the plain CRUD tracker above. In a web project look up the public operationId from `rain context routes`. A model can exist without a public route. Use `rain help COMMAND` for syntax, `rain inspect` for the complete model inventory and `rain routes` for OpenAPI.
-
-1. Review the proposed SQL. A brief CRUD preview includes the generated client changes. Check client_comparison.ok for removed or changed signatures even when the dry run succeeds. Omit --brief for the full proposed CRUD contract. Web previews return contract set to null because model generation leaves web.json alone.
-2. Remove both preview flags to apply a single change. Repeating an identical command leaves the project unchanged. Commit rain_generated.blood intact. Its first line records the migration history.
-3. Use `rain test --list -k TEXT` to find tests after locking dependencies. Run `rain test --brief -k TEXT` during development and `rain verify` for the full handoff. Use trusted projects for tests. First tests can resolve Blood dependencies. Commit package.lock. A failing report can include rerun_argv for a focused full diagnostic. Pass that array to a process API without a shell.
-4. Review `rain plan` and `rain status`. Back up before migration. Each pending version and checksum commit in one transaction. Earlier successful versions remain after a failure. Fix the cause and resume with one migrator.
+- **Co-located vertical slices (`add_slice`)**: Instead of editing monolithic `web.json` and `web_app.blood`, `rain intent apply` / `rain try` generates a typed OpenAPI contract and a self-contained `slice_<op>.blood` (`Req_<op>`, `Res_<op>`, `allow_<op>`, `handle_<op>`), automatically wired via `slice_allowed` and `slice_action` in `rain_views.blood`. Multiple features and parallel subagents never collide.
+- **Speculative transactions (`rain try '<JSON>' [--test]`)**: Snapshots touched files, applies the intent, regenerates views/client, runs `blood check` (and optional tests), and **automatically rolls back every change on failure** so broken edits never dirty the checkout.
+- **Compile-time `Authorized` capability**: `web_reply` provides `Authorized` (`Authorized.actor()`, `Authorized.route()`) *only* after `web_allowed` returns `true`. Domain helpers declaring `needs { Authorized }` cannot be called from unauthenticated or unauthorized code paths—enforced by the Blood compiler.
+- **Single-turn verification & affected tests**: `rain verify` runs `check` before `test` to fail fast on type errors. Pass `--fix` to auto-refresh stale local outputs and `--detail` (on `verify` or `test --brief`) to include bounded first-failure output inline. Use `rain test --affected [REV]` to run only tests matching changes since a snapshot.
 
 Read [Agent workflows](AGENT_WORKFLOWS.md) for paging, failure handling, coverage boundaries and measured token counts on Ember.
 

@@ -308,11 +308,11 @@ priv const SPEC_TEXT: str = r####""/%TABLE%":{"get":{"operationId":"list%MODEL%"
 
 priv const GUIDE_TEXT: str = r####"# Rain 0.0.1 · Blood 0.0.22
 
-Start with `rain context`. Search names and public paths with `rain context find TEXT`. Use `rain help COMMAND` for exact syntax. Read the relevant section of [.agents/skills/rain/SKILL.md](.agents/skills/rain/SKILL.md).
+Start with `rain context` or connect via `rain mcp`. Search names and public paths with `rain context find TEXT`. Use `rain help COMMAND` for exact syntax. Read the relevant section of [.agents/skills/rain/SKILL.md](.agents/skills/rain/SKILL.md).
 
-Keep app code in namespace app. Never hand-edit generated files. Keep plain CRUD local. In web apps declare public operations in web.json and authorize them in web_app.blood. Keep credentials, sessions, grants and database URLs private.
+Keep app code in namespace app. Never hand-edit generated files. Keep plain CRUD local. In web apps prefer `rain try` / `rain intent` with `add_slice` for co-located vertical slices (`slice_<op>.blood`), declare `needs { Authorized }` on sensitive helpers, and verify routes in memory with `rain probe` and `rain audit`. Keep credentials, sessions, grants and database URLs private.
 
-Plan with `rain verify --plan`. Run `rain test --brief -k TEXT` while iterating and `rain verify` in a trusted checkout before handoff. Check exit codes and report any checks skipped.
+Iterate fast with `rain test --affected --brief --detail` and `rain verify --fix --detail`. Run full `rain verify` in a trusted checkout before handoff. Check exit codes and report any checks skipped.
 "####
 
 priv const SKILL_TEXT: str = r####"---
