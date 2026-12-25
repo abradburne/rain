@@ -150,6 +150,7 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
     if (args[0] == "version" || args[0] == "--version") && args.len() == 1 {
         return emit("{\"schema_version\":1,\"ok\":true,\"version\":\"0.0.1\"}")?
     }
+    if args[0] == "mcp" && args.len() == 1 { return mcp_serve()? }
     if args[0] == "new" && args.len() == 2 { return create(args[1])? }
     if !std.sys.Fs.exists(FILE)? { return reject("Run from a Rain app root. See rain help","not_in_app","rain help")? }
     let old = std.sys.Fs.read_text(FILE)?
@@ -176,6 +177,7 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
     if args[0] == "context" { return write_agent(context(args,models,history)?)? }
     if args[0] == "graph" { return write_agent(graph_command(args,models,history)?)? }
     if args[0] == "intent" { return intent_command(args,models,history)? }
+    if args[0] == "try" { return try_command(args,models,history)? }
     if args[0] == "web" && args.len() == 2 && args[1] == "--source" {
         std.sys.Stdio.write_out(WEB_RUNTIME_TEXT)?
         return 0

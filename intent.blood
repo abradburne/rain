@@ -342,7 +342,7 @@ priv fn generate_slice_source(op: IntentOp, models: Vec<Model>) -> Option<str> {
     }
     out.push("priv fn allow_${op.id}($allow_user, _req: http.Request$id_param) -> bool needs { sql.Db } fails { sql.Error } {\n")
     out.push("    $allow_body\n}\n\n")
-    out.push("priv fn handle_${op.id}(_user: Principal, req: http.Request$id_param) -> http.Response needs { Trace, sql.Db, Live, std.sys.Clock } fails { sql.Error } {\n")
+    out.push("priv fn handle_${op.id}(_user: Principal, req: http.Request$id_param) -> http.Response needs { Authorized, Trace, sql.Db, Live, std.sys.Clock } fails { sql.Error } {\n")
     if op.collection && !op.res_model.is_empty() {
         out.push("    let q = ${op.res_model}Query {}\n")
         out.push("    q.collection(req, collection_op_${op.id}())?\n")

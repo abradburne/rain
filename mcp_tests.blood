@@ -1,0 +1,52 @@
+namespace rain
+
+test "mcp handles initialize, notifications, ping, tools/list and parse errors" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+        let init = mcp_handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)? ?? ""
+        assert init.contains("\"protocolVersion\":\"2024-11-05\"")
+        assert init.contains("\"name\":\"rain\"")
+        assert mcp_handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)?.is_none()
+        let pong = mcp_handle_line(r#"{"jsonrpc":"2.0","id":"p1","method":"ping"}"#)? ?? ""
+        assert pong == r#"{"jsonrpc":"2.0","id":"p1","result":{}}"#
+        let tools = mcp_handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)? ?? ""
+        assert tools.contains("rain_context") && tools.contains("rain_try") && tools.contains("rain_probe") && tools.contains("rain_audit")
+        let bad = mcp_handle_line("not json")? ?? ""
+        assert bad.contains("-32700")
+        let unknown = mcp_handle_line(r#"{"jsonrpc":"2.0","id":3,"method":"nope"}"#)? ?? ""
+        assert unknown.contains("-32601")
+    }
+}
+
+test "mcp tools/call dispatches rain_context and rain_try with rollback on failure" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+        std.sys.write_text(FILE,generate([]))?
+        std.sys.write_text("web.json",WEB_SPEC)?
+        std.sys.write_text("rain_web.blood",WEB_RUNTIME_TEXT)?
+        std.sys.write_text("web_app.blood",WEB_POLICY_TEXT)?
+        std.sys.write_text("jobs.blood",WORKERS_TEXT)?
+        std.sys.Fs.make_dir_all("views")?
+        std.sys.write_text("views/home.rain","<h1>Home</h1>")?
+
+        let ctx_res = mcp_handle_line(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"rain_context","arguments":{"action":"overview"}}}"#)? ?? ""
+        assert ctx_res.contains("\"isError\":false")
+        assert ctx_res.contains("overview")
+
+        // Speculative try with valid slice succeeds and writes slice file.
+        let try_req = r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"rain_try","arguments":{"ops_json":"[{\"op\":\"add_model\",\"name\":\"Note\",\"fields\":[\"body:string\"]},{\"op\":\"add_slice\",\"method\":\"get\",\"path\":\"/notes\",\"id\":\"listNotes\",\"res_model\":\"Note\",\"collection\":true,\"policy\":\"authenticated\"}]"}}}"#
+        let try_res = mcp_handle_line(try_req)? ?? ""
+        assert try_res.contains("\"isError\":false")
+        assert std.sys.Fs.exists("slice_listNotes.blood")?
+
+        // Speculative try with invalid view breaks views() and rolls back everything cleanly.
+        std.sys.write_text("views/home.rain","<a href='{@bad}'>")?
+        let before_gen = std.sys.Fs.read_text(FILE)?
+        let before_spec = std.sys.Fs.read_text("web.json")?
+        let fail_req = r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"rain_try","arguments":{"ops_json":"[{\"op\":\"add_slice\",\"method\":\"post\",\"path\":\"/notes\",\"id\":\"createNote\",\"req\":[\"body:string\"]}]"}}}"#
+        let fail_res = mcp_handle_line(fail_req)? ?? ""
+        assert fail_res.contains("\"isError\":true")
+        assert fail_res.contains("rolled_back")
+        assert !std.sys.Fs.exists("slice_createNote.blood")?
+        assert std.sys.Fs.read_text(FILE)? == before_gen
+        assert std.sys.Fs.read_text("web.json")? == before_spec
+    }
+}

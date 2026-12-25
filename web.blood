@@ -8,6 +8,19 @@ pub struct Principal {
     pub name: str,
 }
 
+/// Compile-time authorization capability provided only after `web_allowed` approves a request.
+/// App helpers that declare `needs { Authorized }` cannot be called from unauthenticated or
+/// unauthorized code paths.
+pub service Authorized {
+    fn actor() -> Principal
+    fn route() -> u32
+}
+
+priv layer Granted(actor: Principal, route: u32): Authorized {
+    fn actor() -> Principal { actor.clone() }
+    fn route() -> u32 { route }
+}
+
 /// Only a participating owner can edit a shared audience. Fixed sets never change.
 @derive(Copy, Eq)
 pub enum Audience { Open, Restricted, Fixed }
@@ -1452,7 +1465,9 @@ priv fn web_reply(req: http.Request, token: str, registration: str) -> http.Resp
     if !web_allowed(user,req)? { Trace.mark(.PolicyDenied); return forbidden() }
     Trace.mark(.PolicyPassed)
     Trace.mark(.Handler)
-    web_action(user,req)?
+    provide { Granted(user.clone(), route) } {
+        web_action(user,req)?
+    }
 }
 
 priv fn guarded(req: http.Request, token: str, registration: str) -> http.Response needs { Cookies, Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace } {
@@ -2678,6 +2693,15 @@ test "native forms require CSRF and redirect after logout" {
         assert as_user(cookie,.Get,"/auth/me").status == 401
     }
 }
+priv fn authorized_actor_id() -> i64 needs { Authorized } { Authorized.actor().id }
+
+test "compile-time Authorized capability exposes granted actor and route" {
+    provide { Granted(Principal { id:42, name:"Ada" }, 7u32) } {
+        assert authorized_actor_id() == 42
+        assert Authorized.actor().name == "Ada"
+        assert Authorized.route() == 7u32
+    }
+}
 "######
 
 priv const WEB_POLICY_TEXT: str = r######"namespace app
@@ -2701,7 +2725,7 @@ priv fn web_allowed(user: Principal, req: http.Request) -> bool needs { sql.Db }
 
 priv fn web_subscribe(user: Principal, topic: i64) -> bool needs { sql.Db } fails { sql.Error } { topic == user.id }
 
-priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { Trace, sql.Db, Live, std.sys.Clock } fails { sql.Error } {
+priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { Authorized, Trace, sql.Db, Live, std.sys.Clock } fails { sql.Error } {
     if slice_action(user, req)? is .Some(res) { return res }
     // Match typed_route(req) to handle routes declared with x-rain-route in web.json.
     forbidden()

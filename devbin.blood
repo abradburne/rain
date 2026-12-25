@@ -53,6 +53,32 @@ priv fn run_dev_app(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process } 
     }
 }
 
+priv fn capture_dev_app(args: Vec<str>) -> AgentReport needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let argv: Vec<str> = match ensure_dev_binary()? {
+        .Ready(path) => {
+            let v: Vec<str> = [path]
+            for a in args { v.push(a.clone()) }
+            v
+        },
+        .BuildFailed(_) => return agent_error("build_failed","Failed to build app dev binary. Run blood check.","blood check"),
+        .Unavailable => {
+            let v: Vec<str> = ["blood","run","--dev","--"]
+            for a in args { v.push(a.clone()) }
+            v
+        },
+    }
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run_status(cmd) ?? return agent_error("dev_run_failed","Could not execute cached dev binary.","rain doctor")
+    let status_code = if out.status is .Code { code } { code } else { 1u8 }
+    let body = out.stdout.trim().clone()
+    if body.is_empty() {
+        return agent_error("empty_output",bounded_detail(out.stderr, 400),"rain doctor")
+    }
+    AgentReport { status:status_code, body }
+}
+
 test "dev binary digest check detects missing and mismatched digests" {
     provide { std.sys.MemFs } {
         assert !dev_binary_matches("abc123")?

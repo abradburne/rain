@@ -1,0 +1,334 @@
+namespace rain
+
+// Speculative transactional apply + verify + auto-rollback (`rain try '<JSON>' [--test]`)
+// and native stdio JSON-RPC 2.0 MCP server (`rain mcp`).
+
+priv struct FileBackup {
+    path: str,
+    existed: bool,
+    content: str,
+}
+
+priv fn snapshot_file(path: str) -> FileBackup needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if std.sys.Fs.exists(path)? {
+        return FileBackup { path:path.clone(), existed:true, content:std.sys.Fs.read_text(path)? }
+    }
+    FileBackup { path:path.clone(), existed:false, content:"" }
+}
+
+priv fn restore_backups(backups: Vec<FileBackup>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for b in backups {
+        if b.existed {
+            std.sys.Fs.write_atomic(b.path, std.bytes.of_str(b.content))?
+        } else if std.sys.Fs.exists(b.path)? {
+            std.sys.Fs.remove(b.path)?
+        }
+    }
+}
+
+priv fn try_intent_report(ops_json: str, run_test: bool, models: Vec<Model>, history: Vec<Model>) -> AgentReport
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed }
+{
+    let .Some(ops) = parse_intents(ops_json) else {
+        return agent_error("invalid_intent","Expected a JSON intent object or non-empty array of up to 32 intent objects","rain help intent")
+    }
+    let backups: Vec<FileBackup> = [
+        snapshot_file(FILE)?,
+        snapshot_file("web.json")?,
+        snapshot_file("rain_views.blood")?,
+        snapshot_file("rain_client.ts")?,
+    ]
+    for op in ops {
+        if op.op == "add_slice" && valid_name(op.id) {
+            backups.push(snapshot_file(slice_filename(op.id))?)
+        }
+    }
+
+    let has_spec = std.sys.Fs.exists("web.json")?
+    let has_web = std.sys.Fs.exists("rain_web.blood")?
+    if has_spec != has_web {
+        return agent_error("incomplete_web","The web runtime and web.json must both be present.","rain runtime --check")
+    }
+    let web = has_web
+    let next_history = history.clone()
+    let next_spec = if web { std.sys.Fs.read_text("web.json")? } else { "" }
+    let pending_slices: Vec<(str, str)> = []
+    let schema_changed = false
+    let contract_changed = false
+
+    for item in ops {
+        if item.op == "add_model" || item.op == "add_fields" || item.op == "add_index" || item.op == "add_unique" {
+            let gen_op = match item.op { "add_model" => "create", "add_fields" => "add", "add_index" => "index", _ => "unique" }
+            let target = if item.op == "add_model" { item.name.clone() } else { item.model.clone() }
+            if target.is_empty() || item.fields.is_empty() {
+                return agent_error("invalid_intent","Intent ${item.op} requires target model name and non-empty fields","rain help intent")
+            }
+            let m = Model { op:gen_op, name:target.clone(), fields:item.fields.clone() }
+            let encoded = std.json.encode(m)
+            let dup = for existing in next_history { if std.json.encode(existing) == encoded { break true } } else { false }
+            if dup { continue }
+            if step_if_valid(next_history, m).is_none() {
+                return agent_error("invalid_change","Invalid schema intent ${item.op} on $target","rain context models")
+            }
+            next_history.push(move m)
+            schema_changed = true
+        } else if item.op == "add_route" || item.op == "add_slice" {
+            if !web { return agent_error("web_required","${item.op} requires a web app. Run rain web first.","rain help web") }
+            let .Some(cur_models) = project(next_history) else { return agent_error("invalid_schema","Invalid schema","rain inspect") }
+            let .Some(updated) = insert_web_route(next_spec, item, cur_models) else {
+                return agent_error("invalid_route_intent","Invalid ${item.op} intent for ${item.id}","rain context routes")
+            }
+            if item.op == "add_slice" {
+                let sfile = slice_filename(item.id)
+                if std.sys.Fs.exists(sfile)? {
+                    return agent_error("slice_exists","Slice file $sfile already exists","rain context routes")
+                }
+                let .Some(src) = generate_slice_source(item, cur_models) else {
+                    return agent_error("invalid_slice_intent","Invalid slice options for ${item.id}","rain help intent")
+                }
+                pending_slices.push((move sfile, move src))
+            }
+            next_spec = move updated
+            contract_changed = true
+        } else {
+            return agent_error("unknown_intent_op","Unknown intent op '${item.op}'","rain help intent")
+        }
+    }
+
+    let .Some(after_models) = project(next_history) else { return agent_error("invalid_schema","Invalid resulting schema","rain inspect") }
+    if schema_changed { std.sys.Fs.write_atomic(FILE, std.bytes.of_str(generate(next_history)))? }
+    if contract_changed { std.sys.Fs.write_atomic("web.json", std.bytes.of_str(next_spec))? }
+    let slice_files: Vec<str> = []
+    for (sfile, ssrc) in pending_slices {
+        std.sys.Fs.write_atomic(sfile, std.bytes.of_str(ssrc))?
+        slice_files.push(sfile.clone())
+    }
+    if web && (contract_changed || schema_changed || !slice_files.is_empty()) && std.sys.Fs.exists("views")? {
+        if views(false,true)? != 0 {
+            restore_backups(backups)?
+            return AgentReport { status:1, body:r#"{"schema_version":1,"ok":false,"kind":"try","rolled_back":true,"failed":"views","error":"View/client generation failed; rolled back all changes"}"# }
+        }
+    } else if !web && schema_changed && std.sys.Fs.exists("rain_client.ts")? {
+        if bindings(openapi(render(after_models)),false,true) is .Some(bound) {
+            if write_client(bound.client,false,true,bound.count)? != 0 {
+                restore_backups(backups)?
+                return AgentReport { status:1, body:r#"{"schema_version":1,"ok":false,"kind":"try","rolled_back":true,"failed":"client","error":"Client generation failed; rolled back all changes"}"# }
+            }
+        }
+    }
+
+    if std.sys.Fs.exists("package.lock")? {
+        let chk = verify_types(true)
+        if chk.status != 0 {
+            restore_backups(backups)?
+            return AgentReport { status:1, body:"{\"schema_version\":1,\"ok\":false,\"kind\":\"try\",\"rolled_back\":true,\"failed\":\"check\",\"report\":${chk.body}}" }
+        }
+        if run_test {
+            let tst = brief_tests(["blood","--json","test"],true)
+            if tst.status != 0 {
+                restore_backups(backups)?
+                return AgentReport { status:1, body:"{\"schema_version\":1,\"ok\":false,\"kind\":\"try\",\"rolled_back\":true,\"failed\":\"test\",\"report\":${tst.body}}" }
+            }
+        }
+    }
+
+    let next = if !slice_files.is_empty() { "Edit ${std.text.join(slice_files,", ")} and run rain probe" } else { "rain verify" }
+    AgentReport {
+        status:0,
+        body:"{\"schema_version\":1,\"ok\":true,\"kind\":\"try\",\"rolled_back\":false,\"checked\":${std.sys.Fs.exists("package.lock")?},\"tested\":$run_test,\"slices\":${std.json.encode(slice_files)},\"next\":${std.json.encode(next)}}",
+    }
+}
+
+priv fn try_command(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed }
+{
+    if args.len() < 2 || args.len() > 3 {
+        return reject("Expected rain try '<JSON>' [--test]","try_usage","rain help try")?
+    }
+    let run_test = args.len() == 3 && args[2] == "--test"
+    if args.len() == 3 && !run_test {
+        return reject("Expected rain try '<JSON>' [--test]","try_usage","rain help try")?
+    }
+    write_agent(try_intent_report(args[1],run_test,models,history)?)?
+}
+
+priv const MCP_TOOLS_JSON: str = r####"[
+  {"name":"rain_context","description":"Read-only bounded project discovery (overview, find, models, model, routes, route, collection, views, snapshot, since).","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["overview","find","models","model","routes","route","collection","views","snapshot","since"]},"arg":{"type":"string"}}}},
+  {"name":"rain_graph","description":"Query semantic application graph, run static policy/contract checks, or analyze model impact.","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["overview","check","target","impact"]},"target":{"type":"string"},"action":{"type":"string"}}}},
+  {"name":"rain_try","description":"Speculatively apply a compact JSON intent (add_model, add_fields, add_index, add_unique, add_route, add_slice), regenerate views/client, run blood check (and optional tests), and auto-rollback on any failure.","inputSchema":{"type":"object","properties":{"ops_json":{"type":"string"},"test":{"type":"boolean"}},"required":["ops_json"]}},
+  {"name":"rain_probe","description":"Execute any web route in isolated in-memory SQLite with SQL counts, trace stages, jobs, live topics and optional security/idempotency matrix.","inputSchema":{"type":"object","properties":{"method":{"type":"string"},"path":{"type":"string"},"as_role":{"type":"string"},"body":{"type":"string"},"keyed":{"type":"boolean"},"matrix":{"type":"string"},"assert_status":{"type":"integer"},"assert_sql_max":{"type":"integer"},"save_test":{"type":"string"}},"required":["method","path"]}},
+  {"name":"rain_audit","description":"Sweep all mounted custom routes in isolated memory for anonymous, suspended, outsider access and SQL statement budgets.","inputSchema":{"type":"object","properties":{"max_sql":{"type":"integer"}}}},
+  {"name":"rain_test","description":"Run tests with compact single-turn diagnostics (brief) or list test names.","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["brief","list"]},"filter":{"type":"string"},"detail":{"type":"boolean"}}}},
+  {"name":"rain_check","description":"Run fast Blood type checking with bounded inline failure diagnostics.","inputSchema":{"type":"object","properties":{"detail":{"type":"boolean"}}}}
+]"####
+
+priv fn json_id_raw(root: std.json.DocNode) -> Option<str> {
+    let .Some(id) = root.get("id") else { return .None }
+    if id.as_i64() is .Some(n) { return .Some(std.text.show(n)) }
+    if id.as_str() is .Some(s) { return .Some(std.json.encode(s)) }
+    .None
+}
+
+priv fn mcp_ok(id_raw: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result_json}"
+}
+
+priv fn mcp_err(id_raw: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":$code,\"message\":${std.json.encode(message)}}}"
+}
+
+priv fn mcp_tool_result(id_raw: str, report: AgentReport) -> str {
+    let is_err = report.status != 0
+    let content = "[{\"type\":\"text\",\"text\":${std.json.encode(report.body)}}]"
+    mcp_ok(id_raw, "{\"content\":$content,\"isError\":$is_err}")
+}
+
+priv fn load_app_state() -> Option<(Vec<Model>, Vec<Model>)> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(FILE)? { return .None }
+    let old = std.sys.Fs.read_text(FILE)?
+    if !old.starts_with("// rain 0.0.1 ") { return .None }
+    let header = std.text.split_once(old, "\n") ?? return .None
+    let history = std.json.decode<Vec<Model>>(header.before.replace("// rain 0.0.1 ", "")) ?? return .None
+    let .Some(models) = project(history) else { return .None }
+    .Some((models, history))
+}
+
+priv fn mcp_call_tool(name: str, args_node: std.json.DocNode) -> AgentReport
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed }
+{
+    let .Some((models, history)) = load_app_state()? else {
+        return agent_error("not_in_app","Run rain mcp from a Rain app root.","rain help")
+    }
+    if name == "rain_context" {
+        let action = property(args_node,"action")
+        let arg = property(args_node,"arg")
+        let argv: Vec<str> = ["context"]
+        if action == "snapshot" { argv.push("--snapshot") }
+        else if action == "since" { argv.push("--since"); argv.push(arg) }
+        else if !action.is_empty() && action != "overview" {
+            argv.push(action)
+            if !arg.is_empty() { argv.push(arg) }
+        }
+        return context(argv,models,history)?
+    }
+    if name == "rain_graph" {
+        let mode = property(args_node,"mode")
+        let target = property(args_node,"target")
+        let action = property(args_node,"action")
+        let argv: Vec<str> = ["graph"]
+        if mode == "check" { argv.push("--check") }
+        else if mode == "target" && !target.is_empty() { argv.push(target) }
+        else if mode == "impact" && !target.is_empty() {
+            argv.push(target); argv.push("--impact")
+            if !action.is_empty() { argv.push(action) }
+        }
+        return graph_command(argv,models,history)?
+    }
+    if name == "rain_try" {
+        let ops_json = property(args_node,"ops_json")
+        let run_test = args_node.get("test") is .Some(t) && (t.as_bool() ?? false)
+        return try_intent_report(ops_json,run_test,models,history)?
+    }
+    if name == "rain_probe" {
+        let method = property(args_node,"method")
+        let path = property(args_node,"path")
+        let argv: Vec<str> = ["probe",method,path]
+        let as_role = property(args_node,"as_role")
+        if !as_role.is_empty() { argv.push("--as"); argv.push(as_role) }
+        if args_node.get("body") is .Some(b) && b.as_str() is .Some(bs) { argv.push("--body"); argv.push(bs.clone()) }
+        if args_node.get("keyed") is .Some(k) && (k.as_bool() ?? false) { argv.push("--keyed") }
+        let matrix = property(args_node,"matrix")
+        if !matrix.is_empty() { argv.push("--matrix"); argv.push(matrix) }
+        if args_node.get("assert_status") is .Some(s) && s.as_i64() is .Some(n) { argv.push("--assert-status"); argv.push(std.text.show(n)) }
+        if args_node.get("assert_sql_max") is .Some(s) && s.as_i64() is .Some(n) { argv.push("--assert-sql-max"); argv.push(std.text.show(n)) }
+        let save = property(args_node,"save_test")
+        if !save.is_empty() { argv.push("--save-test"); argv.push(save) }
+        return capture_dev_app(argv)?
+    }
+    if name == "rain_audit" {
+        let argv: Vec<str> = ["audit"]
+        if args_node.get("max_sql") is .Some(s) && s.as_i64() is .Some(n) { argv.push("--max-sql"); argv.push(std.text.show(n)) }
+        return capture_dev_app(argv)?
+    }
+    if name == "rain_test" {
+        let mode = property(args_node,"mode")
+        let filter = property(args_node,"filter")
+        let detail = args_node.get("detail") is .Some(d) && (d.as_bool() ?? false)
+        if mode == "list" {
+            let argv: Vec<str> = ["blood","--json","test","--list"]
+            let norm: Vec<str> = ["test","--list"]
+            if !filter.is_empty() { argv.push("-k"); argv.push(filter.clone()); norm.push("-k"); norm.push(filter) }
+            let cmd = std.sys.argv_command(argv)
+            cmd.stdout = .Capture; cmd.stderr = .Capture
+            let out = std.sys.Process.run_status(cmd) ?? return agent_error("test_runner_failed","Could not list tests","rain test --list")
+            let status_code = if out.status is .Code { code } { code } else { 1u8 }
+            return test_names(out.stdout,status_code,norm,norm.len())
+        }
+        let argv: Vec<str> = ["blood","--json","test"]
+        if !filter.is_empty() { argv.push("-k"); argv.push(filter) }
+        return brief_tests(argv,detail)
+    }
+    if name == "rain_check" {
+        let detail = args_node.get("detail") is .Some(d) && (d.as_bool() ?? true)
+        return verify_types(detail)
+    }
+    agent_error("unknown_tool","Unknown MCP tool '$name'","tools/list")
+}
+
+priv fn mcp_handle_line(line: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed }
+{
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return .None }
+    let doc = std.json.Doc.parse(trimmed) ?? return .Some(mcp_err("null",-32700,"Parse error"))
+    let root = doc.root()
+    let method = property(root,"method")
+    let .Some(id_raw) = json_id_raw(root) else {
+        // JSON-RPC notification (no id): no response.
+        return .None
+    }
+    if method == "initialize" {
+        return .Some(mcp_ok(id_raw, r#"{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"rain","version":"0.0.1"}}"#))
+    }
+    if method == "ping" {
+        return .Some(mcp_ok(id_raw, "{}"))
+    }
+    if method == "tools/list" {
+        return .Some(mcp_ok(id_raw, "{\"tools\":$MCP_TOOLS_JSON}"))
+    }
+    if method == "tools/call" {
+        let .Some(params) = root.get("params") else { return .Some(mcp_err(id_raw,-32602,"Missing params")) }
+        let tool = property(params,"name")
+        let args_doc = std.json.Doc.parse("{}") ?? return .Some(mcp_err(id_raw,-32603,"Internal JSON error"))
+        let args_node = params.get("arguments") ?? args_doc.root()
+        let report = mcp_call_tool(tool, args_node)?
+        return .Some(mcp_tool_result(id_raw, report))
+    }
+    .Some(mcp_err(id_raw,-32601,"Method not found: $method"))
+}
+
+priv fn mcp_serve() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    let pending = ""
+    loop {
+        buf.clear()
+        let n = std.sys.Stdio.read_in(mut buf)?
+        if n == 0 {
+            if !pending.trim().is_empty() {
+                if mcp_handle_line(pending)? is .Some(reply) {
+                    std.sys.Stdio.write_out("$reply\n")?
+                }
+            }
+            return 0u8
+        }
+        let chunk = std.bytes.to_str(buf.view_of()) ?? ""
+        pending.push(chunk)
+        while (try std.text.split_once(pending,"\n")) is .Ok(pair) {
+            let line = pair.before.clone()
+            pending = pair.after.clone()
+            if mcp_handle_line(line)? is .Some(reply) {
+                std.sys.Stdio.write_out("$reply\n")?
+            }
+        }
+    }
+}
