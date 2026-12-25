@@ -172,6 +172,28 @@ priv fn compile_template(name: str, src: str, mut scripts: Vec<str>, mut styles:
     .Some(move text)
 }
 
+priv fn generate_slice_dispatch(shapes: Vec<ClientShape>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let allow_arms = ""
+    let action_arms = ""
+    let count = 0u64
+    for shape in shapes {
+        if builtin_web_path(shape.path) { continue }
+        if !std.sys.Fs.exists(slice_filename(shape.name))? { continue }
+        count += 1
+        if shape.path.contains("{id}") {
+            allow_arms.push("        .Some(.Op_${shape.name}(id)) => .Some(allow_${shape.name}(user, req, id)?),\n")
+            action_arms.push("        .Some(.Op_${shape.name}(id)) => .Some(handle_${shape.name}(user, req, id)?),\n")
+        } else {
+            allow_arms.push("        .Some(.Op_${shape.name}) => .Some(allow_${shape.name}(user, req)?),\n")
+            action_arms.push("        .Some(.Op_${shape.name}) => .Some(handle_${shape.name}(user, req)?),\n")
+        }
+    }
+    if count == 0 {
+        return "\npriv fn slice_allowed(_user: Principal, _req: http.Request) -> Option<bool> needs { sql.Db } fails { sql.Error } { .None }\n\npriv fn slice_action(_user: Principal, _req: http.Request) -> Option<http.Response> needs { Trace, sql.Db, Live, std.sys.Clock } fails { sql.Error } { .None }\n"
+    }
+    "\npriv fn slice_allowed(user: Principal, req: http.Request) -> Option<bool> needs { sql.Db } fails { sql.Error } {\n    match typed_route(req) {\n$allow_arms        _ => .None,\n    }\n}\n\npriv fn slice_action(user: Principal, req: http.Request) -> Option<http.Response> needs { Trace, sql.Db, Live, std.sys.Clock } fails { sql.Error } {\n    match typed_route(req) {\n$action_arms        _ => .None,\n    }\n}\n"
+}
+
 priv fn views(check: bool, quiet: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let files: Vec<str> = []
     for entry in std.sys.Fs.list("views")? {
@@ -195,8 +217,9 @@ priv fn views(check: bool, quiet: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio 
     let pending: Option<Bindings> = .None
     if std.sys.Fs.exists("web.json")? {
         let spec = std.sys.Fs.read_text("web.json")?
-        let .Some(routes) = bindings(spec,true) else { return reject("Invalid web.json. Check paths, methods and unique operationIds","invalid_contract","rain routes")? }
+        let .Some(routes) = bindings(spec,true,true) else { return reject("Invalid web.json. Check paths, methods and unique operationIds","invalid_contract","rain routes")? }
         output.push(routes.server)
+        output.push(generate_slice_dispatch(routes.shapes)?)
         pending = .Some(move routes)
         if spec.contains("\"#####") { return reject("Invalid template delimiter in web.json","invalid_contract","rain routes")? }
         output.push("priv fn web_contract() -> str { r#####\"${spec.trim()}\"##### }\n")

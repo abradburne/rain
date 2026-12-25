@@ -13,6 +13,16 @@ priv struct IntentOp {
     idempotent: bool = false,
     transfer: bool = false,
     upload: bool = false,
+    collection: bool = false,
+    public: bool = false,
+    status: i64 = 0,
+    req: Vec<str> = [],
+    res: Vec<str> = [],
+    res_model: str = "",
+    res_array: bool = false,
+    sort: Vec<str> = [],
+    filters: Vec<str> = [],
+    policy: str = "deny",
 }
 
 @derive(std.Json)
@@ -112,13 +122,98 @@ priv fn json_insert_field(src: str, obj_open: u64, obj_end: u64, key: str, value
     "${src[..obj_end]}$sep$entry\n${src[obj_end..]}"
 }
 
-priv fn build_route_operation(op: IntentOp) -> Option<str> {
+priv struct TypedField {
+    name: str,
+    kind: str,
+    optional: bool,
+}
+
+priv fn parse_typed_field(raw: str) -> Option<TypedField> {
+    let pair = std.text.split_once(raw.trim(),":") ?? return .None
+    let raw_name = pair.before.trim()
+    let optional = raw_name.ends_with("?")
+    let name = if optional { raw_name[..raw_name.len()-1].clone() } else { raw_name.clone() }
+    let kind = pair.after.trim().clone()
+    if !valid_name(name) { return .None }
+    if kind != "string" && kind != "integer" && kind != "boolean" && kind != "float" { return .None }
+    .Some(TypedField { name, kind, optional })
+}
+
+priv fn openapi_type(kind: str) -> str {
+    if kind == "float" { "number" } else { kind.clone() }
+}
+
+priv fn blood_type(kind: str) -> str {
+    match kind {
+        "integer" => "i64",
+        "boolean" => "bool",
+        "float" => "f64",
+        _ => "str",
+    }
+}
+
+priv fn model_typed_fields(model_name: str, models: Vec<Model>) -> Option<Vec<TypedField>> {
+    for m in models {
+        if m.name != model_name { continue }
+        let out: Vec<TypedField> = [TypedField { name:"id", kind:"integer", optional:false }]
+        for f in m.fields {
+            let pair = std.text.split_once(f,":") ?? return .None
+            let k = if reference(pair.after) { "integer" } else { pair.after.clone() }
+            out.push(TypedField { name:pair.before.clone(), kind:k, optional:false })
+        }
+        return .Some(move out)
+    }
+    .None
+}
+
+priv fn object_schema_json(fields: Vec<TypedField>) -> str {
+    if fields.is_empty() { return r#"{"type":"object"}"# }
+    let props: Vec<str> = []
+    let reqs: Vec<str> = []
+    for f in fields {
+        props.push("${std.json.encode(f.name)}:{\"type\":\"${openapi_type(f.kind)}\"}")
+        if !f.optional { reqs.push(std.json.encode(f.name)) }
+    }
+    let req_part = if reqs.is_empty() { "" } else { ",\"required\":[${std.text.join(reqs,",")}]" }
+    "{\"type\":\"object\",\"properties\":{${std.text.join(props,",")}}$req_part}"
+}
+
+priv fn page_meta_schema() -> str {
+    r#"{"type":"object","properties":{"size":{"type":"integer"},"sort":{"type":"string"},"previous":{"type":"string"},"next":{"type":"string"},"page":{"type":"integer"},"total":{"type":"integer"},"pages":{"type":"integer"},"base":{"type":"string"}},"required":["size","sort","previous","next","page","total","pages","base"]}"#
+}
+
+priv fn resolve_response_fields(op: IntentOp, models: Vec<Model>) -> Option<Vec<TypedField>> {
+    if !op.res_model.is_empty() && !op.res.is_empty() { return .None }
+    if !op.res_model.is_empty() { return model_typed_fields(op.res_model, models) }
+    let out: Vec<TypedField> = []
+    for raw in op.res {
+        let .Some(f) = parse_typed_field(raw) else { return .None }
+        out.push(move f)
+    }
+    .Some(move out)
+}
+
+priv fn resolve_request_fields(op: IntentOp) -> Option<Vec<TypedField>> {
+    let out: Vec<TypedField> = []
+    for raw in op.req {
+        let .Some(f) = parse_typed_field(raw) else { return .None }
+        out.push(move f)
+    }
+    .Some(move out)
+}
+
+priv fn build_route_operation(op: IntentOp, models: Vec<Model>) -> Option<str> {
     let verb = std.text.lower(op.method.trim())
     if verb != "get" && verb != "post" && verb != "put" && verb != "delete" { return .None }
     if !route_path(op.path) || builtin_web_path(op.path) || !valid_name(op.id) { return .None }
-    if op.window && verb != "get" { return .None }
+    if op.window && (verb != "get" || op.collection) { return .None }
+    if op.collection && verb != "get" { return .None }
     if op.idempotent && (verb != "post" || op.upload) { return .None }
     if op.upload && verb != "post" { return .None }
+    if op.status != 0 && (op.status < 200 || op.status > 299) { return .None }
+
+    let .Some(req_fields) = resolve_request_fields(op) else { return .None }
+    let .Some(res_fields) = resolve_response_fields(op, models) else { return .None }
 
     let params: Vec<str> = []
     if op.path.contains("{id}") {
@@ -126,6 +221,23 @@ priv fn build_route_operation(op: IntentOp) -> Option<str> {
     }
     if op.window {
         params.push(r#"{"in":"query","name":"cursor","required":false,"schema":{"type":"string"}}"#)
+    }
+    if op.collection {
+        let sorts: Vec<str> = if op.sort.is_empty() { ["-id","id"] } else { op.sort.clone() }
+        for s in sorts {
+            let bare = if s.starts_with("-") { s[1..].clone() } else { s.clone() }
+            if !valid_name(bare) { return .None }
+        }
+        let default_sort = sorts[0].clone()
+        params.push(r#"{"in":"query","name":"size","required":false,"schema":{"type":"integer","minimum":1,"maximum":100,"default":25}}"#)
+        params.push(r#"{"in":"query","name":"page","required":false,"schema":{"type":"integer","minimum":1,"maximum":1000000}}"#)
+        params.push(r#"{"in":"query","name":"before","required":false,"schema":{"type":"integer","minimum":1}}"#)
+        params.push(r#"{"in":"query","name":"after","required":false,"schema":{"type":"integer","minimum":1}}"#)
+        params.push("{\"in\":\"query\",\"name\":\"sort\",\"required\":false,\"schema\":{\"type\":\"string\",\"enum\":${std.json.encode(sorts)},\"default\":${std.json.encode(default_sort)}}}")
+        for raw_f in op.filters {
+            let .Some(ff) = parse_typed_field(raw_f) else { return .None }
+            params.push("{\"in\":\"query\",\"name\":${std.json.encode(ff.name)},\"required\":false,\"schema\":{\"type\":\"${openapi_type(ff.kind)}\"}}")
+        }
     }
     if verb != "get" {
         params.push(r#"{"in":"header","name":"X-CSRF-Token","required":true,"schema":{"type":"string"}}"#)
@@ -138,7 +250,9 @@ priv fn build_route_operation(op: IntentOp) -> Option<str> {
     }
 
     let parts: Vec<str> = ["\"operationId\":${std.json.encode(op.id)}","\"x-rain-route\":true"]
+    if op.public { parts.push("\"security\":[]") }
     if op.window { parts.push("\"x-rain-window\":true") }
+    if op.collection { parts.push("\"x-rain-collection\":true") }
     if op.idempotent { parts.push("\"x-rain-idempotency\":true") }
     if op.transfer { parts.push("\"x-rain-transfer\":true") }
     if !params.is_empty() { parts.push("\"parameters\":[${std.text.join(params,",")}]") }
@@ -146,16 +260,31 @@ priv fn build_route_operation(op: IntentOp) -> Option<str> {
         if op.upload {
             parts.push(r#""requestBody":{"required":true,"content":{"application/octet-stream":{"schema":{"type":"string","format":"binary"}}}}"#)
         } else {
-            parts.push(r#""requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object"}}}}"#)
+            let req_schema = object_schema_json(req_fields)
+            parts.push("\"requestBody\":{\"required\":true,\"content\":{\"application/json\":{\"schema\":$req_schema}}}")
         }
     }
+    let ok_code = if op.status != 0 { std.text.show(op.status) }
+        else if verb == "post" { "201" }
+        else if verb == "delete" { "204" }
+        else { "200" }
     let responses: Vec<str> = []
-    if verb == "post" {
-        responses.push(r#""201":{"description":"Created","content":{"application/json":{"schema":{"type":"object"}}}}"#)
-    } else if verb == "delete" {
-        responses.push(r#""204":{"description":"Deleted"}"#)
+    if ok_code == "204" {
+        responses.push("\"204\":{\"description\":\"Deleted\"}")
     } else {
-        responses.push(r#""200":{"description":"OK","content":{"application/json":{"schema":{"type":"object"}}}}"#)
+        let item_schema = object_schema_json(res_fields)
+        let res_schema = if op.collection {
+            "{\"type\":\"object\",\"properties\":{\"items\":{\"type\":\"array\",\"items\":$item_schema},\"meta\":${page_meta_schema()}},\"required\":[\"items\",\"meta\"]}"
+        } else if op.res_array {
+            "{\"type\":\"array\",\"items\":$item_schema}"
+        } else {
+            item_schema
+        }
+        let desc = if ok_code == "201" { "Created" } else { "OK" }
+        responses.push("\"$ok_code\":{\"description\":\"$desc\",\"content\":{\"application/json\":{\"schema\":$res_schema}}}")
+    }
+    if op.collection {
+        responses.push(r#""400":{"description":"Invalid collection query"}"#)
     }
     if op.idempotent {
         responses.push(r#""400":{"description":"Invalid idempotency key"}"#)
@@ -165,9 +294,9 @@ priv fn build_route_operation(op: IntentOp) -> Option<str> {
     .Some("{${std.text.join(parts,",")}}")
 }
 
-priv fn insert_web_route(spec: str, op: IntentOp) -> Option<str> {
+priv fn insert_web_route(spec: str, op: IntentOp, models: Vec<Model>) -> Option<str> {
     let verb = std.text.lower(op.method.trim())
-    let .Some(op_json) = build_route_operation(op) else { return .None }
+    let .Some(op_json) = build_route_operation(op, models) else { return .None }
     let trimmed = spec.trim()
     let root_open = trimmed.find_from("{",0) ?? return .None
     let (paths_open, paths_end) = json_child_object(trimmed,root_open,"paths") ?? return .None
@@ -180,6 +309,52 @@ priv fn insert_web_route(spec: str, op: IntentOp) -> Option<str> {
     // Validate full contract (no duplicate keys, valid params, unique operationIds).
     let _ = bindings(updated,true,true) ?? return .None
     .Some(move updated)
+}
+
+priv fn slice_filename(op_id: str) -> str { "slice_$op_id.blood" }
+
+priv fn generate_slice_source(op: IntentOp, models: Vec<Model>) -> Option<str> {
+    if op.policy != "deny" && op.policy != "authenticated" { return .None }
+    let .Some(req_fields) = resolve_request_fields(op) else { return .None }
+    let .Some(res_fields) = resolve_response_fields(op, models) else { return .None }
+    let has_id = op.path.contains("{id}")
+    let id_param = if has_id { ", _id: i64" } else { "" }
+    let allow_body = if op.policy == "authenticated" { "user.id > 0" } else { "false" }
+    let allow_user = if op.policy == "authenticated" { "user: Principal" } else { "_user: Principal" }
+
+    let out = "// Rain vertical slice for ${std.text.upper(op.method)} ${op.path} (${op.id})\nnamespace app\n\n"
+    if !req_fields.is_empty() && !op.upload {
+        out.push("@derive(std.Json)\npriv struct Req_${op.id} {\n")
+        for f in req_fields {
+            let def = if f.optional {
+                match f.kind { "integer" => " = 0", "boolean" => " = false", "float" => " = 0.0", _ => " = \"\"" }
+            } else { "" }
+            out.push("    ${f.name}: ${blood_type(f.kind)}$def,\n")
+        }
+        out.push("}\n\n")
+    }
+    if !res_fields.is_empty() && op.res_model.is_empty() && !op.collection && !op.res_array {
+        out.push("@derive(std.Json)\npriv struct Res_${op.id} {\n")
+        for f in res_fields {
+            out.push("    ${f.name}: ${blood_type(f.kind)},\n")
+        }
+        out.push("}\n\n")
+    }
+    out.push("priv fn allow_${op.id}($allow_user, _req: http.Request$id_param) -> bool needs { sql.Db } fails { sql.Error } {\n")
+    out.push("    $allow_body\n}\n\n")
+    out.push("priv fn handle_${op.id}(_user: Principal, req: http.Request$id_param) -> http.Response needs { Trace, sql.Db, Live, std.sys.Clock } fails { sql.Error } {\n")
+    if op.collection && !op.res_model.is_empty() {
+        out.push("    let q = ${op.res_model}Query {}\n")
+        out.push("    q.collection(req, collection_op_${op.id}())?\n")
+    } else if !req_fields.is_empty() && !op.upload {
+        out.push("    let _input = std.json.decode_bytes<Req_${op.id}>(req.body_bytes()) ?? return http.Response.error_json(400, \"invalid_body\", \"Invalid JSON body\")\n")
+        out.push("    http.Response.error_json(501, \"not_implemented\", \"Implement handle_${op.id}\")\n")
+    } else {
+        out.push("    let _ = req\n")
+        out.push("    http.Response.error_json(501, \"not_implemented\", \"Implement handle_${op.id}\")\n")
+    }
+    out.push("}\n")
+    .Some(move out)
 }
 
 priv fn intent_command(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -> u8
@@ -215,6 +390,7 @@ priv fn intent_command(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) 
     let reports: Vec<IntentStepReport> = []
     let migrations: Vec<Step> = []
     let policy_stubs: Vec<str> = []
+    let pending_slices: Vec<(str, str)> = []
     let schema_changed = false
     let contract_changed = false
 
@@ -245,20 +421,35 @@ priv fn intent_command(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) 
             migrations.push(planned.clone())
             schema_changed = true
             reports.push(IntentStepReport { op:item.op.clone(), target, effect:"schema_change", changed:true, detail:planned.up.clone() })
-        } else if item.op == "add_route" {
+        } else if item.op == "add_route" || item.op == "add_slice" {
             if !web {
-                return reject("add_route requires a web app. Run rain web first.","web_required","rain help web")?
+                return reject("${item.op} requires a web app. Run rain web first.","web_required","rain help web")?
             }
-            let .Some(updated) = insert_web_route(next_spec, item) else {
-                return reject("Invalid add_route intent for ${item.id} (${item.method} ${item.path}). Check method, path, flags and duplicate operationIds.","invalid_route_intent","rain context routes")?
+            let .Some(cur_models) = project(next_history) else { return reject("Invalid schema","invalid_schema","rain inspect")? }
+            let .Some(updated) = insert_web_route(next_spec, item, cur_models) else {
+                return reject("Invalid ${item.op} intent for ${item.id} (${item.method} ${item.path}). Check method, path, fields, flags and duplicate operationIds.","invalid_route_intent","rain context routes")?
             }
-            next_spec = move updated
-            contract_changed = true
-            let stub = if item.path.contains("{id}") { ".Op_${item.id}(id)" } else { ".Op_${item.id}" }
-            policy_stubs.push(move stub)
-            reports.push(IntentStepReport { op:"add_route", target:item.id.clone(), effect:"contract_change", changed:true, detail:"${std.text.upper(item.method)} ${item.path}" })
+            if item.op == "add_slice" {
+                let sfile = slice_filename(item.id)
+                if std.sys.Fs.exists(sfile)? {
+                    return reject("Slice file $sfile already exists. Edit it directly or choose a new operationId.","slice_exists","rain context routes")?
+                }
+                let .Some(src) = generate_slice_source(item, cur_models) else {
+                    return reject("Invalid slice options for ${item.id}. Policy must be deny or authenticated.","invalid_slice_intent","rain help intent")?
+                }
+                pending_slices.push((sfile.clone(), move src))
+                next_spec = move updated
+                contract_changed = true
+                reports.push(IntentStepReport { op:"add_slice", target:item.id.clone(), effect:"slice_create", changed:true, detail:"${std.text.upper(item.method)} ${item.path} -> $sfile" })
+            } else {
+                next_spec = move updated
+                contract_changed = true
+                let stub = if item.path.contains("{id}") { ".Op_${item.id}(id)" } else { ".Op_${item.id}" }
+                policy_stubs.push(move stub)
+                reports.push(IntentStepReport { op:"add_route", target:item.id.clone(), effect:"contract_change", changed:true, detail:"${std.text.upper(item.method)} ${item.path}" })
+            }
         } else {
-            return reject("Unknown intent op '${item.op}'. Supported: add_model, add_fields, add_index, add_unique, add_route.","unknown_intent_op","rain help intent")?
+            return reject("Unknown intent op '${item.op}'. Supported: add_model, add_fields, add_index, add_unique, add_route, add_slice.","unknown_intent_op","rain help intent")?
         }
     }
 
@@ -269,9 +460,14 @@ priv fn intent_command(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) 
     let comparison = compare_shapes(before_bound.shapes, after_bound.shapes)
 
     let files: Vec<str> = []
+    let slice_files: Vec<str> = []
     if schema_changed { files.push(FILE.clone()) }
     if contract_changed { files.push("web.json") }
-    if web && (contract_changed || schema_changed) && std.sys.Fs.exists("views")? {
+    for (sfile, _) in pending_slices {
+        files.push(sfile.clone())
+        slice_files.push(sfile.clone())
+    }
+    if web && (contract_changed || schema_changed || !pending_slices.is_empty()) && std.sys.Fs.exists("views")? {
         files.push("rain_views.blood")
         files.push("rain_client.ts")
     } else if !web && schema_changed && std.sys.Fs.exists("rain_client.ts")? {
@@ -279,7 +475,7 @@ priv fn intent_command(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) 
     }
 
     if !apply {
-        return emit("{\"schema_version\":1,\"ok\":true,\"kind\":\"intent_plan\",\"base_rev\":${std.json.encode(before_snap.rev)},\"files\":${std.json.encode(files)},\"steps\":${std.json.encode(reports)},\"migrations\":${std.json.encode(migrations)},\"client_comparison\":${std.json.encode(comparison)},\"policy_stubs\":${std.json.encode(policy_stubs)},\"next\":\"rain intent apply '<JSON>' --expect-rev ${before_snap.rev}\"}")?
+        return emit("{\"schema_version\":1,\"ok\":true,\"kind\":\"intent_plan\",\"base_rev\":${std.json.encode(before_snap.rev)},\"files\":${std.json.encode(files)},\"slices\":${std.json.encode(slice_files)},\"steps\":${std.json.encode(reports)},\"migrations\":${std.json.encode(migrations)},\"client_comparison\":${std.json.encode(comparison)},\"policy_stubs\":${std.json.encode(policy_stubs)},\"next\":\"rain intent apply '<JSON>' --expect-rev ${before_snap.rev}\"}")?
     }
 
     if schema_changed {
@@ -288,7 +484,10 @@ priv fn intent_command(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) 
     if contract_changed {
         std.sys.Fs.write_atomic("web.json", std.bytes.of_str(next_spec))?
     }
-    if web && (contract_changed || schema_changed) && std.sys.Fs.exists("views")? {
+    for (sfile, ssrc) in pending_slices {
+        std.sys.Fs.write_atomic(sfile, std.bytes.of_str(ssrc))?
+    }
+    if web && (contract_changed || schema_changed || !pending_slices.is_empty()) && std.sys.Fs.exists("views")? {
         if views(false,true)? != 0 { return 1 }
     } else if !web && schema_changed && std.sys.Fs.exists("rain_client.ts")? {
         if write_client(after_bound.client,false,true,after_bound.count)? != 0 { return 1 }
@@ -297,6 +496,8 @@ priv fn intent_command(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) 
         .Some(snap) => snap.rev,
         .None => before_snap.rev.clone(),
     }
-    let next = if !policy_stubs.is_empty() { "Authorize and handle ${std.text.join(policy_stubs,", ")} in web_app.blood, then run rain verify" } else { "rain verify" }
-    emit("{\"schema_version\":1,\"ok\":true,\"kind\":\"intent_apply\",\"base_rev\":${std.json.encode(before_snap.rev)},\"rev\":${std.json.encode(after_rev)},\"files\":${std.json.encode(files)},\"steps\":${std.json.encode(reports)},\"migrations\":${std.json.encode(migrations)},\"client_comparison\":${std.json.encode(comparison)},\"policy_stubs\":${std.json.encode(policy_stubs)},\"next\":${std.json.encode(next)}}")?
+    let next = if !slice_files.is_empty() { "Edit ${std.text.join(slice_files,", ")}, then run rain probe and rain verify --fix --detail" }
+        else if !policy_stubs.is_empty() { "Authorize and handle ${std.text.join(policy_stubs,", ")} in web_app.blood, then run rain verify" }
+        else { "rain verify" }
+    emit("{\"schema_version\":1,\"ok\":true,\"kind\":\"intent_apply\",\"base_rev\":${std.json.encode(before_snap.rev)},\"rev\":${std.json.encode(after_rev)},\"files\":${std.json.encode(files)},\"slices\":${std.json.encode(slice_files)},\"steps\":${std.json.encode(reports)},\"migrations\":${std.json.encode(migrations)},\"client_comparison\":${std.json.encode(comparison)},\"policy_stubs\":${std.json.encode(policy_stubs)},\"next\":${std.json.encode(next)}}")?
 }

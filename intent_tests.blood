@@ -41,3 +41,52 @@ test "intent plan and apply batch schema and route ops with optimistic rev check
         assert std.sys.Fs.read_text(FILE)?.contains("create_comments")
     }
 }
+
+test "typed add_slice creates co-located slice file, typed schemas, collection and dispatcher" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+        std.sys.write_text(FILE,generate([]))?
+        std.sys.write_text("web.json",WEB_SPEC)?
+        std.sys.write_text("rain_web.blood",WEB_RUNTIME_TEXT)?
+        std.sys.write_text("web_app.blood",WEB_POLICY_TEXT)?
+        std.sys.write_text("jobs.blood",WORKERS_TEXT)?
+        std.sys.Fs.make_dir_all("views")?
+        std.sys.write_text("views/home.rain","<h1>Home</h1>")?
+
+        let payload = r#"[{"op":"add_model","name":"Task","fields":["title:string","done:boolean"]},{"op":"add_slice","method":"post","path":"/tasks","id":"createTask","req":["title:string","note?:string"],"res_model":"Task","idempotent":true,"policy":"authenticated"},{"op":"add_slice","method":"get","path":"/tasks","id":"listTasks","res_model":"Task","collection":true,"sort":["-id","title"],"filters":["contains_title:string","eq_done:boolean"],"policy":"authenticated"}]"#
+
+        assert cli(["intent","plan",payload.clone()])? == 0
+        let planned = std.sys.Stdio.Capture.stdout_text()?
+        assert planned.contains("slice_createTask.blood") && planned.contains("slice_listTasks.blood")
+        assert !std.sys.Fs.exists("slice_createTask.blood")?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert cli(["intent","apply",payload])? == 0
+        let applied = std.sys.Stdio.Capture.stdout_text()?
+        assert applied.contains("\"kind\":\"intent_apply\"")
+
+        // Verify typed OpenAPI schemas and collection contract.
+        let spec = std.sys.Fs.read_text("web.json")?
+        let .Some(bound) = bindings(spec,true,true) else { assert false; return }
+        assert bound.client.contains("createTask: (body: { \"title\": string; \"note\"?: string }")
+        assert bound.client.contains("listTasks: (query?:")
+        assert spec.contains("\"x-rain-collection\":true")
+
+        // Verify generated vertical slice files.
+        let create_slice = std.sys.Fs.read_text("slice_createTask.blood")?
+        assert create_slice.contains("priv struct Req_createTask")
+        assert create_slice.contains("note: str = \"\"")
+        assert create_slice.contains("priv fn allow_createTask(user: Principal")
+        assert create_slice.contains("user.id > 0")
+        assert create_slice.contains("priv fn handle_createTask(")
+
+        let list_slice = std.sys.Fs.read_text("slice_listTasks.blood")?
+        assert list_slice.contains("TaskQuery {}")
+        assert list_slice.contains("q.collection(req, collection_op_listTasks())?")
+
+        // Verify rain_views.blood wired slice_allowed and slice_action automatically.
+        let views_src = std.sys.Fs.read_text("rain_views.blood")?
+        assert views_src.contains("priv fn slice_allowed(user: Principal, req: http.Request)")
+        assert views_src.contains(".Some(.Op_createTask) => .Some(allow_createTask(user, req)?)")
+        assert views_src.contains(".Some(.Op_listTasks) => .Some(handle_listTasks(user, req)?)")
+    }
+}

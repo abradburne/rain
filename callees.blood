@@ -335,6 +335,86 @@ priv struct TraversalTask {
     chain: Vec<str>,
 }
 
+priv fn item_calls_target(item: CalleeItem, target: str) -> bool {
+    for c in item.calls {
+        if c.kind == "direct" && c.target == target { return true }
+    }
+    false
+}
+
+priv fn analyze_dispatch_item(
+    item: CalleeItem,
+    entry_name: str,
+    role: str,
+    op_ids: Vec<str>,
+    models: Vec<Model>,
+    mut ev: CompilerEvidence,
+    mut frontier: Vec<TraversalTask>,
+) -> bool {
+    let analysis = analyze_entry_arms(item, op_ids)
+    for b in analysis.bindings {
+        for op in b.ops {
+            for r in mut ev.routes {
+                if r.op_id != op { continue }
+                if role == "auth" {
+                    if analysis.duplicate_ops.contains(op) {
+                        r.auth_status = "incomplete"
+                        r.incomplete = true
+                        push_unique(mut r.unresolved, "auth:duplicate_arm:$op")
+                    } else if b.guarded {
+                        r.auth_status = "guarded_arm"
+                        r.incomplete = true
+                    } else if r.auth_status == "missing" {
+                        r.auth_status = "explicit_literal"
+                    }
+                } else {
+                    if analysis.duplicate_ops.contains(op) {
+                        r.dispatch_status = "incomplete"
+                        r.incomplete = true
+                        push_unique(mut r.unresolved, "dispatch:duplicate_arm:$op")
+                    } else if b.guarded {
+                        r.dispatch_status = "guarded_arm"
+                        r.incomplete = true
+                    } else if r.dispatch_status == "missing" {
+                        r.dispatch_status = "explicit_arm"
+                    }
+                }
+            }
+        }
+    }
+    for call in item.calls {
+        let ops = enclosing_route_ops(call.arm, analysis)
+        if ops.is_empty() { continue }
+        for op in ops {
+            for r in mut ev.routes {
+                if r.op_id != op { continue }
+                if role == "auth" && r.auth_status == "explicit_literal" { r.auth_status = "explicit_arm" }
+                if is_uncertain_kind(call.kind) {
+                    push_unique(mut r.unresolved, "$role:${call.kind}:${call.target}")
+                    r.incomplete = true
+                } else if is_app_helper(call) {
+                    if role == "auth" { push_unique(mut r.auth_helpers, call.target) }
+                    else { push_unique(mut r.dispatch_helpers, call.target) }
+                    frontier.push(TraversalTask { role:role.clone(), op_id:op.clone(), symbol:call.target.clone(), depth:1, chain:[entry_name.clone(), call.target.clone()] })
+                } else {
+                    let prim = framework_primitive(call)
+                    if !prim.is_empty() {
+                        push_unique(mut r.primitives, prim)
+                        r.chains.push([entry_name.clone(), call.target.clone()])
+                    }
+                    let m = model_from_call(call, models)
+                    if !m.is_empty() { push_unique(mut r.models, m) }
+                    if role == "dispatch" {
+                        let v = view_from_call(call)
+                        if !v.is_empty() { push_unique(mut r.views, v) }
+                    }
+                }
+            }
+        }
+    }
+    analysis.incomplete
+}
+
 priv fn assemble_evidence(
     roots: Vec<CalleeItem>,
     op_ids: Vec<str>,
@@ -351,55 +431,42 @@ priv fn assemble_evidence(
         ev.symbol_hashes.push(SymbolHash { name:item.name.clone(), file:item.file.clone(), hash:item.hash.clone() })
     }
 
+    // Fetch generated slice dispatchers when web_allowed / web_action delegate to them.
+    let slice_syms: Vec<str> = []
+    if item_cache.get_view("app.web_allowed") is .Some(allowed_item) && item_calls_target(allowed_item.clone(), "app.slice_allowed") && !item_cache.contains_str("app.slice_allowed") {
+        slice_syms.push("app.slice_allowed")
+    }
+    if item_cache.get_view("app.web_action") is .Some(action_item) && item_calls_target(action_item.clone(), "app.slice_action") && !item_cache.contains_str("app.slice_action") {
+        slice_syms.push("app.slice_action")
+    }
+    if !slice_syms.is_empty() {
+        if live {
+            if invoke_callees(slice_syms) is .Some(fetched) {
+                for item in fetched {
+                    item_cache.insert(item.name.clone(), item.clone())
+                    ev.symbol_hashes.push(SymbolHash { name:item.name.clone(), file:item.file.clone(), hash:item.hash.clone() })
+                }
+            }
+        } else {
+            for sym in slice_syms {
+                if fixture_helpers.get_view(sym) is .Some(item) {
+                    item_cache.insert(item.name.clone(), item.to_owned())
+                    ev.symbol_hashes.push(SymbolHash { name:item.name.clone(), file:item.file.clone(), hash:item.hash.clone() })
+                }
+            }
+        }
+    }
+
     let frontier: Vec<TraversalTask> = []
 
-    // 1. Analyze app.web_allowed (authorization)
+    // 1. Analyze app.web_allowed + optional app.slice_allowed (authorization)
     if item_cache.get_view("app.web_allowed") is .Some(allowed_item) {
-        let analysis = analyze_entry_arms(allowed_item.clone(), op_ids)
-        ev.auth_incomplete = analysis.incomplete
-        for b in analysis.bindings {
-            for op in b.ops {
-                for r in mut ev.routes {
-                    if r.op_id == op {
-                        if analysis.duplicate_ops.contains(op) {
-                            r.auth_status = "incomplete"
-                            r.incomplete = true
-                            push_unique(mut r.unresolved, "auth:duplicate_arm:$op")
-                        } else if b.guarded {
-                            r.auth_status = "guarded_arm"
-                            r.incomplete = true
-                        } else if r.auth_status == "missing" {
-                            r.auth_status = "explicit_literal"
-                        }
-                    }
-                }
-            }
+        let web_inc = analyze_dispatch_item(allowed_item.clone(),"app.web_allowed","auth",op_ids,models,mut ev,mut frontier)
+        let slice_inc = false
+        if item_cache.get_view("app.slice_allowed") is .Some(slice_item) {
+            slice_inc = analyze_dispatch_item(slice_item.clone(),"app.slice_allowed","auth",op_ids,models,mut ev,mut frontier)
         }
-        for call in allowed_item.calls {
-            let ops = enclosing_route_ops(call.arm, analysis)
-            if ops.is_empty() { continue }
-            for op in ops {
-                for r in mut ev.routes {
-                    if r.op_id != op { continue }
-                    if r.auth_status == "explicit_literal" { r.auth_status = "explicit_arm" }
-                    if is_uncertain_kind(call.kind) {
-                        push_unique(mut r.unresolved, "auth:${call.kind}:${call.target}")
-                        r.incomplete = true
-                    } else if is_app_helper(call) {
-                        push_unique(mut r.auth_helpers, call.target)
-                        frontier.push(TraversalTask { role:"auth", op_id:op.clone(), symbol:call.target.clone(), depth:1, chain:["app.web_allowed", call.target.clone()] })
-                    } else {
-                        let prim = framework_primitive(call)
-                        if !prim.is_empty() {
-                            push_unique(mut r.primitives, prim)
-                            r.chains.push(["app.web_allowed", call.target.clone()])
-                        }
-                        let m = model_from_call(call, models)
-                        if !m.is_empty() { push_unique(mut r.models, m) }
-                    }
-                }
-            }
-        }
+        ev.auth_incomplete = web_inc || slice_inc
         if ev.auth_incomplete {
             for r in mut ev.routes {
                 if r.auth_status == "missing" { r.auth_status = "incomplete"; r.incomplete = true }
@@ -407,54 +474,14 @@ priv fn assemble_evidence(
         }
     }
 
-    // 2. Analyze app.web_action (dispatch)
+    // 2. Analyze app.web_action + optional app.slice_action (dispatch)
     if item_cache.get_view("app.web_action") is .Some(action_item) {
-        let analysis = analyze_entry_arms(action_item.clone(), op_ids)
-        ev.dispatch_incomplete = analysis.incomplete
-        for b in analysis.bindings {
-            for op in b.ops {
-                for r in mut ev.routes {
-                    if r.op_id == op {
-                        if analysis.duplicate_ops.contains(op) {
-                            r.dispatch_status = "incomplete"
-                            r.incomplete = true
-                            push_unique(mut r.unresolved, "dispatch:duplicate_arm:$op")
-                        } else if b.guarded {
-                            r.dispatch_status = "guarded_arm"
-                            r.incomplete = true
-                        } else if r.dispatch_status == "missing" {
-                            r.dispatch_status = "explicit_arm"
-                        }
-                    }
-                }
-            }
+        let web_inc = analyze_dispatch_item(action_item.clone(),"app.web_action","dispatch",op_ids,models,mut ev,mut frontier)
+        let slice_inc = false
+        if item_cache.get_view("app.slice_action") is .Some(slice_item) {
+            slice_inc = analyze_dispatch_item(slice_item.clone(),"app.slice_action","dispatch",op_ids,models,mut ev,mut frontier)
         }
-        for call in action_item.calls {
-            let ops = enclosing_route_ops(call.arm, analysis)
-            if ops.is_empty() { continue }
-            for op in ops {
-                for r in mut ev.routes {
-                    if r.op_id != op { continue }
-                    if is_uncertain_kind(call.kind) {
-                        push_unique(mut r.unresolved, "dispatch:${call.kind}:${call.target}")
-                        r.incomplete = true
-                    } else if is_app_helper(call) {
-                        push_unique(mut r.dispatch_helpers, call.target)
-                        frontier.push(TraversalTask { role:"dispatch", op_id:op.clone(), symbol:call.target.clone(), depth:1, chain:["app.web_action", call.target.clone()] })
-                    } else {
-                        let prim = framework_primitive(call)
-                        if !prim.is_empty() {
-                            push_unique(mut r.primitives, prim)
-                            r.chains.push(["app.web_action", call.target.clone()])
-                        }
-                        let m = model_from_call(call, models)
-                        if !m.is_empty() { push_unique(mut r.models, m) }
-                        let v = view_from_call(call)
-                        if !v.is_empty() { push_unique(mut r.views, v) }
-                    }
-                }
-            }
-        }
+        ev.dispatch_incomplete = web_inc || slice_inc
         if ev.dispatch_incomplete {
             for r in mut ev.routes {
                 if r.dispatch_status == "missing" { r.dispatch_status = "incomplete"; r.incomplete = true }
