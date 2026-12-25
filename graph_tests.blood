@@ -1,0 +1,59 @@
+namespace rain
+
+test "semantic graph builds stable IDs, detects policy diagnostics and analyzes impact" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+        let history: Vec<Model> = [
+            Model { name:"Team", fields:["name:string"] },
+            Model { name:"Task", fields:["team_id:Team","body:string"] },
+            Model { op:"index", name:"Task", fields:["team_id","id"] },
+        ]
+        let models = project(history) ?? []
+        let spec = r#"{"paths":{"/tasks":{"get":{"operationId":"listTasks","responses":{"200":{"content":{"application/json":{"schema":{"type":"array","items":{"type":"string"}}}}}}},"post":{"operationId":"createTask","x-rain-route":true,"x-rain-idempotency":true,"parameters":[{"name":"Idempotency-Key","in":"header","required":false,"schema":{"type":"string","pattern":"^[A-Za-z0-9_-]{16,128}$"}}],"requestBody":{"content":{"application/json":{"schema":{"type":"string"}}}},"responses":{"201":{},"400":{},"409":{}}}}}}"#
+        std.sys.write_text("web.json",spec)?
+        std.sys.write_text("rain_web.blood",WEB_RUNTIME_TEXT)?
+        std.sys.write_text("web_app.blood","namespace app\npriv fn web_action() { /* no handler */ }\n")?
+        std.sys.write_text("jobs.blood","namespace app\n")?
+
+        let overview = graph_command(["graph"],models,history)?
+        assert overview.status == 0
+        assert overview.body.contains("M1:Team") && overview.body.contains("M2:Task")
+        assert overview.body.contains("unmounted_route")
+        assert overview.body.contains("unhandled_route")
+        assert overview.body.contains("idempotency_without_write_once")
+        assert overview.body.contains("idempotency_without_prune_writes")
+
+        let check = graph_command(["graph","--check"],models,history)?
+        assert check.status == 1 && check.body.contains("\"error_count\":2")
+
+        let impact = graph_command(["graph","Team","--impact"],models,history)?
+        assert impact.status == 0 && impact.body.contains("\"blocked\":true") && impact.body.contains("Task.team_id")
+
+        let field_impact = graph_command(["graph","Task","--impact","remove:team_id"],models,history)?
+        assert field_impact.status == 0 && field_impact.body.contains("index(team_id,id)")
+    }
+}
+
+test "incremental context snapshot and --since diff report semantic changes" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+        let h1: Vec<Model> = [Model { name:"Team", fields:["name:string"] }]
+        let m1 = project(h1) ?? []
+        std.sys.write_text(FILE,generate(h1))?
+        let snap1 = context(["context","--snapshot"],m1,h1)?
+        assert snap1.status == 0 && snap1.body.contains("\"saved\":true")
+        let doc = std.json.Doc.parse(snap1.body)?
+        let rev1 = property(doc.root(),"rev")
+        assert rev1.len() == 12
+
+        let h2: Vec<Model> = [
+            Model { name:"Team", fields:["name:string"] },
+            Model { name:"Task", fields:["team_id:Team","title:string"] },
+        ]
+        let m2 = project(h2) ?? []
+        std.sys.write_text(FILE,generate(h2))?
+        let diff = context(["context","--since",rev1],m2,h2)?
+        assert diff.status == 0
+        assert diff.body.contains("\"changed\":true")
+        assert diff.body.contains("+M2 Task")
+        assert diff.body.contains("+R")
+    }
+}

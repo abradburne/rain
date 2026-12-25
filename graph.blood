@@ -1,0 +1,399 @@
+namespace rain
+
+@derive(std.Json)
+priv struct GraphModel {
+    id: str,
+    name: str,
+    table: str,
+    fields: Vec<str>,
+    parents: Vec<str>,
+    children: Vec<str>,
+    unique: Vec<Vec<str>>,
+    indexes: Vec<Vec<str>>,
+}
+
+@derive(std.Json)
+priv struct GraphRoute {
+    id: str,
+    op_id: str,
+    method: str,
+    path: str,
+    flags: Vec<str>,
+    client_args: str,
+    client_result: str,
+    mounted: bool,
+    handled: bool,
+}
+
+@derive(std.Json)
+priv struct GraphView {
+    id: str,
+    file: str,
+    name: str,
+    signature: str,
+}
+
+@derive(std.Json)
+priv struct GraphFix {
+    effect: str,
+    auto_safe: bool,
+    command: str,
+}
+
+@derive(std.Json)
+priv struct GraphDiagnostic {
+    code: str,
+    severity: str,
+    target: str,
+    message: str,
+    fix: GraphFix,
+}
+
+@derive(std.Json)
+priv struct SemanticSnapshot {
+    rev: str,
+    mode: str,
+    models: Vec<GraphModel>,
+    routes: Vec<GraphRoute>,
+    views: Vec<GraphView>,
+    jobs: Vec<str>,
+    diagnostics: Vec<GraphDiagnostic>,
+}
+
+priv fn builtin_web_path(path: str) -> bool {
+    path == "/" || path == "/openapi.json" || path == "/live/{topic}" || path.starts_with("/auth/")
+}
+
+priv fn read_optional(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if std.sys.Fs.exists(path)? { return std.sys.Fs.read_text(path)? }
+    ""
+}
+
+priv fn extract_jobs(source: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for line in source.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.contains("worker:") {
+            if (try std.text.split_once(trimmed,"worker:")) is .Ok(after_key) {
+                if (try std.text.split_once(after_key.after,"\"")) is .Ok(open) {
+                    if (try std.text.split_once(open.after,"\"")) is .Ok(close) {
+                        let name = close.before.clone()
+                        if !name.is_empty() && !names.contains(name) { names.push(move name) }
+                    }
+                }
+            }
+        }
+    }
+    names.sort()
+    names
+}
+
+priv fn route_flags(spec: str, path: str, method: str) -> Vec<str> {
+    let flags: Vec<str> = []
+    let doc = std.json.Doc.parse(spec) ?? return flags
+    let .Some(paths) = doc.root().get("paths") else { return flags }
+    let .Some(node) = paths.get(path) else { return flags }
+    let .Some(op) = node.get(method) else { return flags }
+    for key in ["x-rain-route","x-rain-window","x-rain-transfer","x-rain-part","x-rain-idempotency"] {
+        if op.get(key) is .Some(flag) && (flag.as_bool() ?? false) { flags.push(key.clone()) }
+    }
+    flags
+}
+
+priv fn build_graph(models: Vec<Model>, history: Vec<Model>) -> Option<SemanticSnapshot>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed }
+{
+    let has_spec = std.sys.Fs.exists("web.json")?
+    let has_web = std.sys.Fs.exists("rain_web.blood")?
+    if has_spec != has_web { return .None }
+    let web = has_web
+    let mode = if web { "web" } else { "crud" }
+    let spec = if web { std.sys.Fs.read_text("web.json")? } else { openapi(render(models)) }
+    let .Some(bound) = bindings(spec,web,true) else { return .None }
+    let web_app = read_optional("web_app.blood")?
+    let jobs_src = read_optional("jobs.blood")?
+
+    let gmodels: Vec<GraphModel> = []
+    for i in 0..models.len() {
+        let m = models[i].clone()
+        let parents: Vec<str> = []
+        for f in m.fields {
+            let pair = f.split(":")
+            if pair.len() == 2 && reference(pair[1]) {
+                parents.push("${pair[0]}->${pair[1]}")
+            }
+        }
+        let children: Vec<str> = []
+        for other in models {
+            for f in other.fields {
+                let pair = f.split(":")
+                if pair.len() == 2 && pair[1] == m.name {
+                    children.push("${other.name}.${pair[0]}")
+                }
+            }
+        }
+        let unique: Vec<Vec<str>> = []
+        let indexes: Vec<Vec<str>> = []
+        for h in history {
+            if h.name != m.name { continue }
+            if h.op == "unique" { unique.push(h.fields.clone()) }
+            if h.op == "index" { indexes.push(h.fields.clone()) }
+        }
+        gmodels.push(GraphModel {
+            id:"M${i+1}", name:m.name.clone(), table:table_for(m.name),
+            fields:m.fields.clone(), parents, children, unique, indexes,
+        })
+    }
+
+    let groutes: Vec<GraphRoute> = []
+    let diagnostics: Vec<GraphDiagnostic> = []
+    let has_idempotency = false
+    for i in 0..bound.shapes.len() {
+        let shape = bound.shapes[i].clone()
+        let flags = route_flags(spec,shape.path,shape.method)
+        let is_builtin = builtin_web_path(shape.path)
+        let mounted = !web || is_builtin || flags.contains("x-rain-route")
+        let op_variant = "Op_${shape.name}"
+        let handled = !web || is_builtin || web_app.contains(op_variant)
+        if flags.contains("x-rain-idempotency") { has_idempotency = true }
+        let rid = "R${i+1}"
+        groutes.push(GraphRoute {
+            id:rid.clone(), op_id:shape.name.clone(), method:std.text.upper(shape.method),
+            path:shape.path.clone(), flags:flags.clone(), client_args:shape.arguments.clone(),
+            client_result:shape.result.clone(), mounted, handled,
+        })
+        if web && !mounted {
+            diagnostics.push(GraphDiagnostic {
+                code:"unmounted_route", severity:"error", target:shape.name.clone(),
+                message:"Custom route ${std.text.upper(shape.method)} ${shape.path} is missing x-rain-route: true in web.json and will 404 at runtime",
+                fix:GraphFix { effect:"source_edit", auto_safe:false, command:"Add \"x-rain-route\": true to ${shape.name} in web.json then run rain views" },
+            })
+        }
+        if web && mounted && !is_builtin && !handled {
+            diagnostics.push(GraphDiagnostic {
+                code:"unhandled_route", severity:"warning", target:shape.name.clone(),
+                message:"Mounted route ${shape.name} has no $op_variant handler in web_app.blood",
+                fix:GraphFix { effect:"security_policy", auto_safe:false, command:"Authorize and dispatch .$op_variant in web_app.blood" },
+            })
+        }
+    }
+    if web && has_idempotency && !web_app.contains("write_once(") {
+        diagnostics.push(GraphDiagnostic {
+            code:"idempotency_without_write_once", severity:"error", target:"web_app.blood",
+            message:"web.json declares x-rain-idempotency: true, but web_app.blood does not call write_once()",
+            fix:GraphFix { effect:"source_edit", auto_safe:false, command:"Wrap the idempotent POST transaction in write_once() in web_app.blood" },
+        })
+    }
+    if web && has_idempotency && !jobs_src.contains("prune_writes(") {
+        diagnostics.push(GraphDiagnostic {
+            code:"idempotency_without_prune_writes", severity:"warning", target:"jobs.blood",
+            message:"web.json declares x-rain-idempotency: true, but jobs.blood does not schedule prune_writes()",
+            fix:GraphFix { effect:"source_edit", auto_safe:false, command:"Schedule a maintenance worker calling prune_writes(now) in jobs.blood" },
+        })
+    }
+
+    let gviews: Vec<GraphView> = []
+    if std.sys.Fs.exists("views")? {
+        let files: Vec<str> = []
+        for entry in std.sys.Fs.list("views")? {
+            if entry.name.ends_with(".rain") { files.push(entry.name.clone()) }
+        }
+        files.sort()
+        for i in 0..files.len() {
+            let file = files[i].clone()
+            let src = std.sys.Fs.read_text("views/$file")?
+            let name = file[0..file.len()-5].clone()
+            let sig = match compile_view(name,src) {
+                .Some(fn_text) => if (try std.text.split_once(fn_text," {")) is .Ok(pair) { pair.before.clone() } else { "" },
+                .None => "invalid",
+            }
+            gviews.push(GraphView { id:"V${i+1}", file:"views/$file", name, signature:sig })
+        }
+    }
+
+    let jobs = extract_jobs(jobs_src)
+    let raw = std.json.encode(SemanticSnapshot {
+        rev:"", mode:mode.clone(), models:gmodels.clone(), routes:groutes.clone(),
+        views:gviews.clone(), jobs:jobs.clone(), diagnostics:diagnostics.clone(),
+    })
+    let rev = std.enc.hex_32(std.crypto.sha256(raw))[0..12].clone()
+    .Some(SemanticSnapshot { rev, mode, models:gmodels, routes:groutes, views:gviews, jobs, diagnostics })
+}
+
+priv fn save_snapshot(snap: SemanticSnapshot) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(".blood/rain-snapshots")?
+    let path = ".blood/rain-snapshots/${snap.rev}.json"
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(snap)))?
+    path
+}
+
+priv fn diff_snapshots(before: SemanticSnapshot, after: SemanticSnapshot) -> AgentReport {
+    let model_changes: Vec<str> = []
+    for m in after.models {
+        let found = false
+        let same = false
+        for old in before.models {
+            if old.name == m.name {
+                found = true
+                if std.json.encode(old) == std.json.encode(m) { same = true }
+            }
+        }
+        if !found { model_changes.push("+${m.id} ${m.name}") }
+        else if !same { model_changes.push("~${m.id} ${m.name}") }
+    }
+    for old in before.models {
+        let present = false
+        for m in after.models { if m.name == old.name { present = true } }
+        if !present { model_changes.push("-${old.id} ${old.name}") }
+    }
+
+    let route_changes: Vec<str> = []
+    for r in after.routes {
+        let found = false
+        let same = false
+        for old in before.routes {
+            if old.op_id == r.op_id {
+                found = true
+                if std.json.encode(old) == std.json.encode(r) { same = true }
+            }
+        }
+        if !found { route_changes.push("+${r.id} ${r.method} ${r.path} (${r.op_id})") }
+        else if !same { route_changes.push("~${r.id} ${r.method} ${r.path} (${r.op_id})") }
+    }
+    for old in before.routes {
+        let present = false
+        for r in after.routes { if r.op_id == old.op_id { present = true } }
+        if !present { route_changes.push("-${old.id} ${old.method} ${old.path} (${old.op_id})") }
+    }
+
+    let view_changes: Vec<str> = []
+    for v in after.views {
+        let found = false
+        let same = false
+        for old in before.views {
+            if old.file == v.file {
+                found = true
+                if old.signature == v.signature { same = true }
+            }
+        }
+        if !found { view_changes.push("+${v.id} ${v.file}") }
+        else if !same { view_changes.push("~${v.id} ${v.file}") }
+    }
+    for old in before.views {
+        let present = false
+        for v in after.views { if v.file == old.file { present = true } }
+        if !present { view_changes.push("-${old.id} ${old.file}") }
+    }
+
+    let changed = before.rev != after.rev
+    let data = "\"from\":${std.json.encode(before.rev)},\"to\":${std.json.encode(after.rev)},\"changed\":$changed,\"models\":${std.json.encode(model_changes)},\"routes\":${std.json.encode(route_changes)},\"views\":${std.json.encode(view_changes)},\"diagnostics\":${std.json.encode(after.diagnostics)}"
+    context_reply("diff",data,"rain graph")
+}
+
+priv fn graph_impact(snap: SemanticSnapshot, target: str, action: str) -> AgentReport needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let .Some(model) = find_graph_model(snap.models, target) else {
+        return agent_error("unknown_target","Choose an exact model name or ID (e.g. M1) for --impact.","rain graph")
+    }
+    let field = ""
+    if action.starts_with("remove:") { field = action[7..].clone() }
+    let blocking_fks: Vec<str> = []
+    let affected_indexes: Vec<str> = []
+    if field.is_empty() {
+        for c in model.children { blocking_fks.push(c.clone()) }
+    } else {
+        for u in model.unique { if u.contains(field) { affected_indexes.push("unique(${std.text.join(u,",")})") } }
+        for idx in model.indexes { if idx.contains(field) { affected_indexes.push("index(${std.text.join(idx,",")})") } }
+    }
+    let files_to_scan: Vec<str> = ["web_app.blood","models.blood","jobs.blood","main.blood"]
+    let needle = if field.is_empty() { model.name.clone() } else { field.clone() }
+    let code_refs: Vec<str> = []
+    for path in files_to_scan {
+        let src = read_optional(path)?
+        if src.contains(needle) || src.contains(model.table) { code_refs.push(path.clone()) }
+    }
+    let view_refs: Vec<str> = []
+    for v in snap.views {
+        let src = read_optional(v.file)?
+        if src.contains(needle) { view_refs.push(v.file.clone()) }
+    }
+    let blocked = !blocking_fks.is_empty()
+    let data = "\"target\":${std.json.encode(model.name)},\"id\":${std.json.encode(model.id)},\"action\":${std.json.encode(action)},\"blocked\":$blocked,\"blocking_fks\":${std.json.encode(blocking_fks)},\"affected_indexes\":${std.json.encode(affected_indexes)},\"code_refs\":${std.json.encode(code_refs)},\"view_refs\":${std.json.encode(view_refs)}"
+    context_reply("impact",data,"rain graph")
+}
+
+priv fn find_graph_model(models: Vec<GraphModel>, key: str) -> Option<GraphModel> {
+    for m in models { if m.name == key || m.id == key { return .Some(m.clone()) } }
+    .None
+}
+
+priv fn graph_command(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -> AgentReport
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed }
+{
+    let .Some(snap) = build_graph(models,history)? else { return bad_contract() }
+    if args.len() == 1 {
+        let m_refs: Vec<str> = []
+        for m in snap.models { m_refs.push("${m.id}:${m.name}") }
+        let r_refs: Vec<str> = []
+        for r in snap.routes { r_refs.push("${r.id}:${r.method} ${r.path} (${r.op_id})") }
+        let v_refs: Vec<str> = []
+        for v in snap.views { v_refs.push("${v.id}:${v.file}") }
+        let data = "\"rev\":${std.json.encode(snap.rev)},\"mode\":${std.json.encode(snap.mode)},\"models\":${std.json.encode(m_refs)},\"routes\":${std.json.encode(r_refs)},\"views\":${std.json.encode(v_refs)},\"jobs\":${std.json.encode(snap.jobs)},\"diagnostics\":${std.json.encode(snap.diagnostics)}"
+        return context_reply("graph",data,"rain inspect")
+    }
+    if args.len() == 2 && args[1] == "--check" {
+        let errors = 0u64
+        for d in snap.diagnostics { if d.severity == "error" { errors += 1 } }
+        let ok = errors == 0
+        let status = if ok { 0u8 } else { 1u8 }
+        return AgentReport {
+            status,
+            body:"{\"schema_version\":1,\"ok\":$ok,\"kind\":\"graph_check\",\"rev\":${std.json.encode(snap.rev)},\"error_count\":$errors,\"diagnostics\":${std.json.encode(snap.diagnostics)}}",
+        }
+    }
+    if args.len() == 3 && args[2] == "--impact" {
+        return graph_impact(snap,args[1],"remove_model")?
+    }
+    if args.len() == 4 && args[2] == "--impact" {
+        return graph_impact(snap,args[1],args[3])?
+    }
+    if args.len() == 2 {
+        let target = args[1].clone()
+        if find_graph_model(snap.models,target) is .Some(m) {
+            let web_app = read_optional("web_app.blood")?
+            let models_src = read_optional("models.blood")?
+            let has_validation = models_src.contains("For${m.name}")
+            let related_routes: Vec<str> = []
+            for r in snap.routes {
+                if r.path.contains(m.table) || r.op_id.contains(m.name) || r.op_id.contains(m.table) {
+                    related_routes.push("${r.id}:${r.op_id}")
+                }
+            }
+            let data = "\"rev\":${std.json.encode(snap.rev)},\"node\":${std.json.encode(m)},\"custom_validation\":$has_validation,\"web_app_referenced\":${web_app.contains(m.name) || web_app.contains(m.table)},\"related_routes\":${std.json.encode(related_routes)}"
+            return context_reply("graph_model",data,"rain context model ${m.name}")
+        }
+        for r in snap.routes {
+            if r.op_id == target || r.id == target {
+                let web_app = read_optional("web_app.blood")?
+                let uses: Vec<str> = []
+                for helper in ["write_once(","live_change(","record_activity(","matching_ids(","attach(","image_variant(","render_page(","refresh_fragment("] {
+                    if web_app.contains(helper) { uses.push(helper[0..helper.len()-1].clone()) }
+                }
+                let route_diags: Vec<GraphDiagnostic> = []
+                for d in snap.diagnostics { if d.target == r.op_id { route_diags.push(d.clone()) } }
+                let data = "\"rev\":${std.json.encode(snap.rev)},\"node\":${std.json.encode(r)},\"web_app_helpers\":${std.json.encode(uses)},\"diagnostics\":${std.json.encode(route_diags)}"
+                return context_reply("graph_route",data,"rain context route ${r.op_id}")
+            }
+        }
+        for v in snap.views {
+            if v.name == target || v.file == target || v.id == target {
+                let web_app = read_optional("web_app.blood")?
+                let callers: Vec<str> = []
+                if web_app.contains("view_${v.name}(") || web_app.contains("append_view_${v.name}(") { callers.push("web_app.blood") }
+                let data = "\"rev\":${std.json.encode(snap.rev)},\"node\":${std.json.encode(v)},\"callers\":${std.json.encode(callers)}"
+                return context_reply("graph_view",data,"rain context views")
+            }
+        }
+        return agent_error("unknown_target","Choose an exact model name, route operationId, view name, or graph ID (M1, R1, V1).","rain graph")
+    }
+    agent_error("graph_usage","Expected rain graph [--check | TARGET [--impact [remove:FIELD]]]","rain help graph")
+}

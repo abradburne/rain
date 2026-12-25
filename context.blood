@@ -25,7 +25,7 @@ priv fn context_reply(kind: str, data: str, fallback: str) -> AgentReport {
 }
 
 priv fn context_usage() -> AgentReport {
-    agent_error("context_usage","Expected context [find TEXT [OFFSET]|models [OFFSET]|model NAME|routes [OFFSET]|route OPERATION_ID|views [OFFSET]]","rain context")
+    agent_error("context_usage","Expected context [--snapshot|--since REV|find TEXT [OFFSET]|models [OFFSET]|model NAME|routes [OFFSET]|route OPERATION_ID|views [OFFSET]]","rain context")
 }
 
 priv fn bad_contract() -> AgentReport {
@@ -191,6 +191,21 @@ priv fn context(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -> Agen
     let runtime = std.sys.Fs.exists("rain_web.blood")?
     let web = contract || runtime
     if args.len() > 1 {
+        if args[1] == "--snapshot" && args.len() == 2 {
+            let .Some(snap) = build_graph(models,history)? else { return bad_contract() }
+            let path = save_snapshot(snap)?
+            return context_reply("snapshot","\"saved\":true,\"rev\":${std.json.encode(snap.rev)},\"path\":${std.json.encode(path)},\"next\":\"rain context --since ${snap.rev}\"","rain graph")
+        }
+        if args[1] == "--since" && args.len() == 3 {
+            let rev = args[2].clone()
+            if rev.len() != 12 || !valid_hex(rev) { return agent_error("invalid_revision","Expected a 12-character hex snapshot revision from rain context --snapshot.","rain context --snapshot") }
+            let path = ".blood/rain-snapshots/$rev.json"
+            if !std.sys.Fs.exists(path)? { return agent_error("unknown_revision","Snapshot $rev not found. Run rain context --snapshot first.","rain context --snapshot") }
+            let raw = std.sys.Fs.read_text(path)?
+            let before = std.json.decode<SemanticSnapshot>(raw) ?? return agent_error("invalid_snapshot","Corrupted snapshot $rev. Run rain context --snapshot.","rain context --snapshot")
+            let .Some(after) = build_graph(models,history)? else { return bad_contract() }
+            return diff_snapshots(before,after)
+        }
         if args[1] == "model" && args.len() == 3 { return model_context(args[2],models,history,web) }
         if args[1] == "models" && args.len() <= 3 {
             let names: Vec<str> = []
@@ -223,6 +238,15 @@ priv fn context(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -> Agen
     if contract != runtime { return agent_error("incomplete_web","The web runtime and web.json must both be present.","rain runtime --check") }
     let spec = if web { std.sys.Fs.read_text("web.json")? } else { openapi(render(models)) }
     public_context(spec,web,args,models,history.len())
+}
+
+priv fn valid_hex(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+    }
+    true
 }
 
 priv fn command_help(subject: str) -> AgentReport {
