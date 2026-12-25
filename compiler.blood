@@ -1,0 +1,144 @@
+namespace rain
+
+// Structured compiler capability discovery via `blood --json --version`.
+// Probes once per CLI invocation or MCP session via a cached service layer.
+// Never infers capabilities from the Blood version string.
+
+@derive(Copy, std.Json)
+priv struct CompilerCaps {
+    show_callees: u64 = 0,
+    check_faults: u64 = 0,
+    test_affected: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct CompilerInfo {
+    available: bool = false,
+    version: str = "",
+    compiler: str = "",
+    store_vintage: str = "",
+    capabilities: CompilerCaps = CompilerCaps {},
+    error_code: str = "",
+    error_message: str = "",
+}
+
+priv service CompilerEnv {
+    fn info() -> CompilerInfo
+}
+
+priv layer CachedCompiler: CompilerEnv needs { std.sys.Process } {
+    let slot: std.sync.Mutex<Option<CompilerInfo>> = std.sync.Mutex.new(.None)
+    fn info() -> CompilerInfo {
+        let cached = slot.with { s => s.clone() }
+        if cached is .Some(found) { return found }
+        let fresh = probe_compiler_once()
+        slot.with { s => s = .Some(fresh.clone()) }
+        fresh
+    }
+}
+
+priv layer FixedCompiler(fixed: CompilerInfo): CompilerEnv {
+    fn info() -> CompilerInfo { fixed.clone() }
+}
+
+priv fn parse_compiler_info(raw: str, status: u8) -> CompilerInfo {
+    if status != 0 {
+        return CompilerInfo {
+            available:false,
+            error_code:"compiler_version_failed",
+            error_message:"blood --json --version exited nonzero. Ensure a compatible Blood compiler is on PATH.",
+        }
+    }
+    let doc = std.json.Doc.parse(raw) ?? return CompilerInfo {
+        available:false,
+        error_code:"compiler_version_invalid",
+        error_message:"blood --json --version returned malformed JSON.",
+    }
+    let root = doc.root()
+    let schema_ok = root.get("schema_version") is .Some(sv) && sv.as_u64() == .Some(1)
+    let ok_flag = root.get("ok") is .Some(ok) && (ok.as_bool() ?? false)
+    if !schema_ok || !ok_flag {
+        return CompilerInfo {
+            available:false,
+            error_code:"compiler_version_invalid",
+            error_message:"blood --json --version did not report schema_version 1 and ok: true.",
+        }
+    }
+    let caps = CompilerCaps {}
+    if root.get("capabilities") is .Some(c) {
+        if c.get("show_callees") is .Some(v) && v.as_u64() is .Some(n) { caps.show_callees = n }
+        if c.get("check_faults") is .Some(v) && v.as_u64() is .Some(n) { caps.check_faults = n }
+        if c.get("test_affected") is .Some(v) && v.as_u64() is .Some(n) { caps.test_affected = n }
+    }
+    CompilerInfo {
+        available:true,
+        version:property(root,"version"),
+        compiler:property(root,"compiler"),
+        store_vintage:property(root,"store_vintage"),
+        capabilities:caps,
+    }
+}
+
+priv fn probe_compiler_once() -> CompilerInfo needs { std.sys.Process } {
+    let command = std.sys.argv_command(["blood","--json","--version"])
+    command.stdout = .Capture
+    command.stderr = .Capture
+    let out = std.sys.Process.run_status(command) ?? return CompilerInfo {
+        available:false,
+        error_code:"compiler_missing",
+        error_message:"Could not execute blood --json --version. Ensure Blood is installed on PATH.",
+    }
+    if out.status is .Code { code } {
+        return parse_compiler_info(out.stdout, code)
+    }
+    CompilerInfo {
+        available:false,
+        error_code:"compiler_interrupted",
+        error_message:"blood --json --version exited abnormally.",
+    }
+}
+
+priv fn compiler_info() -> CompilerInfo needs { CompilerEnv } {
+    CompilerEnv.info()
+}
+
+priv fn has_show_callees(info: CompilerInfo) -> bool {
+    info.available && info.capabilities.show_callees == 1
+}
+
+priv fn has_check_faults(info: CompilerInfo) -> bool {
+    info.available && info.capabilities.check_faults == 1
+}
+
+priv fn has_test_affected(info: CompilerInfo) -> bool {
+    info.available && info.capabilities.test_affected == 1
+}
+
+priv fn compiler_summary_json(info: CompilerInfo) -> str {
+    if !info.available {
+        return "{\"available\":false,\"error_code\":${std.json.encode(info.error_code)}}"
+    }
+    "{\"available\":true,\"version\":${std.json.encode(info.version)},\"compiler\":${std.json.encode(info.compiler)},\"capabilities\":${std.json.encode(info.capabilities)}}"
+}
+
+test "capability discovery validates schema, ok flag, and each capability independently" {
+    let good = r#"{"schema_version":1,"ok":true,"version":"0.0.22","compiler":"abcd1234","store_vintage":"ef56","capabilities":{"show_callees":1,"check_faults":1,"test_affected":1,"future_cap":9}}"#
+    let info = parse_compiler_info(good,0)
+    assert info.available
+    assert info.compiler == "abcd1234"
+    assert has_show_callees(info) && has_check_faults(info) && has_test_affected(info)
+
+    // Missing or unknown revision must never be treated as supported.
+    let partial = r#"{"schema_version":1,"ok":true,"version":"0.0.99","compiler":"abcd1234","capabilities":{"show_callees":1,"check_faults":2}}"#
+    let pinfo = parse_compiler_info(partial,0)
+    assert pinfo.available
+    assert has_show_callees(pinfo)
+    assert !has_check_faults(pinfo)
+    assert !has_test_affected(pinfo)
+
+    // Nonzero exit, malformed JSON, or ok:false must mark unavailable.
+    assert !parse_compiler_info(good,1).available
+    assert !parse_compiler_info("blood 0.0.22",0).available
+    assert !parse_compiler_info(r#"{"schema_version":1,"ok":false}"#,0).available
+    assert !parse_compiler_info(r#"{"schema_version":2,"ok":true}"#,0).available
+}

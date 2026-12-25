@@ -1,7 +1,7 @@
 namespace rain
 
 test "rain fix previews and applies only auto_safe local_regen fixes while preserving manual items" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
         let history: Vec<Model> = [Model { name:"Note", fields:["body:string"] }]
         let expected = generate(history)
         let drifted = expected.replace("// Domain operations have no HTTP dependency.", "// drifted")

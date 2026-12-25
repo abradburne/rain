@@ -141,14 +141,15 @@ priv fn upgrade_runtime(history: Vec<Model>, dry: bool) -> u8 needs { std.sys.Fs
     emit("{\"schema_version\":1,\"ok\":true,\"dry_run\":$dry,\"updated\":${std.json.encode(updated)},\"entrypoint_review_needed\":$entry_changed,\"next\":\"$next\"}")?
 }
 
-priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, CompilerEnv } fails { std.sys.IoError, std.Malformed } {
     if args.is_empty() || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
         if args.len() <= 1 { return emit(HELP_TEXT)? }
         let topic = std.text.join(args.slice(1,args.len())," ")
         return write_agent(command_help(topic))?
     }
     if (args[0] == "version" || args[0] == "--version") && args.len() == 1 {
-        return emit("{\"schema_version\":1,\"ok\":true,\"version\":\"0.0.1\"}")?
+        let comp = compiler_summary_json(compiler_info())
+        return emit("{\"schema_version\":1,\"ok\":true,\"version\":\"0.0.1\",\"compiler\":$comp}")?
     }
     if args[0] == "mcp" && args.len() == 1 { return mcp_serve()? }
     if args[0] == "new" && args.len() == 2 { return create(args[1])? }
@@ -234,8 +235,8 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
         }
         return run_dev_app(args)?
     }
-    if args.len() > 1 && args[0] == "test" && has_arg(args,"--list") { return list_tests(args)? }
     if args.len() > 1 && args[0] == "test" && has_arg(args,"--affected") { return run_affected_tests(args,models,history)? }
+    if args.len() > 1 && args[0] == "test" && has_arg(args,"--list") { return list_tests(args)? }
     let tests: Vec<str> = []
     if args[0] == "test" {
         let .Some(words) = test_argv(args) else { return write_agent(agent_error("test_usage","Expected rain test [--brief [--detail]|--json] [-k TEXT] or --affected [REV] with a nonempty filter up to 256 bytes.","rain test --brief"))? }
@@ -249,7 +250,8 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
             let data = r#"{"query":"ModelQuery","methods":["eq_FIELD","gt_NUMBER","lt_NUMBER","order_FIELD","filter","page","select","all","first","count"],"validation":"models.blood","transaction":"sql.tx_write + sql.InTx","batch":400}"#
             let jobs = r#"{"runtime":"rain_jobs.blood","registry":"jobs.blood","commands":["status","health","list","schedules","tick","run","worker","cancel","retry"],"lease_seconds":60,"clock":"unix seconds","dev":"rain dev","release":"rain build"}"#
             let links = std.text.join(render(models).relations, ",")
-            return emit("{\"version\":\"0.0.1\",\"database\":{\"default\":\"sqlite\",\"sqlite\":\"RAIN_DB\",\"checkpoint_pages\":{\"env\":\"RAIN_SQLITE_CHECKPOINT_PAGES\",\"min\":1,\"max\":65536,\"sqlite_only\":true},\"postgres\":\"RAIN_DATABASE_URL\"},\"operations\":[\"metrics\",\"ready\",\"deploy --check\",\"release\"],\"content\":$content,\"web\":$web,\"orm\":$data,\"jobs\":$jobs,\"models\":${std.json.encode(models)},\"relationships\":[$links],\"version_count\":${history.len()}}")? }
+            let comp = compiler_summary_json(compiler_info())
+            return emit("{\"version\":\"0.0.1\",\"compiler\":$comp,\"database\":{\"default\":\"sqlite\",\"sqlite\":\"RAIN_DB\",\"checkpoint_pages\":{\"env\":\"RAIN_SQLITE_CHECKPOINT_PAGES\",\"min\":1,\"max\":65536,\"sqlite_only\":true},\"postgres\":\"RAIN_DATABASE_URL\"},\"operations\":[\"metrics\",\"ready\",\"deploy --check\",\"release\"],\"content\":$content,\"web\":$web,\"orm\":$data,\"jobs\":$jobs,\"models\":${std.json.encode(models)},\"relationships\":[$links],\"version_count\":${history.len()}}")? }
         if args[0] == "routes" {
             if enabled {
                 let spec = std.sys.Fs.read_text("web.json")?
@@ -326,7 +328,7 @@ priv fn step_if_valid(history: Vec<Model>, m: Model) -> Option<Step> {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, CachedCompiler } {
         cli(std.os.args()) catch {
             std.Malformed { .. } => reject("Invalid UTF-8 in generated file","invalid_encoding","rain runtime --check") ?? 1u8,
             err => reject(std.text.show(err)) ?? 1u8,

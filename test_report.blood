@@ -153,145 +153,346 @@ priv fn run_tests(args: Vec<str>, argv: Vec<str>) -> u8 needs { std.sys.Process,
     write_agent(brief_tests(argv,has_arg(args,"--detail")))?
 }
 
-priv fn changed_tokens(before: SemanticSnapshot, after: SemanticSnapshot) -> Vec<str> {
-    let tokens: Vec<str> = []
-    for m in after.models {
-        let same = false
-        for old in before.models { if old.name == m.name && std.json.encode(old) == std.json.encode(m) { same = true } }
-        if !same {
-            if !tokens.contains(m.name) { tokens.push(m.name.clone()) }
-            if !tokens.contains(m.table) { tokens.push(m.table.clone()) }
+@derive(std.Json)
+priv struct AffectedRefusal {
+    name: str,
+    why: str,
+}
+
+priv struct AffectedPlan {
+    defs: Vec<str> = [],
+    fallback: str = "",
+    fallback_reason: str = "",
+}
+
+priv fn push_def_unique(mut defs: Vec<str>, name: str) {
+    if !name.is_empty() && !defs.contains(name) { defs.push(name.clone()) }
+}
+
+priv fn is_blood_def_arg(s: str) -> bool {
+    if !s.contains(".") || s.starts_with("-") || s.starts_with(".") || s.ends_with(".") || s.len() > 160 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '.') { return false }
+    }
+    true
+}
+
+// Derive exact Blood definition names from a semantic snapshot diff.
+// Falls back to full suite whenever mapping is incomplete, a root was deleted,
+// or non-Blood changes cannot be mapped reliably.
+priv fn derive_affected_defs(before: SemanticSnapshot, after: SemanticSnapshot) -> AffectedPlan {
+    if after.mode == "web" && after.evidence_status != "complete" {
+        return AffectedPlan {
+            fallback:"incomplete_semantic_mapping",
+            fallback_reason:"Compiler call-graph evidence is ${after.evidence_status}; running full suite.",
         }
     }
-    for r in after.routes {
-        let same = false
-        for old in before.routes { if old.op_id == r.op_id && std.json.encode(old) == std.json.encode(r) { same = true } }
-        if !same && !tokens.contains(r.op_id) { tokens.push(r.op_id.clone()) }
+    for old in before.symbol_hashes {
+        let present = for h in after.symbol_hashes { if h.name == old.name { break true } } else { false }
+        if !present {
+            return AffectedPlan {
+                fallback:"removed_definition",
+                fallback_reason:"Definition ${old.name} was removed since snapshot; running full suite.",
+            }
+        }
+    }
+    for old in before.models {
+        let present = for m in after.models { if m.name == old.name { break true } } else { false }
+        if !present {
+            return AffectedPlan {
+                fallback:"removed_model",
+                fallback_reason:"Model ${old.name} was removed since snapshot; running full suite.",
+            }
+        }
+    }
+    for old in before.routes {
+        let present = for r in after.routes { if r.op_id == old.op_id { break true } } else { false }
+        if !present {
+            return AffectedPlan {
+                fallback:"removed_route",
+                fallback_reason:"Route ${old.op_id} was removed since snapshot; running full suite.",
+            }
+        }
+    }
+    for old in before.views {
+        let present = for v in after.views { if v.file == old.file { break true } } else { false }
+        if !present {
+            return AffectedPlan {
+                fallback:"removed_view",
+                fallback_reason:"View ${old.file} was removed since snapshot; running full suite.",
+            }
+        }
+    }
+
+    let defs: Vec<str> = []
+    for h in after.symbol_hashes {
+        let same = for old in before.symbol_hashes { if old.name == h.name && old.hash == h.hash { break true } } else { false }
+        if !same { push_def_unique(mut defs, h.name) }
     }
     for v in after.views {
-        let same = false
-        for old in before.views { if old.file == v.file && old.signature == v.signature { same = true } }
-        if !same && !tokens.contains(v.name) { tokens.push(v.name.clone()) }
+        let same = for old in before.views { if old.file == v.file && old.signature == v.signature { break true } } else { false }
+        if !same { push_def_unique(mut defs, "app.view_${v.name}") }
     }
-    for h in after.symbol_hashes {
-        let same = false
-        for old in before.symbol_hashes { if old.name == h.name && old.hash == h.hash { same = true } }
+    let model_changed = false
+    for m in after.models {
+        let same = for old in before.models { if old.name == m.name && std.json.encode(old) == std.json.encode(m) { break true } } else { false }
         if !same {
-            let short = if h.name.starts_with("app.") { h.name[4..].clone() } else { h.name.clone() }
-            if !short.is_empty() && !tokens.contains(short) { tokens.push(move short) }
-        }
-    }
-    tokens
-}
-
-priv fn select_affected_tests(all_tests: Vec<str>, tokens: Vec<str>) -> Vec<str> {
-    let matched: Vec<str> = []
-    for name in all_tests {
-        let low = std.text.lower(name)
-        let hit = for tok in tokens {
-            let t = std.text.lower(tok)
-            if t.len() >= 3 && low.contains(t) { break true }
-        } else { false }
-        if hit && !matched.contains(name) { matched.push(name.clone()) }
-    }
-    matched
-}
-
-priv fn latest_snapshot_rev() -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !std.sys.Fs.exists(".blood/rain-snapshots")? { return .None }
-    let files: Vec<str> = []
-    for entry in std.sys.Fs.list(".blood/rain-snapshots")? {
-        if entry.name.ends_with(".json") && entry.name.len() == 17 { files.push(entry.name[0..12].clone()) }
-    }
-    if files.is_empty() { return .None }
-    files.sort()
-    .Some(files[files.len()-1].clone())
-}
-
-priv fn run_affected_tests(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed }
-{
-    let rev = ""
-    let detail = false
-    let i = 1u64
-    while i < args.len() {
-        if args[i] == "--affected" {
-            i += 1
-            if i < args.len() && !args[i].starts_with("-") {
-                if !rev.is_empty() { return reject("Duplicate snapshot revision for --affected","test_usage","rain help test")? }
-                rev = args[i].clone()
-                i += 1
-            }
-        } else if args[i] == "--brief" {
-            i += 1
-        } else if args[i] == "--detail" {
-            detail = true
-            i += 1
-        } else {
-            return reject("Expected rain test --affected [REV] [--brief] [--detail]","test_usage","rain help test")?
-        }
-    }
-    if !std.sys.Fs.exists("package.lock")? { return reject("Missing package.lock. Run blood pkg lock","missing_lock","blood pkg lock")? }
-    if std.sys.Fs.exists("views")? && views(true,true)? != 0 { return 1 }
-
-    let fallback = ""
-    let tokens: Vec<str> = []
-    if rev.is_empty() {
-        if latest_snapshot_rev()? is .Some(found) { rev = found } else { fallback = "no_snapshot" }
-    } else if rev.len() != 12 || !valid_hex(rev) {
-        return reject("Expected a 12-character hex snapshot revision from rain context --snapshot","invalid_revision","rain context --snapshot")?
-    }
-    if fallback.is_empty() {
-        let path = ".blood/rain-snapshots/$rev.json"
-        if !std.sys.Fs.exists(path)? {
-            return reject("Snapshot $rev not found. Run rain context --snapshot first.","unknown_revision","rain context --snapshot")?
-        }
-        let before = std.json.decode<SemanticSnapshot>(std.sys.Fs.read_text(path)?) ?? return reject("Corrupted snapshot $rev","invalid_snapshot","rain context --snapshot")?
-        let .Some(after) = build_graph(models,history)? else { return write_agent(bad_contract())? }
-        tokens = changed_tokens(before,after)
-        if tokens.is_empty() { fallback = "no_graph_changes" }
-    }
-
-    if fallback.is_empty() {
-        let list_cmd = std.sys.argv_command(["blood","--json","test","--list"])
-        list_cmd.stdout = .Capture
-        list_cmd.stderr = .Capture
-        let listed = std.sys.Process.run_status(list_cmd) ?? return reject("Could not list Blood tests.","test_runner_failed","blood test --list")?
-        if !(listed.status is .Code { code: 0 }) {
-            return write_agent(summarize_tests(listed.stdout,1,detail))?
-        }
-        let names: Vec<str> = []
-        if (try std.json.Doc.parse(listed.stdout)) is .Ok(doc) && doc.root().get("choices") is .Some(choices) {
-            for idx in 0..choices.len() {
-                if choices.at(idx) is .Some(choice) {
-                    let n = property(choice,"name")
-                    if !n.is_empty() { names.push(move n) }
-                }
+            model_changed = true
+            if after.mode == "crud" {
+                push_def_unique(mut defs, "app.handle_${m.table}")
             }
         }
-        let targets = select_affected_tests(names,tokens)
-        if targets.is_empty() {
-            fallback = "no_matching_tests"
-        } else {
-            let passed = 0u64
-            let ran_names: Vec<str> = []
-            for t in targets {
-                ran_names.push(t.clone())
-                let report = brief_tests(["blood","--json","test","-k",t.clone()],detail)
-                if report.status != 0 {
-                    let _ = emit("{\"schema_version\":1,\"ok\":false,\"kind\":\"affected_tests\",\"base_rev\":${std.json.encode(rev)},\"changed_tokens\":${std.json.encode(tokens)},\"selected\":${std.json.encode(targets)},\"failed_test\":${std.json.encode(t)},\"report\":${report.body}}")?
-                    return report.status
-                }
-                passed += 1
+    }
+    let route_changed = false
+    for r in after.routes {
+        let same = for old in before.routes { if old.op_id == r.op_id && std.json.encode(old) == std.json.encode(r) { break true } } else { false }
+        if !same { route_changed = true }
+    }
+
+    if defs.is_empty() {
+        if model_changed {
+            return AffectedPlan {
+                fallback:"schema_change_unmapped",
+                fallback_reason:"Model schema changed without mapped Blood symbol diffs; running full suite.",
             }
-            return emit("{\"schema_version\":1,\"ok\":true,\"kind\":\"affected_tests\",\"base_rev\":${std.json.encode(rev)},\"changed_tokens\":${std.json.encode(tokens)},\"selected\":${std.json.encode(ran_names)},\"passed\":$passed,\"note\":\"Ran affected tests only. Run rain verify before handoff.\"}")?
+        }
+        if route_changed {
+            return AffectedPlan {
+                fallback:"non_blood_contract_change",
+                fallback_reason:"Route contract changed without mapped Blood symbol diffs; running full suite.",
+            }
+        }
+        if before.rev == after.rev {
+            return AffectedPlan {
+                fallback:"no_graph_changes",
+                fallback_reason:"No semantic graph changes detected since snapshot; running full suite.",
+            }
+        }
+        return AffectedPlan {
+            fallback:"unmapped_changes",
+            fallback_reason:"Changes since snapshot could not be mapped to Blood definitions; running full suite.",
+        }
+    }
+    AffectedPlan { defs }
+}
+
+priv fn latest_snapshot_rev() -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let pointer = ".blood/rain-snapshots/latest"
+    if !std.sys.Fs.exists(pointer)? { return .None }
+    let rev = std.sys.Fs.read_text(pointer)?.trim().clone()
+    if rev.len() != 12 || !valid_hex(rev) { return .None }
+    if !std.sys.Fs.exists(".blood/rain-snapshots/$rev.json")? { return .None }
+    .Some(move rev)
+}
+
+priv fn summarize_affected_tests(
+    raw: str,
+    status: u8,
+    defs: Vec<str>,
+    base_rev: str,
+    listing: bool,
+    include_detail: bool = false,
+) -> AgentReport {
+    let doc = std.json.Doc.parse(raw) ?? return broken_report(status)
+    let root = doc.root()
+    let .Some(choices) = root.get("choices") else { return broken_report(status) }
+    let totals = doc.decode<TestTotals>() ?? return broken_report(status)
+    if !choices.is_array() || choices.len() != totals.picked || totals.exit_code != status.to_u64() || totals.ok != (status == 0) {
+        return broken_report(status)
+    }
+    let is_listing = root.get("listing") is .Some(l) && (l.as_bool() ?? false)
+    if is_listing != listing { return broken_report(status) }
+    if listing && (totals.executed != 0 || totals.passed != 0 || totals.failed != 0 || totals.cached != 0) {
+        return broken_report(status)
+    }
+    if !listing && totals.ok && (totals.failed > 0 || totals.refused > 0 || totals.passed != totals.picked ||
+        totals.cached > totals.picked || totals.executed != totals.picked - totals.cached) {
+        return broken_report(status)
+    }
+    let listed_count = if root.get("listed") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+    let selected: Vec<str> = []
+    for i in 0..choices.len() {
+        if selected.len() == 32 { break }
+        if choices.at(i) is .Some(c) {
+            let n = property(c,"name")
+            if !n.is_empty() { selected.push(move n) }
+        }
+    }
+    let selected_omitted = if choices.len() > selected.len() { choices.len() - selected.len() } else { 0 }
+
+    let refusals: Vec<AffectedRefusal> = []
+    if root.get("refusals") is .Some(rlist) && rlist.is_array() {
+        for i in 0..rlist.len() {
+            if refusals.len() == 16 { break }
+            if rlist.at(i) is .Some(item) {
+                refusals.push(AffectedRefusal { name:property(item,"name"), why:property(item,"why") })
+            }
+        }
+    }
+    let exclusions = if root.get("exclusions") is .Some(el) && el.is_array() { el.len() } else { 0u64 }
+
+    let issues: Vec<TestIssue> = []
+    if !listing && (!totals.ok || totals.failed > 0 || totals.refused > 0) {
+        for i in 0..choices.len() {
+            if issues.len() == 5 { break }
+            if choices.at(i) is .Some(choice) && issue_for(choice,include_detail) is .Some(issue) {
+                issues.push(move issue)
+            }
+        }
+    }
+
+    let ok = totals.ok && totals.refused == 0 && (listing || totals.picked > 0)
+    let code = if listing {
+        if ok { "listed" } else if totals.refused > 0 { "affected_refused" } else { "test_runner_failed" }
+    } else if ok {
+        "passed"
+    } else if totals.failed > 0 {
+        "tests_failed"
+    } else if totals.refused > 0 {
+        "affected_refused"
+    } else if totals.picked == 0 {
+        "no_tests"
+    } else {
+        "test_runner_failed"
+    }
+    let exit = if status == 0 && !ok { 1u8 } else { status }
+    let kind = if listing { "affected_list" } else { "affected_tests" }
+    let note = if listing {
+        "Preview only; no tests were executed."
+    } else {
+        "Ran compiler-selected affected tests only. Run rain verify for full application verification."
+    }
+    let extra = ""
+    if !issues.is_empty() {
+        extra.push(",\"issues\":${std.json.encode(issues)}")
+        if test_filter(issues[0].name) && !issues[0].name.ends_with("...") {
+            let argv: Vec<str> = ["rain","test","--json","-k",issues[0].name.clone()]
+            extra.push(",\"rerun_argv\":${std.json.encode(argv)}")
+        }
+    }
+    AgentReport {
+        status:exit,
+        body:"{\"schema_version\":1,\"ok\":$ok,\"kind\":\"$kind\",\"scope\":\"affected\",\"code\":\"$code\",\"base_rev\":${std.json.encode(base_rev)},\"definitions\":${std.json.encode(defs)},\"listed\":$listed_count,\"picked\":${totals.picked},\"executed\":${totals.executed},\"cached\":${totals.cached},\"passed\":${totals.passed},\"failed\":${totals.failed},\"skipped\":${totals.skipped},\"refused\":${totals.refused},\"omitted\":${totals.omitted},\"exclusions\":$exclusions,\"selected\":${std.json.encode(selected)},\"selected_omitted\":$selected_omitted,\"refusals\":${std.json.encode(refusals)},\"exit_code\":$exit$extra,\"note\":${std.json.encode(note)}}",
+    }
+}
+
+priv fn affected_tests_report(
+    base_rev_in: str,
+    explicit_defs: Vec<str>,
+    listing: bool,
+    detail: bool,
+    models: Vec<Model>,
+    history: Vec<Model>,
+) -> AgentReport needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, CompilerEnv } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists("package.lock")? {
+        return agent_error("missing_lock","Missing package.lock. Run blood pkg lock","blood pkg lock")
+    }
+    if std.sys.Fs.exists("views")? && views(true,true)? != 0 {
+        return agent_error("stale_views","Views or client are stale. Run rain views.","rain views")
+    }
+
+    let info = compiler_info()
+    let rev = base_rev_in.clone()
+    let plan = AffectedPlan {}
+
+    if !info.available || !has_test_affected(info) {
+        let reason = if !info.available { info.error_message.clone() } else { "Blood compiler does not advertise capabilities.test_affected == 1." }
+        if listing {
+            return agent_error("compiler_capability_missing",reason,"blood --json --version")
+        }
+        plan.fallback = "compiler_capability_missing"
+        plan.fallback_reason = reason
+    } else if !explicit_defs.is_empty() {
+        plan.defs = explicit_defs.clone()
+    } else {
+        if rev.is_empty() {
+            if latest_snapshot_rev()? is .Some(found) {
+                rev = found
+            } else {
+                plan.fallback = "no_snapshot"
+                plan.fallback_reason = "No saved snapshot found under .blood/rain-snapshots/latest. Run rain context --snapshot first."
+            }
+        } else if rev.len() != 12 || !valid_hex(rev) {
+            return agent_error("invalid_revision","Expected a 12-character hex snapshot revision from rain context --snapshot","rain context --snapshot")
+        }
+        if plan.fallback.is_empty() {
+            let path = ".blood/rain-snapshots/$rev.json"
+            if !std.sys.Fs.exists(path)? {
+                return agent_error("unknown_revision","Snapshot $rev not found. Run rain context --snapshot first.","rain context --snapshot")
+            }
+            let before = std.json.decode<SemanticSnapshot>(std.sys.Fs.read_text(path)?) ?? return agent_error("invalid_snapshot","Corrupted snapshot $rev","rain context --snapshot")
+            let .Some(after) = build_graph(models,history)? else { return bad_contract() }
+            plan = derive_affected_defs(before,after)
+        }
+    }
+
+    if plan.fallback.is_empty() && !plan.defs.is_empty() {
+        let argv: Vec<str> = ["blood","--json","test","--affected"]
+        if listing { argv.push("--list") }
+        for d in plan.defs { argv.push(d.clone()) }
+        let cmd = std.sys.argv_command(argv)
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        let out = std.sys.Process.run_status(cmd) ?? return agent_error("test_runner_failed","Could not execute blood --json test --affected.","rain test --json")
+        if out.status is .Code { code } {
+            return summarize_affected_tests(out.stdout, code, plan.defs, rev, listing, detail)
+        }
+        return agent_error("test_interrupted","Blood exited abnormally.","rain test --json")
+    }
+
+    if listing {
+        return AgentReport {
+            status:0,
+            body:"{\"schema_version\":1,\"ok\":true,\"kind\":\"affected_list\",\"scope\":\"full_fallback\",\"base_rev\":${std.json.encode(rev)},\"definitions\":[],\"fallback\":${std.json.encode(plan.fallback)},\"fallback_reason\":${std.json.encode(plan.fallback_reason)},\"note\":\"Preview fell back to full suite; no tests were executed.\"}",
         }
     }
 
     let full = brief_tests(["blood","--json","test"],detail)
     let ok = full.status == 0
-    let _ = emit("{\"schema_version\":1,\"ok\":$ok,\"kind\":\"affected_tests\",\"base_rev\":${std.json.encode(rev)},\"fallback\":${std.json.encode(fallback)},\"changed_tokens\":${std.json.encode(tokens)},\"report\":${full.body}}")?
-    full.status
+    AgentReport {
+        status:full.status,
+        body:"{\"schema_version\":1,\"ok\":$ok,\"kind\":\"affected_tests\",\"scope\":\"full_fallback\",\"base_rev\":${std.json.encode(rev)},\"definitions\":[],\"fallback\":${std.json.encode(plan.fallback)},\"fallback_reason\":${std.json.encode(plan.fallback_reason)},\"report\":${full.body}}",
+    }
+}
+
+priv fn run_affected_tests(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, CompilerEnv } fails { std.sys.IoError, std.Malformed }
+{
+    let rev = ""
+    let defs: Vec<str> = []
+    let listing = false
+    let detail = false
+    let i = 1u64
+    while i < args.len() {
+        if args[i] == "--affected" {
+            i += 1
+        } else if args[i] == "--list" {
+            if listing { return reject("Duplicate --list flag","test_usage","rain help test")? }
+            listing = true
+            i += 1
+        } else if args[i] == "--brief" {
+            i += 1
+        } else if args[i] == "--detail" {
+            detail = true
+            i += 1
+        } else if !args[i].starts_with("-") {
+            if is_blood_def_arg(args[i]) {
+                push_def_unique(mut defs, args[i])
+            } else if rev.is_empty() && defs.is_empty() {
+                rev = args[i].clone()
+            } else {
+                return reject("Expected rain test --affected [--list] [--brief] [--detail] [REV | app.def...]","test_usage","rain help test")?
+            }
+            i += 1
+        } else {
+            return reject("Expected rain test --affected [--list] [--brief] [--detail] [REV | app.def...]","test_usage","rain help test")?
+        }
+    }
+    if !rev.is_empty() && !defs.is_empty() {
+        return reject("Pass either a snapshot revision or explicit Blood definition names, not both.","test_usage","rain help test")?
+    }
+    write_agent(affected_tests_report(rev,defs,listing,detail,models,history)?)?
 }
 
 // Listing reuses Blood's selector and never executes tests or regenerates app files.

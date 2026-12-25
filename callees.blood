@@ -113,20 +113,9 @@ priv fn invoke_callees(symbols: Vec<str>) -> Option<Vec<CalleeItem>> needs { std
     parse_callees_batch(out.stdout, symbols)
 }
 
-priv fn blood_version_banner() -> Option<str> needs { std.sys.Process } {
-    let command = std.sys.argv_command(["blood","-V"])
-    command.stdout = .Capture
-    command.stderr = .Capture
-    let out = std.sys.Process.run_status(command) ?? return .None
-    if !(out.status is .Code { code: 0 }) { return .None }
-    let banner = out.stdout.trim().clone()
-    if banner.is_empty() { return .None }
-    .Some(move banner)
-}
-
-// Hash compiler version, package.lock, web.json, and every *.blood file in the project root.
-// Any edit to a transitive helper invalidates the cache deterministically.
-priv fn workspace_digest(compiler_banner: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+// Hash full compiler image hash, package.lock, web.json, and every *.blood file in the project root.
+// Any edit to a transitive helper or compiler upgrade invalidates the cache deterministically.
+priv fn workspace_digest(compiler_hash: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let files: Vec<str> = []
     let entries = match try std.sys.Fs.list(".") {
         .Ok(v) => v,
@@ -143,7 +132,7 @@ priv fn workspace_digest(compiler_banner: str) -> str needs { std.sys.Fs } fails
         }
     }
     files.sort()
-    let manifest = "rain-callees-v2\n$compiler_banner\n"
+    let manifest = "rain-callees-v3\n$compiler_hash\n"
     for name in files {
         if (try digest(name)) is .Ok(h) {
             manifest.push("$name:$h\n")
@@ -335,6 +324,15 @@ priv struct TraversalTask {
     chain: Vec<str>,
 }
 
+priv fn is_enum_shorthand_ctor(call: CalleeSite) -> bool {
+    call.kind == "unresolved" && call.target.is_empty() && call.file.is_empty() &&
+        (call.member == "Some" || call.member == "Ok" || call.member == "Err")
+}
+
+priv fn is_uncertain_call(call: CalleeSite) -> bool {
+    is_uncertain_kind(call.kind) && !is_enum_shorthand_ctor(call)
+}
+
 priv fn item_calls_target(item: CalleeItem, target: str) -> bool {
     for c in item.calls {
         if c.kind == "direct" && c.target == target { return true }
@@ -389,7 +387,7 @@ priv fn analyze_dispatch_item(
             for r in mut ev.routes {
                 if r.op_id != op { continue }
                 if role == "auth" && r.auth_status == "explicit_literal" { r.auth_status = "explicit_arm" }
-                if is_uncertain_kind(call.kind) {
+                if is_uncertain_call(call) {
                     push_unique(mut r.unresolved, "$role:${call.kind}:${call.target}")
                     r.incomplete = true
                 } else if is_app_helper(call) {
@@ -461,12 +459,14 @@ priv fn assemble_evidence(
 
     // 1. Analyze app.web_allowed + optional app.slice_allowed (authorization)
     if item_cache.get_view("app.web_allowed") is .Some(allowed_item) {
+        let web_has_typed = item_calls_target(allowed_item.clone(), "app.typed_route")
         let web_inc = analyze_dispatch_item(allowed_item.clone(),"app.web_allowed","auth",op_ids,models,mut ev,mut frontier)
-        let slice_inc = false
         if item_cache.get_view("app.slice_allowed") is .Some(slice_item) {
-            slice_inc = analyze_dispatch_item(slice_item.clone(),"app.slice_allowed","auth",op_ids,models,mut ev,mut frontier)
+            let slice_inc = analyze_dispatch_item(slice_item.clone(),"app.slice_allowed","auth",op_ids,models,mut ev,mut frontier)
+            ev.auth_incomplete = slice_inc || (web_has_typed && web_inc)
+        } else {
+            ev.auth_incomplete = web_inc
         }
-        ev.auth_incomplete = web_inc || slice_inc
         if ev.auth_incomplete {
             for r in mut ev.routes {
                 if r.auth_status == "missing" { r.auth_status = "incomplete"; r.incomplete = true }
@@ -476,12 +476,14 @@ priv fn assemble_evidence(
 
     // 2. Analyze app.web_action + optional app.slice_action (dispatch)
     if item_cache.get_view("app.web_action") is .Some(action_item) {
+        let web_has_typed = item_calls_target(action_item.clone(), "app.typed_route")
         let web_inc = analyze_dispatch_item(action_item.clone(),"app.web_action","dispatch",op_ids,models,mut ev,mut frontier)
-        let slice_inc = false
         if item_cache.get_view("app.slice_action") is .Some(slice_item) {
-            slice_inc = analyze_dispatch_item(slice_item.clone(),"app.slice_action","dispatch",op_ids,models,mut ev,mut frontier)
+            let slice_inc = analyze_dispatch_item(slice_item.clone(),"app.slice_action","dispatch",op_ids,models,mut ev,mut frontier)
+            ev.dispatch_incomplete = slice_inc || (web_has_typed && web_inc)
+        } else {
+            ev.dispatch_incomplete = web_inc
         }
-        ev.dispatch_incomplete = web_inc || slice_inc
         if ev.dispatch_incomplete {
             for r in mut ev.routes {
                 if r.dispatch_status == "missing" { r.dispatch_status = "incomplete"; r.incomplete = true }
@@ -596,7 +598,7 @@ priv fn assemble_evidence(
         for task in active {
             let .Some(item) = item_cache.get_view(task.symbol) else { continue }
             for call in item.calls {
-                if is_uncertain_kind(call.kind) {
+                if is_uncertain_call(call) {
                     if task.role == "jobs" { ev.jobs_incomplete = true }
                     else if task.role == "auth" || task.role == "dispatch" {
                         for r in mut ev.routes {
@@ -685,7 +687,7 @@ priv fn assemble_evidence(
 }
 
 priv fn collect_compiler_evidence(op_ids: Vec<str>, models: Vec<Model>) -> CompilerEvidence
-    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed }
+    needs { std.sys.Fs, std.sys.Process, CompilerEnv } fails { std.sys.IoError, std.Malformed }
 {
     if !std.sys.Fs.exists("package.lock")? {
         return CompilerEvidence {
@@ -694,32 +696,41 @@ priv fn collect_compiler_evidence(op_ids: Vec<str>, models: Vec<Model>) -> Compi
             error_message:"Compiler evidence requires package.lock. Run blood pkg lock.",
         }
     }
-    let .Some(banner) = blood_version_banner() else {
+    let info = compiler_info()
+    if !info.available {
         return CompilerEvidence {
             status:"unavailable",
-            error_code:"compiler_missing",
-            error_message:"Could not execute blood -V. Ensure Blood is on PATH.",
+            error_code:info.error_code.clone(),
+            error_message:info.error_message.clone(),
         }
     }
-    let before_digest = workspace_digest(banner)?
-    if load_callees_cache(before_digest)? is .Some(cached) {
+    if !has_show_callees(info) {
+        return CompilerEvidence {
+            status:"unavailable",
+            error_code:"compiler_capability_missing",
+            error_message:"Blood compiler does not advertise capabilities.show_callees == 1. Upgrade Blood to a compatible build.",
+        }
+    }
+    let can_cache = !info.compiler.is_empty()
+    let before_digest = workspace_digest(info.compiler)?
+    if can_cache && load_callees_cache(before_digest)? is .Some(cached) {
         return cached
     }
     let roots: Vec<str> = ["app.web_allowed","app.web_action","app.perform_job","app.schedules","app.web_page","app.web_subscribe"]
     for _attempt in 0..2 {
-        let start_digest = workspace_digest(banner)?
+        let start_digest = workspace_digest(info.compiler)?
         let .Some(items) = invoke_callees(roots) else {
             return CompilerEvidence {
                 status:"unavailable",
                 error_code:"compiler_callees_failed",
-                error_message:"blood --json show --callees failed or returned invalid output. Ensure Blood supports --callees and the project loads cleanly.",
+                error_message:"blood --json show --callees failed or returned invalid output. Ensure the project loads cleanly.",
             }
         }
         let empty_fixtures: Map<str, CalleeItem> = Map.new()
         let ev = assemble_evidence(items, op_ids, models, true, empty_fixtures)
-        let end_digest = workspace_digest(banner)?
+        let end_digest = workspace_digest(info.compiler)?
         if start_digest == end_digest {
-            if ev.status != "unavailable" {
+            if can_cache && ev.status != "unavailable" {
                 save_callees_cache(end_digest, ev)?
             }
             return ev

@@ -120,7 +120,7 @@ priv fn find_route_ev(routes: Vec<RouteEvidence>, op_id: str) -> RouteEvidence {
 }
 
 priv fn build_graph(models: Vec<Model>, history: Vec<Model>) -> Option<SemanticSnapshot>
-    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed }
+    needs { std.sys.Fs, std.sys.Process, CompilerEnv } fails { std.sys.IoError, std.Malformed }
 {
     let has_spec = std.sys.Fs.exists("web.json")?
     let has_web = std.sys.Fs.exists("rain_web.blood")?
@@ -351,6 +351,7 @@ priv fn save_snapshot(snap: SemanticSnapshot) -> str needs { std.sys.Fs } fails 
     std.sys.Fs.make_dir_all(".blood/rain-snapshots")?
     let path = ".blood/rain-snapshots/${snap.rev}.json"
     std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(snap)))?
+    std.sys.Fs.write_atomic(".blood/rain-snapshots/latest", std.bytes.of_str(snap.rev))?
     path
 }
 
@@ -481,7 +482,7 @@ priv fn find_graph_model(models: Vec<GraphModel>, key: str) -> Option<GraphModel
 }
 
 priv fn graph_command(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -> AgentReport
-    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed }
+    needs { std.sys.Fs, std.sys.Process, CompilerEnv } fails { std.sys.IoError, std.Malformed }
 {
     let .Some(snap) = build_graph(models,history)? else { return bad_contract() }
     graph_reply(args,snap)?

@@ -39,7 +39,7 @@ test "new apps include local instructions and a contract before the first model"
 }
 
 test "preview, replay, conflicting schema and hand edits" {
-    provide { std.sys.MemFs, std.sys.SystemStdio, std.sys.SystemProcess } {
+    provide { std.sys.MemFs, std.sys.SystemStdio, std.sys.SystemProcess, CachedCompiler } {
         let empty = generate([])
         std.sys.write_text(FILE, empty)?
         assert cli(["generate", "model", "Shop", "name:string", "--dry-run"])? == 0
@@ -236,7 +236,7 @@ test "binary response preserves request body in generated client" {
 }
 
 test "upgrade refreshes drifted generated files while preserving migration history" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
         let models: Vec<Model> = [Model { name:"Milestone", fields:["title:string"] }]
         let expected = generate(models)
         let drifted = expected.replace("// Domain operations have no HTTP dependency.", "// drifted")
@@ -256,7 +256,7 @@ test "test and generator flags accept order-independent placement" {
     let .Some(a) = test_argv(["test","-k","auth","--brief"]) else { assert false; return }
     let .Some(b) = test_argv(["test","--brief","-k","auth"]) else { assert false; return }
     assert a == b
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
         std.sys.write_text(FILE,generate([]))?
         assert cli(["generate","model","Milestone","title:string","--brief","--dry-run"])? == 0
         assert std.sys.Stdio.Capture.stdout_text()?.contains("\"dry_run\":true")

@@ -14,10 +14,12 @@ priv fn dev_binary_matches(expected_digest: str) -> bool needs { std.sys.Fs } fa
     std.sys.Fs.read_text(DEV_DIGEST_PATH)?.trim() == expected_digest
 }
 
-priv fn ensure_dev_binary() -> DevBinState needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
-    let .Some(banner) = blood_version_banner() else { return .Unavailable }
-    let digest_val = workspace_digest(banner)?
-    if dev_binary_matches(digest_val)? {
+priv fn ensure_dev_binary() -> DevBinState needs { std.sys.Fs, std.sys.Process, CompilerEnv } fails { std.sys.IoError, std.Malformed } {
+    let info = compiler_info()
+    if !info.available { return .Unavailable }
+    let can_cache = !info.compiler.is_empty()
+    let digest_val = workspace_digest(info.compiler)?
+    if can_cache && dev_binary_matches(digest_val)? {
         return .Ready(DEV_BIN_PATH.clone())
     }
     std.sys.Fs.make_dir_all(".blood")?
@@ -25,7 +27,9 @@ priv fn ensure_dev_binary() -> DevBinState needs { std.sys.Fs, std.sys.Process }
     if code != 0 {
         return .BuildFailed(code)
     }
-    std.sys.Fs.write_atomic(DEV_DIGEST_PATH, std.bytes.of_str(digest_val))?
+    if can_cache {
+        std.sys.Fs.write_atomic(DEV_DIGEST_PATH, std.bytes.of_str(digest_val))?
+    }
     .Ready(DEV_BIN_PATH.clone())
 }
 
@@ -40,8 +44,8 @@ priv fn run_binary(bin: str, args: Vec<str>) -> u8 needs { std.sys.Process } fai
 }
 
 // Execute an app subcommand using a workspace-digest-cached dev binary under .blood/rain-dev.
-// Rebuilds only when Blood version, package.lock, web.json, or any *.blood file changes.
-priv fn run_dev_app(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+// Rebuilds only when the full Blood compiler hash, package.lock, web.json, or any *.blood file changes.
+priv fn run_dev_app(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, CompilerEnv } fails { std.sys.IoError, std.Malformed } {
     match ensure_dev_binary()? {
         .Ready(path) => run_binary(path, args)?,
         .BuildFailed(code) => code,
@@ -53,7 +57,7 @@ priv fn run_dev_app(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process } 
     }
 }
 
-priv fn capture_dev_app(args: Vec<str>) -> AgentReport needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+priv fn capture_dev_app(args: Vec<str>) -> AgentReport needs { std.sys.Fs, std.sys.Process, CompilerEnv } fails { std.sys.IoError, std.Malformed } {
     let argv: Vec<str> = match ensure_dev_binary()? {
         .Ready(path) => {
             let v: Vec<str> = [path]

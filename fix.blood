@@ -11,7 +11,7 @@ priv struct FixAction {
 }
 
 priv fn collect_fixes(models: Vec<Model>, history: Vec<Model>) -> Vec<FixAction>
-    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed }
+    needs { std.sys.Fs, std.sys.Process, CompilerEnv } fails { std.sys.IoError, std.Malformed }
 {
     let fixes: Vec<FixAction> = []
     let has_spec = std.sys.Fs.exists("web.json")?
@@ -92,7 +92,7 @@ priv fn collect_fixes(models: Vec<Model>, history: Vec<Model>) -> Vec<FixAction>
 }
 
 priv fn fix_command(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed }
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, CompilerEnv } fails { std.sys.IoError, std.Malformed }
 {
     let apply = args.len() == 2 && args[1] == "--apply"
     let preview = args.len() == 1 || (args.len() == 2 && args[1] == "--preview")

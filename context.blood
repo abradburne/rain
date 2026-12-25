@@ -155,7 +155,7 @@ priv fn route_context(spec: str, shape: ClientShape, item: RouteItem, web: bool)
     context_reply("route",data,"rain routes")
 }
 
-priv fn public_context(spec: str, web: bool, args: Vec<str>, models: Vec<Model>, versions: u64) -> AgentReport {
+priv fn public_context(spec: str, web: bool, args: Vec<str>, models: Vec<Model>, versions: u64, comp_json: str = "") -> AgentReport {
     let .Some(bound) = bindings(spec,web,args.len() > 1) else { return bad_contract() }
     if args.len() == 1 {
         let mode = if web { "web" } else { "crud" }
@@ -164,7 +164,8 @@ priv fn public_context(spec: str, web: bool, args: Vec<str>, models: Vec<Model>,
         let names: Vec<str> = []
         for model in models { if names.len() == CONTEXT_PAGE { break }; names.push(model.name.clone()) }
         let truncated = models.len() > CONTEXT_PAGE
-        let data = "\"mode\":\"$mode\",\"version_count\":$versions,\"model_count\":${models.len()},\"models\":${std.json.encode(names)},\"models_truncated\":$truncated,\"operation_count\":${bound.count},\"edit\":${std.json.encode(edit)},\"lookups\":[\"rain context find TEXT\",\"rain context models\",\"rain context model NAME\",\"rain context routes\",\"rain context route OPERATION_ID\",\"rain context collection OPERATION_ID\",\"rain context views\"],\"checks\":[\"rain verify\",\"rain test --brief\"]"
+        let comp_field = if comp_json.is_empty() { "" } else { ",\"compiler\":$comp_json" }
+        let data = "\"mode\":\"$mode\",\"version_count\":$versions,\"model_count\":${models.len()},\"models\":${std.json.encode(names)},\"models_truncated\":$truncated,\"operation_count\":${bound.count}$comp_field,\"edit\":${std.json.encode(edit)},\"lookups\":[\"rain context find TEXT\",\"rain context models\",\"rain context model NAME\",\"rain context routes\",\"rain context route OPERATION_ID\",\"rain context collection OPERATION_ID\",\"rain context views\"],\"checks\":[\"rain verify\",\"rain test --brief\"]"
         return context_reply("overview",data,"rain inspect")
     }
     let items: Vec<str> = []
@@ -196,7 +197,7 @@ priv fn public_context(spec: str, web: bool, args: Vec<str>, models: Vec<Model>,
     agent_error("unknown_operation","Choose an exact, case-sensitive public operationId.","rain context routes")
 }
 
-priv fn context(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -> AgentReport needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+priv fn context(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -> AgentReport needs { std.sys.Fs, std.sys.Process, CompilerEnv } fails { std.sys.IoError, std.Malformed } {
     let contract = std.sys.Fs.exists("web.json")?
     let runtime = std.sys.Fs.exists("rain_web.blood")?
     let web = contract || runtime
@@ -247,7 +248,8 @@ priv fn context(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -> Agen
     }
     if contract != runtime { return agent_error("incomplete_web","The web runtime and web.json must both be present.","rain runtime --check") }
     let spec = if web { std.sys.Fs.read_text("web.json")? } else { openapi(render(models)) }
-    public_context(spec,web,args,models,history.len())
+    let comp_json = if args.len() == 1 { compiler_summary_json(compiler_info()) } else { "" }
+    public_context(spec,web,args,models,history.len(),comp_json)
 }
 
 priv fn valid_hex(s: str) -> bool {

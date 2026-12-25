@@ -25,12 +25,66 @@ test "detail flag surfaces bounded failure details while default brief stays red
     assert detailed.body.contains("expected 201 got 403")
 }
 
-test "affected test selection matches changed symbols case-insensitively" {
-    let all: Vec<str> = ["app.task creation", "app.user login", "app.comment_create_works"]
-    let selected = select_affected_tests(all, ["Comment", "tasks"])
-    assert selected == ["app.comment_create_works"]
-    let both = select_affected_tests(all, ["Task", "Comment"])
-    assert both == ["app.task creation", "app.comment_create_works"]
+test "derive_affected_defs maps changed symbols and falls back on deletions or incomplete evidence" {
+    let base = SemanticSnapshot {
+        rev:"aaaaaaaaaaaa", mode:"web", evidence_status:"complete",
+        models:[], routes:[], views:[], jobs:[],
+        symbol_hashes:[
+            SymbolHash { name:"app.helper_a", file:"web_app.blood", hash:"h1" },
+            SymbolHash { name:"app.helper_b", file:"web_app.blood", hash:"h2" },
+        ],
+        diagnostics:[],
+    }
+    let edited = base.clone()
+    edited.rev = "bbbbbbbbbbbb"
+    edited.symbol_hashes[0].hash = "h1_new"
+    let plan = derive_affected_defs(base,edited)
+    assert plan.fallback.is_empty() && plan.defs == ["app.helper_a"]
+
+    // Removed definition forces full-suite fallback.
+    let removed = base.clone()
+    removed.rev = "cccccccccccc"
+    removed.symbol_hashes = [SymbolHash { name:"app.helper_a", file:"web_app.blood", hash:"h1" }]
+    let rplan = derive_affected_defs(base,removed)
+    assert rplan.fallback == "removed_definition" && rplan.defs.is_empty()
+
+    // Incomplete compiler evidence forces full-suite fallback.
+    let inc = edited.clone()
+    inc.evidence_status = "incomplete"
+    let iplan = derive_affected_defs(base,inc)
+    assert iplan.fallback == "incomplete_semantic_mapping"
+}
+
+test "summarize_affected_tests handles listings, cached passes, and mixed pass+refusal batches" {
+    let listed = r#"{"listing":true,"ok":true,"choices":[{"name":"app.t1"}],"exclusions":[],"refusals":[],"listed":1,"picked":1,"executed":0,"cached":0,"passed":0,"failed":0,"skipped":0,"refused":0,"omitted":0,"exit_code":0}"#
+    let lrep = summarize_affected_tests(listed,0,["app.helper"],"aaaaaaaaaaaa",true,false)
+    assert lrep.status == 0 && lrep.body.contains("\"kind\":\"affected_list\"") && lrep.body.contains("\"scope\":\"affected\"")
+    assert lrep.body.contains("app.t1")
+
+    // Listing claiming executed > 0 must be rejected.
+    assert summarize_affected_tests(listed.replace("\"executed\":0","\"executed\":1"),0,["app.helper"],"",true,false).status != 0
+
+    // Cached pass counts as pass.
+    let cached = r#"{"listing":false,"ok":true,"choices":[{"name":"app.t1","cached":true}],"exclusions":[],"refusals":[],"listed":0,"picked":1,"executed":0,"cached":1,"passed":1,"failed":0,"skipped":0,"refused":0,"omitted":0,"exit_code":0}"#
+    let crep = summarize_affected_tests(cached,0,["app.helper"],"aaaaaaaaaaaa",false,false)
+    assert crep.status == 0 && crep.body.contains("\"passed\":1") && crep.body.contains("\"cached\":1")
+
+    // Mixed batch: 1 passing test + 1 uncovered refusal => ok:false, exit 2, both preserved.
+    let mixed = r#"{"listing":false,"ok":false,"choices":[{"name":"app.t1","cached":true}],"exclusions":[],"refusals":[{"name":"app.uncovered","why":"no reaching workspace test"}],"listed":0,"picked":1,"executed":0,"cached":1,"passed":1,"failed":0,"skipped":0,"refused":1,"omitted":0,"exit_code":2}"#
+    let mrep = summarize_affected_tests(mixed,2,["app.helper","app.uncovered"],"aaaaaaaaaaaa",false,false)
+    assert mrep.status == 2 && mrep.body.contains("\"ok\":false") && mrep.body.contains("\"passed\":1")
+    assert mrep.body.contains("\"refused\":1") && mrep.body.contains("app.uncovered")
+}
+
+test "latest_snapshot_rev returns most recently saved snapshot rather than highest hex name" {
+    provide { std.sys.MemFs } {
+        let s1 = SemanticSnapshot { rev:"ffffffffffff", mode:"crud", evidence_status:"crud_only", models:[], routes:[], views:[], jobs:[], symbol_hashes:[], diagnostics:[] }
+        let s2 = SemanticSnapshot { rev:"000000000001", mode:"crud", evidence_status:"crud_only", models:[], routes:[], views:[], jobs:[], symbol_hashes:[], diagnostics:[] }
+        let _ = save_snapshot(s1)?
+        assert latest_snapshot_rev()? == .Some("ffffffffffff")
+        let _ = save_snapshot(s2)?
+        assert latest_snapshot_rev()? == .Some("000000000001")
+    }
 }
 
 test "compact reports distinguish cached successes and contradictory or broken results" {
@@ -108,7 +162,7 @@ test "test listing pages names and rejects reports that executed code" {
 }
 
 test "listing tests validates syntax and never generates a missing lock" {
-    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, CachedCompiler } {
         std.sys.write_text(FILE,generate([]))?
         let invalid: Vec<Vec<str>> = [["test","--list","-k"],["test","--list","--json"],["test","--list","-k","--all"],["test","--list","0","extra"]]
         for bad in invalid {

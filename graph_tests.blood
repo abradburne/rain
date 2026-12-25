@@ -203,7 +203,7 @@ test "compiler failures, malformed JSON, and unresolved calls never silently pas
 }
 
 test "CRUD-only apps work with zero compiler overhead and incremental context diffs" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
         let h1: Vec<Model> = [Model { name:"Team", fields:["name:string"] }]
         let m1 = project(h1) ?? []
         std.sys.write_text(FILE,generate(h1))?

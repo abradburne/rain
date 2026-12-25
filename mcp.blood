@@ -26,8 +26,8 @@ priv fn restore_backups(backups: Vec<FileBackup>) needs { std.sys.Fs } fails { s
     }
 }
 
-priv fn try_intent_report(ops_json: str, run_test: bool, models: Vec<Model>, history: Vec<Model>) -> AgentReport
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed }
+priv fn try_intent_report(ops_json: str, run_test: bool, models: Vec<Model>, history: Vec<Model>, include_detail: bool = false) -> AgentReport
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, CompilerEnv } fails { std.sys.IoError, std.Malformed }
 {
     let .Some(ops) = parse_intents(ops_json) else {
         return agent_error("invalid_intent","Expected a JSON intent object or non-empty array of up to 32 intent objects","rain help intent")
@@ -117,6 +117,8 @@ priv fn try_intent_report(ops_json: str, run_test: bool, models: Vec<Model>, his
         }
     }
 
+    let did_check = false
+    let did_test = false
     if !std.sys.Fs.exists("package.lock")? && std.sys.Fs.exists("package.blood")? {
         if run_blood(["pkg","lock"])? != 0 {
             restore_backups(backups)?
@@ -124,38 +126,46 @@ priv fn try_intent_report(ops_json: str, run_test: bool, models: Vec<Model>, his
         }
     }
     if std.sys.Fs.exists("package.lock")? {
-        let chk = verify_types(true)
+        let chk = verify_types(include_detail)
         if chk.status != 0 {
             restore_backups(backups)?
             return AgentReport { status:1, body:"{\"schema_version\":1,\"ok\":false,\"kind\":\"try\",\"rolled_back\":true,\"failed\":\"check\",\"report\":${chk.body}}" }
         }
+        did_check = true
         if run_test {
-            let tst = brief_tests(["blood","--json","test"],true)
+            let tst = brief_tests(["blood","--json","test"],include_detail)
             if tst.status != 0 {
                 restore_backups(backups)?
                 return AgentReport { status:1, body:"{\"schema_version\":1,\"ok\":false,\"kind\":\"try\",\"rolled_back\":true,\"failed\":\"test\",\"report\":${tst.body}}" }
             }
+            did_test = true
         }
+    } else if run_test {
+        restore_backups(backups)?
+        return AgentReport { status:1, body:r#"{"schema_version":1,"ok":false,"kind":"try","rolled_back":true,"failed":"missing_lock","error":"Cannot run tests without package.lock; rolled back all changes","next":"blood pkg lock"}"# }
     }
 
     let next = if !slice_files.is_empty() { "Edit ${std.text.join(slice_files,", ")} and run rain probe" } else { "rain verify" }
     AgentReport {
         status:0,
-        body:"{\"schema_version\":1,\"ok\":true,\"kind\":\"try\",\"rolled_back\":false,\"checked\":${std.sys.Fs.exists("package.lock")?},\"tested\":$run_test,\"slices\":${std.json.encode(slice_files)},\"next\":${std.json.encode(next)}}",
+        body:"{\"schema_version\":1,\"ok\":true,\"kind\":\"try\",\"rolled_back\":false,\"checked\":$did_check,\"tested\":$did_test,\"slices\":${std.json.encode(slice_files)},\"next\":${std.json.encode(next)}}",
     }
 }
 
 priv fn try_command(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed }
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, CompilerEnv } fails { std.sys.IoError, std.Malformed }
 {
-    if args.len() < 2 || args.len() > 3 {
-        return reject("Expected rain try '<JSON>' [--test]","try_usage","rain help try")?
+    if args.len() < 2 || args.len() > 4 {
+        return reject("Expected rain try '<JSON>' [--test] [--detail]","try_usage","rain help try")?
     }
-    let run_test = args.len() == 3 && args[2] == "--test"
-    if args.len() == 3 && !run_test {
-        return reject("Expected rain try '<JSON>' [--test]","try_usage","rain help try")?
+    let run_test = false
+    let detail = false
+    for i in 2..args.len() {
+        if args[i] == "--test" && !run_test { run_test = true }
+        else if args[i] == "--detail" && !detail { detail = true }
+        else { return reject("Expected rain try '<JSON>' [--test] [--detail]","try_usage","rain help try")? }
     }
-    write_agent(try_intent_report(args[1],run_test,models,history)?)?
+    write_agent(try_intent_report(args[1],run_test,models,history,detail)?)?
 }
 
 priv const MCP_TOOLS_JSON: str = r####"[
@@ -164,8 +174,8 @@ priv const MCP_TOOLS_JSON: str = r####"[
   {"name":"rain_try","description":"Speculatively apply a compact JSON intent (add_model, add_fields, add_index, add_unique, add_route, add_slice), regenerate views/client, run blood check (and optional tests), and auto-rollback on any failure.","inputSchema":{"type":"object","properties":{"ops_json":{"type":"string"},"test":{"type":"boolean"}},"required":["ops_json"]}},
   {"name":"rain_probe","description":"Execute any web route in isolated in-memory SQLite with SQL counts, trace stages, jobs, live topics and optional security/idempotency matrix.","inputSchema":{"type":"object","properties":{"method":{"type":"string"},"path":{"type":"string"},"as_role":{"type":"string"},"body":{"type":"string"},"keyed":{"type":"boolean"},"matrix":{"type":"string"},"assert_status":{"type":"integer"},"assert_sql_max":{"type":"integer"},"save_test":{"type":"string"}},"required":["method","path"]}},
   {"name":"rain_audit","description":"Sweep all mounted custom routes in isolated memory for anonymous, suspended, outsider access and SQL statement budgets.","inputSchema":{"type":"object","properties":{"max_sql":{"type":"integer"}}}},
-  {"name":"rain_test","description":"Run tests with compact single-turn diagnostics (brief) or list test names.","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["brief","list"]},"filter":{"type":"string"},"detail":{"type":"boolean"}}}},
-  {"name":"rain_check","description":"Run fast Blood type checking with bounded inline failure diagnostics.","inputSchema":{"type":"object","properties":{"detail":{"type":"boolean"}}}}
+  {"name":"rain_test","description":"Run tests with compact diagnostics (brief), list test names (list), or run/preview compiler-native affected tests (affected, affected_list).","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["brief","list","affected","affected_list"]},"filter":{"type":"string"},"rev":{"type":"string"},"defs":{"type":"array","items":{"type":"string"}},"detail":{"type":"boolean"}}}},
+  {"name":"rain_check","description":"Run fast Blood type checking with structured source-ordered faults (redacted by default; set detail:true for bounded fix hints and notes).","inputSchema":{"type":"object","properties":{"detail":{"type":"boolean"}}}}
 ]"####
 
 priv fn json_id_raw(root: std.json.DocNode) -> Option<str> {
@@ -200,7 +210,7 @@ priv fn load_app_state() -> Option<(Vec<Model>, Vec<Model>)> needs { std.sys.Fs 
 }
 
 priv fn mcp_call_tool(name: str, args_node: std.json.DocNode) -> AgentReport
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed }
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, CompilerEnv } fails { std.sys.IoError, std.Malformed }
 {
     let .Some((models, history)) = load_app_state()? else {
         return agent_error("not_in_app","Run rain mcp from a Rain app root.","rain help")
@@ -233,7 +243,8 @@ priv fn mcp_call_tool(name: str, args_node: std.json.DocNode) -> AgentReport
     if name == "rain_try" {
         let ops_json = property(args_node,"ops_json")
         let run_test = args_node.get("test") is .Some(t) && (t.as_bool() ?? false)
-        return try_intent_report(ops_json,run_test,models,history)?
+        let detail = args_node.get("detail") is .Some(d) && (d.as_bool() ?? false)
+        return try_intent_report(ops_json,run_test,models,history,detail)?
     }
     if name == "rain_probe" {
         if !std.sys.Fs.exists("package.lock")? && std.sys.Fs.exists("package.blood")? && run_blood(["pkg","lock"])? != 0 {
@@ -266,6 +277,18 @@ priv fn mcp_call_tool(name: str, args_node: std.json.DocNode) -> AgentReport
         let mode = property(args_node,"mode")
         let filter = property(args_node,"filter")
         let detail = args_node.get("detail") is .Some(d) && (d.as_bool() ?? false)
+        if mode == "affected" || mode == "affected_list" {
+            let rev = property(args_node,"rev")
+            let defs: Vec<str> = []
+            if args_node.get("defs") is .Some(dlist) && dlist.is_array() {
+                for i in 0..dlist.len() {
+                    if dlist.at(i) is .Some(item) && item.as_str() is .Some(s) && is_blood_def_arg(s) {
+                        push_def_unique(mut defs, s)
+                    }
+                }
+            }
+            return affected_tests_report(rev,defs,mode == "affected_list",detail,models,history)?
+        }
         if mode == "list" {
             let argv: Vec<str> = ["blood","--json","test","--list"]
             let norm: Vec<str> = ["test","--list"]
@@ -281,14 +304,14 @@ priv fn mcp_call_tool(name: str, args_node: std.json.DocNode) -> AgentReport
         return brief_tests(argv,detail)
     }
     if name == "rain_check" {
-        let detail = args_node.get("detail") is .Some(d) && (d.as_bool() ?? true)
+        let detail = args_node.get("detail") is .Some(d) && (d.as_bool() ?? false)
         return verify_types(detail)
     }
     agent_error("unknown_tool","Unknown MCP tool '$name'","tools/list")
 }
 
 priv fn mcp_handle_line(line: str) -> Option<str>
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed }
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, CompilerEnv } fails { std.sys.IoError, std.Malformed }
 {
     let trimmed = line.trim()
     if trimmed.is_empty() { return .None }
@@ -300,7 +323,8 @@ priv fn mcp_handle_line(line: str) -> Option<str>
         return .None
     }
     if method == "initialize" {
-        return .Some(mcp_ok(id_raw, r#"{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"rain","version":"0.0.1"}}"#))
+        let comp = compiler_summary_json(compiler_info())
+        return .Some(mcp_ok(id_raw, "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"rain\",\"version\":\"0.0.1\",\"compiler\":$comp}}"))
     }
     if method == "ping" {
         return .Some(mcp_ok(id_raw, "{}"))
@@ -319,7 +343,7 @@ priv fn mcp_handle_line(line: str) -> Option<str>
     .Some(mcp_err(id_raw,-32601,"Method not found: $method"))
 }
 
-priv fn mcp_serve() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+priv fn mcp_serve() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, CompilerEnv } fails { std.sys.IoError, std.Malformed } {
     let buf = std.bytes.Bytes.new()
     let pending = ""
     loop {

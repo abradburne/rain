@@ -22,8 +22,9 @@ priv fn verification_steps(paths: Vec<str>, web: bool, deployed: bool, client: b
     if web && (full || contract) { checks.push("views+client") }
     if !web && (contract || (full && client)) { checks.push("client") }
     if web && (deployment || (full && deployed)) { checks.push("deploy") }
+    if code || full { checks.push("check") }
     if web && (full || contract) { checks.push("graph") }
-    if code || full { checks.push("check"); checks.push("test") }
+    if code || full { checks.push("test") }
     checks
 }
 
@@ -64,7 +65,7 @@ priv fn auto_fix_local(history: Vec<Model>, models: Vec<Model>, web: bool) -> Op
 }
 
 priv fn verify_app(args: Vec<str>, history: Vec<Model>, models: Vec<Model>) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed }
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, CompilerEnv } fails { std.sys.IoError, std.Malformed }
 {
     let dry = false
     let auto_fix = false
@@ -129,17 +130,57 @@ priv fn verify_app(args: Vec<str>, history: Vec<Model>, models: Vec<Model>) -> u
 }
 
 test "verification narrows only known paths and deduplicates checks" {
-    assert verification_steps([],true,true,true) == ["runtime","views+client","deploy","graph","check","test"]
+    assert verification_steps([],true,true,true) == ["runtime","views+client","deploy","check","graph","test"]
     assert verification_steps(["deploy/app.env.example"],true,true,true) == ["runtime","deploy"]
     assert verification_steps(["rain_client.ts"],false,false,true) == ["runtime","client"]
-    assert verification_steps(["views/chat.rain","views/post.rain"],true,true,true) == ["runtime","views+client","graph","check","test"]
+    assert verification_steps(["views/chat.rain","views/post.rain"],true,true,true) == ["runtime","views+client","check","graph","test"]
     assert verification_steps(["deploy/../main.blood"],true,true,true) == verification_steps([],true,true,true)
     assert verification_steps(["rain_client.ts","web.json"],true,true,true) == verification_steps([],true,true,true)
 }
 
-// Verification should not print source excerpts from the compiler or the test runner
-// unless --detail is explicitly passed for local single-turn debugging.
-priv fn verify_types(include_detail: bool = false) -> AgentReport needs { std.sys.Process } {
+priv const MAX_FAULTS: u64 = 8
+
+@derive(std.Json)
+priv struct FaultSpan {
+    file: str = "",
+    line: u64 = 0,
+    col: u64 = 0,
+    byte_lo: u64 = 0,
+    byte_hi: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct FaultDiag {
+    code: str = "",
+    file: str = "",
+    line: u64 = 0,
+    col: u64 = 0,
+    types: Vec<str> = [],
+    fix: str = "",
+    args: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct StructuredFault {
+    code: str = "",
+    stage: str = "",
+    item: str = "",
+    span: Option<FaultSpan> = .None,
+    blocked_callers: u64 = 0,
+    diags: Vec<FaultDiag> = [],
+    notes: Vec<str> = [],
+}
+
+// Structured compiler check using capabilities.check_faults == 1.
+// Default output allowlists structural fields and type names; --detail adds bounded fix hints, args and notes.
+priv fn verify_types(include_detail: bool = false) -> AgentReport needs { std.sys.Process, CompilerEnv } {
+    let info = compiler_info()
+    if !info.available {
+        return agent_error(info.error_code,info.error_message,"blood --json --version")
+    }
+    if !has_check_faults(info) {
+        return agent_error("compiler_capability_missing","Blood compiler does not advertise capabilities.check_faults == 1. Upgrade Blood to a compatible build.","blood check")
+    }
     let command = std.sys.argv_command(["blood","--json","check"])
     command.stdout = .Capture
     command.stderr = .Capture
@@ -154,34 +195,149 @@ priv fn bounded_detail(raw: str, max_bytes: u64 = 512) -> str {
     "${trimmed[..trimmed.floor_char_boundary(max_bytes - 3)]}..."
 }
 
-priv fn type_result(output: str, status: u8, include_detail: bool = false) -> AgentReport {
-    let diagnostic = ""
-    let location = ""
-    let detail = ""
-    if (try std.json.Doc.parse(output)) is .Ok(doc) {
-        if status == 0 && property(doc.root(),"stage") == "check" && doc.root().get("ok") is .Some(ok) && (ok.as_bool() ?? false) {
-            return AgentReport { status:0,body:"" }
-        }
-        if doc.root().get("diagnostics") is .Some(items) && items.at(0) is .Some(first) && first.as_str() is .Some(message) {
-            diagnostic = diagnostic_code(message)
-            location = test_location(message)
-            if include_detail { detail = bounded_detail(message, 512) }
-        }
-    }
-    if status == 0 { return agent_error("check_report_invalid","No consistent Blood check result. Run Blood directly.","blood check") }
-    let extra = if include_detail && !detail.is_empty() { ",\"detail\":${std.json.encode(detail)}" } else { "" }
-    AgentReport { status:1,body:"{\"schema_version\":1,\"ok\":false,\"code\":\"check_failed\",\"failed\":\"check\",\"diagnostic\":${std.json.encode(diagnostic)},\"location\":${std.json.encode(location)}$extra,\"next\":\"blood check\"}" }
+priv fn parse_fault_span(node: std.json.DocNode) -> Option<FaultSpan> {
+    let file = property(node,"file")
+    let line = if node.get("line") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+    let col = if node.get("col") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+    let byte_lo = if node.get("byte_lo") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+    let byte_hi = if node.get("byte_hi") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+    if file.is_empty() && line == 0 && col == 0 && byte_lo == 0 && byte_hi == 0 { return .None }
+    .Some(FaultSpan { file, line, col, byte_lo, byte_hi })
 }
 
-test "check output requires a successful verdict and process status" {
-    let sample = r#"{"stage":"check","ok":true,"diagnostics":[]}"#
-    let failure = r#"{"stage":"check","ok":false,"diagnostics":["[check] rejected type_mismatch: secret at app/file.blood:33:4\nsecret source"]}"#
+priv fn parse_structured_fault(node: std.json.DocNode, include_detail: bool) -> StructuredFault {
+    let span: Option<FaultSpan> = if node.get("span") is .Some(s) { parse_fault_span(s) } else { .None }
+    let blocked = if node.get("blocked_callers") is .Some(b) { b.as_u64() ?? 0 } else { 0 }
+    let diags: Vec<FaultDiag> = []
+    if node.get("why") is .Some(why) && why.get("diags") is .Some(dlist) && dlist.is_array() {
+        for j in 0..dlist.len() {
+            if diags.len() == 4 { break }
+            let .Some(d) = dlist.at(j) else { continue }
+            let dcode = property(d,"code")
+            let dfile = ""
+            let dline = 0u64
+            let dcol = 0u64
+            if d.get("site") is .Some(site) {
+                dfile = property(site,"file")
+                if site.get("line") is .Some(v) { dline = v.as_u64() ?? 0 }
+                if site.get("col") is .Some(v) { dcol = v.as_u64() ?? 0 }
+            }
+            let types: Vec<str> = []
+            let args: Vec<str> = []
+            if d.get("args") is .Some(alist) && alist.is_array() {
+                for k in 0..alist.len() {
+                    let .Some(arg) = alist.at(k) else { continue }
+                    let kind = property(arg,"kind")
+                    let text = property(arg,"text")
+                    if kind == "ty" && !text.is_empty() && types.len() < 4 {
+                        types.push(bounded_detail(text, 128))
+                    }
+                    if include_detail && !text.is_empty() && args.len() < 4 {
+                        let label = if kind.is_empty() { bounded_detail(text, 160) } else { "$kind:${bounded_detail(text, 140)}" }
+                        args.push(move label)
+                    }
+                }
+            }
+            let fix = if include_detail {
+                let raw_fix = property(d,"fix")
+                if raw_fix.is_empty() { "" } else { bounded_detail(raw_fix, 200) }
+            } else { "" }
+            diags.push(FaultDiag { code:dcode, file:dfile, line:dline, col:dcol, types, fix, args })
+        }
+    }
+    let notes: Vec<str> = []
+    if include_detail && node.get("notes") is .Some(nlist) && nlist.is_array() {
+        for j in 0..nlist.len() {
+            if notes.len() == 3 { break }
+            if nlist.at(j) is .Some(n) && n.as_str() is .Some(s) && !s.is_empty() {
+                notes.push(bounded_detail(s, 160))
+            }
+        }
+    }
+    StructuredFault {
+        code:property(node,"code"),
+        stage:property(node,"stage"),
+        item:property(node,"item"),
+        span,
+        blocked_callers:blocked,
+        diags,
+        notes,
+    }
+}
+
+priv fn fault_location(f: StructuredFault) -> str {
+    if f.span is .Some(s) && !s.file.is_empty() {
+        if s.line > 0 { return "${s.file}:${s.line}" }
+        return s.file.clone()
+    }
+    ""
+}
+
+priv fn type_result(output: str, status: u8, include_detail: bool = false) -> AgentReport {
+    let doc = std.json.Doc.parse(output) ?? return agent_error("check_report_invalid","Malformed JSON from blood --json check. Run blood check directly.","blood check")
+    let root = doc.root()
+    let stage = property(root,"stage")
+    // Handle setup/invocation errors (error + message without stage).
+    if stage.is_empty() {
+        let err_code = property(root,"error")
+        if status != 0 && !err_code.is_empty() {
+            let msg = if include_detail { bounded_detail(property(root,"message"), 256) } else { "Compiler setup or invocation error: $err_code" }
+            return AgentReport { status:1, body:"{\"schema_version\":1,\"ok\":false,\"code\":\"check_setup_failed\",\"failed\":\"check\",\"error_code\":${std.json.encode(err_code)},\"error\":${std.json.encode(msg)},\"next\":\"blood check\"}" }
+        }
+        return agent_error("check_report_invalid","No consistent Blood check result. Run Blood directly.","blood check")
+    }
+    let schema_ok = root.get("schema_version") is .Some(sv) && sv.as_u64() == .Some(1)
+    let ok_flag = root.get("ok") is .Some(ok) && (ok.as_bool() ?? false)
+    let .Some(fault_nodes) = root.get("faults") else {
+        return agent_error("check_report_invalid","Blood check report is missing structured faults array. Upgrade Blood or run blood check directly.","blood check")
+    }
+    if !schema_ok || !fault_nodes.is_array() {
+        return agent_error("check_report_invalid","No consistent Blood check result. Run Blood directly.","blood check")
+    }
+    if status == 0 {
+        if stage == "check" && ok_flag && fault_nodes.len() == 0 {
+            return AgentReport { status:0, body:"" }
+        }
+        return agent_error("check_report_invalid","No consistent Blood check result. Run Blood directly.","blood check")
+    }
+    let total = fault_nodes.len()
+    let faults: Vec<StructuredFault> = []
+    for i in 0..total {
+        if faults.len() == MAX_FAULTS { break }
+        if fault_nodes.at(i) is .Some(node) {
+            faults.push(parse_structured_fault(node, include_detail))
+        }
+    }
+    let omitted = if total > faults.len() { total - faults.len() } else { 0 }
+    let diagnostic = if !faults.is_empty() { faults[0].code.clone() } else { "" }
+    let location = if !faults.is_empty() { fault_location(faults[0]) } else { "" }
+    AgentReport {
+        status:1,
+        body:"{\"schema_version\":1,\"ok\":false,\"code\":\"check_failed\",\"failed\":\"check\",\"stage\":${std.json.encode(stage)},\"diagnostic\":${std.json.encode(diagnostic)},\"location\":${std.json.encode(location)},\"fault_count\":$total,\"omitted\":$omitted,\"faults\":${std.json.encode(faults)},\"next\":\"blood check\"}",
+    }
+}
+
+test "check output parses structured faults, redacts detail by default, and rejects invalid reports" {
+    let sample = r#"{"schema_version":1,"stage":"check","ok":true,"faults":[]}"#
+    let failure = r#"{"schema_version":1,"stage":"check","ok":false,"faults":[{"stage":"check","item":"app.demo","code":"type_mismatch","span":{"file":"file.blood","line":33,"col":4,"byte_lo":100,"byte_hi":112,"snippet":"secret source"},"why":{"kind":"rejected","diags":[{"code":"type_mismatch","site":{"file":"file.blood","line":33,"col":4,"text":"secret token"},"fix":"convert to i64","args":[{"kind":"ty","text":"i64"},{"kind":"ty","text":"str"},{"kind":"word","text":"secret value"}]}]},"notes":["secret note"],"blocked_callers":2}]}"#
     assert type_result(sample,0).status == 0 && type_result(sample,1).status == 1
     assert type_result(failure,0).body.contains("check_report_invalid")
     assert type_result("",0).status == 1
-    let failed = type_result(failure,1)
-    assert failed.status == 1 && failed.body.contains("type_mismatch") && failed.body.contains("file.blood:33")
-    assert !failed.body.contains("secret") && !failed.body.contains("app/")
+    assert type_result("not json",1).body.contains("check_report_invalid")
+
+    // Setup error without stage.
+    let setup = r#"{"error":"missing_manifest","message":"package.blood not found"}"#
+    let setup_res = type_result(setup,2)
+    assert setup_res.status == 1 && setup_res.body.contains("check_setup_failed") && setup_res.body.contains("missing_manifest")
+
+    // Default (redacted) preserves structured fields & types, omits snippet, fix, notes, word args.
+    let failed = type_result(failure,1,false)
+    assert failed.status == 1 && failed.body.contains("\"code\":\"type_mismatch\"") && failed.body.contains("\"location\":\"file.blood:33\"")
+    assert failed.body.contains("\"blocked_callers\":2") && failed.body.contains("\"i64\"") && failed.body.contains("\"str\"")
+    assert !failed.body.contains("secret") && !failed.body.contains("convert to i64")
+
+    // Opt-in detail adds bounded fix, args, and notes while still omitting raw source snippet.
     let detailed = type_result(failure,1,true)
-    assert detailed.status == 1 && detailed.body.contains("\"detail\":") && detailed.body.contains("type_mismatch")
+    assert detailed.status == 1 && detailed.body.contains("convert to i64") && detailed.body.contains("secret note")
+    assert !detailed.body.contains("secret source")
 }

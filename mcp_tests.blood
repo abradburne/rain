@@ -1,10 +1,15 @@
 namespace rain
 
 test "mcp handles initialize, notifications, ping, tools/list and parse errors" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+    let stub = CompilerInfo {
+        available:true, version:"0.0.22", compiler:"hash1234",
+        capabilities:CompilerCaps { show_callees:1, check_faults:1, test_affected:1 },
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, FixedCompiler(stub) } {
         let init = mcp_handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)? ?? ""
         assert init.contains("\"protocolVersion\":\"2024-11-05\"")
         assert init.contains("\"name\":\"rain\"")
+        assert init.contains("\"check_faults\":1")
         assert mcp_handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)?.is_none()
         let pong = mcp_handle_line(r#"{"jsonrpc":"2.0","id":"p1","method":"ping"}"#)? ?? ""
         assert pong == r#"{"jsonrpc":"2.0","id":"p1","result":{}}"#
@@ -17,8 +22,12 @@ test "mcp handles initialize, notifications, ping, tools/list and parse errors" 
     }
 }
 
-test "mcp tools/call dispatches rain_context and rain_try with rollback on failure" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+test "mcp tools/call dispatches rain_context, rain_try rollback, missing lock test refusal, and capability gating" {
+    let stub = CompilerInfo {
+        available:true, version:"0.0.22", compiler:"hash1234",
+        capabilities:CompilerCaps { show_callees:1, check_faults:0, test_affected:0 },
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, FixedCompiler(stub) } {
         std.sys.write_text(FILE,generate([]))?
         std.sys.write_text("web.json",WEB_SPEC)?
         std.sys.write_text("rain_web.blood",WEB_RUNTIME_TEXT)?
@@ -29,7 +38,17 @@ test "mcp tools/call dispatches rain_context and rain_try with rollback on failu
 
         let ctx_res = mcp_handle_line(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"rain_context","arguments":{"action":"overview"}}}"#)? ?? ""
         assert ctx_res.contains("\"isError\":false")
-        assert ctx_res.contains("overview")
+        assert ctx_res.contains("overview") && ctx_res.contains("show_callees")
+
+        // Missing check_faults capability must be reported honestly.
+        let chk_res = mcp_handle_line(r#"{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"rain_check","arguments":{}}}"#)? ?? ""
+        assert chk_res.contains("\"isError\":true") && chk_res.contains("compiler_capability_missing")
+
+        // rain_try with test:true and no package.lock must roll back and never claim tested:true.
+        let lock_req = r#"{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"rain_try","arguments":{"test":true,"ops_json":"[{\"op\":\"add_model\",\"name\":\"Ghost\",\"fields\":[\"title:string\"]}]"}}}"#
+        let lock_res = mcp_handle_line(lock_req)? ?? ""
+        assert lock_res.contains("\"isError\":true") && lock_res.contains("missing_lock") && !lock_res.contains("\"tested\":true")
+        assert std.sys.Fs.read_text(FILE)? == generate([])
 
         // Speculative try with valid slice succeeds and writes slice file.
         let try_req = r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"rain_try","arguments":{"ops_json":"[{\"op\":\"add_model\",\"name\":\"Note\",\"fields\":[\"body:string\"]},{\"op\":\"add_slice\",\"method\":\"get\",\"path\":\"/notes\",\"id\":\"listNotes\",\"res_model\":\"Note\",\"collection\":true,\"policy\":\"authenticated\"}]"}}}"#

@@ -1,7 +1,7 @@
 namespace rain
 
 test "compact CRUD inventory, exact lookup and relationship projections" {
-    provide { std.sys.MemFs, std.sys.SystemProcess } {
+    provide { std.sys.MemFs, std.sys.SystemProcess, CachedCompiler } {
         let history: Vec<Model> = [
             Model { name:"Author", fields:["name:string"] },
             Model { name:"Post", fields:["author_id:Author","title:string"] },
@@ -25,7 +25,7 @@ test "compact CRUD inventory, exact lookup and relationship projections" {
 }
 
 test "web inventory is contract only, even when the model inventory disagrees" {
-    provide { std.sys.MemFs, std.sys.SystemProcess } {
+    provide { std.sys.MemFs, std.sys.SystemProcess, CachedCompiler } {
         let models: Vec<Model> = [Model { name:"Private",fields:["secret:string"] }]
         let spec = r#"{"security":[{"session":[]}],"paths":{"/about":{"get":{"operationId":"about","responses":{"200":{"description":"secret example"}}}},"/login":{"post":{"security":[],"operationId":"login","responses":{"204":{}}}}}}"#
         std.sys.write_text("web.json",spec)?
@@ -61,7 +61,7 @@ test "context bounds oversized responses and validates page offsets" {
 }
 
 test "focused command help and compact errors work outside an app" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
         assert cli(["help","test"])? == 0
         let help = std.sys.Stdio.Capture.stdout_text()?
         assert help.contains("--brief") && !help.contains("migrate")
@@ -77,7 +77,7 @@ test "focused command help and compact errors work outside an app" {
 }
 
 test "find searches models, method, public path and ID while preserving case for the selector" {
-    provide { std.sys.MemFs, std.sys.SystemProcess } {
+    provide { std.sys.MemFs, std.sys.SystemProcess, CachedCompiler } {
         let models: Vec<Model> = [Model { name:"Post",fields:["title:string"] }]
         let spec = r#"{"paths":{"/send":{"post":{"operationId":"createPost","responses":{"201":{}}}}}}"#
         std.sys.write_text("web.json",spec)?
@@ -113,7 +113,7 @@ test "long projections split at the byte budget without a partial item" {
 }
 
 test "generate dry run summarizes CRUD deltas and never exposes internal web endpoints" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
         let original = generate([])
         std.sys.write_text(FILE,original)?
         let preview: Vec<str> = ["generate","model","Book","title:string","--dry-run","--brief"]
@@ -138,7 +138,7 @@ test "generate dry run summarizes CRUD deltas and never exposes internal web end
 }
 
 test "scoped verification fails on generated drift with a small recovery command" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
         std.sys.write_text(FILE,generate([]))?
         std.sys.write_text("rain_jobs.blood","modified")?
         assert cli(["verify","--plan","rain_client.ts"])? == 0
@@ -154,7 +154,7 @@ test "scoped verification fails on generated drift with a small recovery command
 }
 
 test "unique indexes leave the CRUD OpenAPI contract unchanged" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
         let models: Vec<Model> = [Model { name:"Book",fields:["title:string"] }]
         let source = generate(models)
         std.sys.write_text(FILE,source)?
@@ -166,7 +166,7 @@ test "unique indexes leave the CRUD OpenAPI contract unchanged" {
 }
 
 test "a regular index preview leaves the contract and migration history alone" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
         let models: Vec<Model> = [Model { name:"Book",fields:["title:string"] }]
         let source = generate(models)
         std.sys.write_text(FILE,source)?
