@@ -3,46 +3,58 @@ namespace rain
 priv fn debug_main(source: str) -> str {
     source.replace("    if dev { migrate()", "    if !args.is_empty() && debug_command(args[0]) { return debug_run(args,production)? }\n    if dev { migrate()")
         .replace("args[0] != \"jobs\" &&","!debug_command(args[0]) && args[0] != \"jobs\" &&")
-        .replace("        let code: u8 = try {",r###"        if !args.is_empty() && args[0] == "replay" {
-            if args.len() < 2 { return debug_error("Expected replay REQUEST_ID [--as anonymous|outsider] [--duplicate] [--test [NAME_tests.blood]]","replay_usage","rain help replay") }
+        .replace("        if url.is_none() && !dev && !args.is_empty() && args[0] != \"migrate\"","        if url.is_none() && !dev && !args.is_empty() && args[0] != \"migrate\" && args[0] != \"probe\" && args[0] != \"audit\" && args[0] != \"replay\"")
+        .replace("        let code: u8 = try {",r###"        if !args.is_empty() && (args[0] == "replay" || args[0] == "probe" || args[0] == "audit") {
+            let replay_row: Option<Event> = .None
             let emit_test = false
             let output = ""
             let as_role = ""
             let duplicate = false
-            let i = 2u64
-            while i < args.len() {
-                if args[i] == "--test" {
-                    if emit_test { return debug_error("Duplicate --test flag","replay_usage","rain help replay") }
-                    emit_test = true
-                    i += 1
-                    if i < args.len() && !args[i].starts_with("--") {
-                        output = args[i].clone()
+            if args[0] == "replay" {
+                if args.len() < 2 { return debug_error("Expected replay REQUEST_ID [--as anonymous|outsider] [--duplicate] [--test [NAME_tests.blood]]","replay_usage","rain help replay") }
+                let i = 2u64
+                while i < args.len() {
+                    if args[i] == "--test" {
+                        if emit_test { return debug_error("Duplicate --test flag","replay_usage","rain help replay") }
+                        emit_test = true
                         i += 1
+                        if i < args.len() && !args[i].starts_with("--") {
+                            output = args[i].clone()
+                            i += 1
+                        }
+                    } else if args[i] == "--as" {
+                        if !as_role.is_empty() || i + 1 >= args.len() { return debug_error("Expected --as anonymous or --as outsider","replay_usage","rain help replay") }
+                        as_role = args[i+1].clone()
+                        if as_role != "anonymous" && as_role != "outsider" { return debug_error("Expected --as anonymous or --as outsider","replay_usage","rain help replay") }
+                        i += 2
+                    } else if args[i] == "--duplicate" {
+                        if duplicate { return debug_error("Duplicate --duplicate flag","replay_usage","rain help replay") }
+                        duplicate = true
+                        i += 1
+                    } else {
+                        return debug_error("Expected replay REQUEST_ID [--as anonymous|outsider] [--duplicate] [--test [NAME_tests.blood]]","replay_usage","rain help replay")
                     }
-                } else if args[i] == "--as" {
-                    if !as_role.is_empty() || i + 1 >= args.len() { return debug_error("Expected --as anonymous or --as outsider","replay_usage","rain help replay") }
-                    as_role = args[i+1].clone()
-                    if as_role != "anonymous" && as_role != "outsider" { return debug_error("Expected --as anonymous or --as outsider","replay_usage","rain help replay") }
-                    i += 2
-                } else if args[i] == "--duplicate" {
-                    if duplicate { return debug_error("Duplicate --duplicate flag","replay_usage","rain help replay") }
-                    duplicate = true
-                    i += 1
-                } else {
-                    return debug_error("Expected replay REQUEST_ID [--as anonymous|outsider] [--duplicate] [--test [NAME_tests.blood]]","replay_usage","rain help replay")
                 }
+                let source = try {
+                    if url is .Some(value) {
+                        let pool = sql.pg.Pool.open_url(value)?
+                        defer pool.close()
+                        provide { sql.pg.Pooled(pool) } { find_trace(args[1])? }
+                    } else {
+                        provide { sql.sqlite.Open(path, .{}) } { find_trace(args[1])? }
+                    }
+                } catch { _err => { std.sys.Stdio.eprintln("rain.replay journal read failed"); return debug_error("Could not read request journal. Run rain doctor") } }
+                if source.is_none() { return debug_error("Request not retained. Check rain watch --once") }
+                replay_row = move source
             }
-            let source = try {
-                if url is .Some(value) {
-                    let pool = sql.pg.Pool.open_url(value)?
-                    defer pool.close()
-                    provide { sql.pg.Pooled(pool) } { find_trace(args[1])? }
-                } else {
-                    provide { sql.sqlite.Open(path, .{}) } { find_trace(args[1])? }
+            return try {
+                provide { WebTests } {
+                    if args[0] == "probe" { probe_cli(args) }
+                    else if args[0] == "audit" { audit_cli(args) }
+                    else if replay_row is .Some(row) { replay_result(row,as_role,duplicate,emit_test,output) }
+                    else { debug_error("Request not retained. Check rain watch --once") }
                 }
-            } catch { _err => { std.sys.Stdio.eprintln("rain.replay journal read failed"); return debug_error("Could not read request journal. Run rain doctor") } }
-            let .Some(row) = source else { return debug_error("Request not retained. Check rain watch --once") }
-            return try { provide { WebTests } { replay_result(row,as_role,duplicate,emit_test,output) } } catch { _err => { std.sys.Stdio.eprintln("rain.replay test adapter failed"); debug_error("Could not start isolated replay") } }
+            } catch { _err => { std.sys.Stdio.eprintln("rain.debug test adapter failed"); debug_error("Could not start isolated test adapter") } }
         }
         let code: u8 = try {"###)
 }
@@ -62,12 +74,13 @@ pub enum Step {
 @derive(std.Json)
 priv struct Checkpoint { step: str, elapsed_us: u64 }
 
-pub struct Trail { priv start: u64 = 0, priv marks: Vec<Checkpoint> = [], pub stages: str = "", pub jobs: Vec<i64> = [] }
+pub struct Trail { priv start: u64 = 0, priv marks: Vec<Checkpoint> = [], pub stages: str = "", pub jobs: Vec<i64> = [], pub queries: i64 = 0 }
 
 pub service Trace {
     fn reset()
     fn mark(step: Step)
     fn link(job: i64)
+    fn set_queries(count: i64)
     fn snapshot() -> Trail
 }
 
@@ -75,6 +88,7 @@ priv layer NoTrace: Trace {
     fn reset() {}
     fn mark(_step: Step) {}
     fn link(_job: i64) {}
+    fn set_queries(_count: i64) {}
     fn snapshot() -> Trail { Trail {} }
 }
 
@@ -82,7 +96,7 @@ priv layer Recorder: Trace needs { std.sys.Clock } {
     let trail: std.sync.Mutex<Trail> = std.sync.Mutex.new(Trail {})
     fn reset() {
         let start = std.sys.Clock.now()
-        trail.with { t => t.start = start; t.stages = ""; t.jobs.clear(); t.marks.clear() }
+        trail.with { t => t.start = start; t.stages = ""; t.jobs.clear(); t.marks.clear(); t.queries = 0 }
     }
     fn mark(step: Step) {
         let now = std.sys.Clock.now()
@@ -98,7 +112,10 @@ priv layer Recorder: Trace needs { std.sys.Clock } {
     fn link(job: i64) {
         trail.with { t => if job > 0 && t.jobs.len() < 32 && !t.jobs.contains(job) { t.jobs.push(job) } }
     }
-    fn snapshot() -> Trail { trail.with { t => Trail { start:t.start,marks:t.marks.clone(),stages:t.stages.clone(),jobs:t.jobs.clone() } } }
+    fn set_queries(count: i64) {
+        trail.with { t => t.queries = count }
+    }
+    fn snapshot() -> Trail { trail.with { t => Trail { start:t.start,marks:t.marks.clone(),stages:t.stages.clone(),jobs:t.jobs.clone(),queries:t.queries } } }
 }
 
 priv fn debug_schema() needs { sql.Db } fails { sql.Error } {
@@ -492,7 +509,7 @@ priv fn replay_request(row: ReplayCase) -> ReplayResult needs { http.App, Trace,
 }
 
 priv fn debug_command(name: str) -> bool {
-    name == "access" || name == "doctor" || name == "explain" || name == "watch" || name == "replay"
+    name == "access" || name == "doctor" || name == "explain" || name == "watch" || name == "replay" || name == "probe" || name == "audit"
 }
 
 priv fn debug_run(args: Vec<str>, production: bool) -> u8
@@ -671,6 +688,378 @@ test "journal links early job attempts and expires old references" {
         trim_events(2112)?
         assert find_trace("abc")?.is_none()
         assert sql"SELECT count(*) FROM rain_trace_jobs".scalar<i64>()? == 0
+    }
+}
+
+@derive(std.Json)
+priv struct ProbeSpec {
+    method: str,
+    path: str,
+    as_role: str = "owner",
+    body: str = "",
+    has_body: bool = false,
+    keyed: bool = false,
+}
+
+@derive(std.Json)
+priv struct ProbeRun {
+    variation: str,
+    status: i64,
+    ok: bool,
+    sql_statements: i64,
+    duration_us: u64,
+    stages: str,
+    jobs_enqueued: Vec<str>,
+    live_topics: Vec<str>,
+    replayed: bool = false,
+    body_preview: str = "",
+}
+
+@derive(sql.Row)
+priv struct JobWorkerRow { worker: str }
+
+@derive(sql.Row)
+priv struct LiveTopicsRow { topics: str }
+
+priv fn probe_method(raw: str) -> Option<http.Method> {
+    match std.text.upper(raw) {
+        "GET" => .Some(.Get),
+        "POST" => .Some(.Post),
+        "PUT" => .Some(.Put),
+        "DELETE" => .Some(.Delete),
+        "HEAD" => .Some(.Head),
+        _ => .None,
+    }
+}
+
+priv fn probe_http(method: http.Method, path: str, cookie: str, body: str, keyed: bool) -> http.TestReq {
+    let req = http.TestReq.new(method,path)
+    if !cookie.is_empty() { req = req.header("Cookie",cookie) }
+    if method != .Get && method != .Head {
+        let seed = fingerprint("synthetic probe")
+        if cookie.is_empty() { req = req.header("Cookie","rain_csrf=$seed") }
+        let token = csrf_token(cookie_value(cookie,"rain_session"),seed)
+        req = req.header("X-CSRF-Token",token)
+        if keyed { req = req.header("Idempotency-Key","synthetic-probe-key") }
+    }
+    if body.is_empty() { return req }
+    req.header("Content-Type","application/json").body_text(body)
+}
+
+priv fn probe_preview(path: str, res: http.TestRes) -> str {
+    if path.starts_with("/auth/") { return "" }
+    let text = res.body_text() ?? ""
+    if text.len() <= 1024 { return text }
+    "${text[..text.floor_char_boundary(1021)]}..."
+}
+
+priv fn probe_once(spec: ProbeSpec, variation: str, expect_status: i64 = -1, max_sql: i64 = -1) -> ProbeRun
+    needs { http.App, Trace, sql.Db, Sessions, std.sys.Random, std.sys.Clock } fails { sql.Error }
+{
+    install_runtime()?
+    let .Some(method) = probe_method(spec.method) else { fail sql.Error.Usage }
+    let resolved_path = spec.path.replace("{id}","1")
+    let role = if variation == "primary" { spec.as_role.clone() } else { variation.clone() }
+    let owner_cookie = if role != "anonymous" || variation == "outsider" || variation == "suspended" { test_session("ProbeOwner")? } else { "" }
+    let fixture_body = replay_fixture(std.text.upper(spec.method),spec.path,owner_cookie,200)?
+    let body = if variation == "invalid" { "{" } else if spec.has_body { spec.body.clone() } else { fixture_body }
+    let cookie = if role == "anonymous" { "" }
+        else if role == "outsider" { test_session("ProbeOutsider")? }
+        else if role == "suspended" {
+            let c = test_session("ProbeSuspended")?
+            let acct = sql"SELECT max(id) FROM rain_accounts".scalar<i64>()?
+            manage_access("suspend",acct)?
+            c
+        } else if role == "owner" || role == "duplicate" || role == "invalid" || role.is_empty() {
+            owner_cookie.clone()
+        } else {
+            test_session(role)?
+        }
+    let keyed = spec.keyed || variation == "duplicate"
+    let jobs_before = sql"SELECT coalesce(max(id),0) FROM rain_jobs".scalar<i64>()?
+    let live_before = live_sequence()?
+
+    if variation == "duplicate" {
+        if method != .Post { fail sql.Error.Usage }
+        Trace.reset()
+        let first = http.call_req(probe_http(method,resolved_path,cookie,body,true))
+        let start = std.sys.Clock.now()
+        Trace.reset()
+        let second = http.call_req(probe_http(method,resolved_path,cookie,body,true))
+        let elapsed = (std.sys.Clock.now() - start) / 1000
+        let actual = second.status.to_i64()
+        let replayed = second.header("Idempotency-Replayed") == .Some("true")
+        let trail = Trace.snapshot()
+        let second_queries = trail.queries
+        let stages = trail.stages
+        let job_rows = sql"SELECT worker FROM rain_jobs WHERE id>$jobs_before ORDER BY id LIMIT 32".query_as<JobWorkerRow>()?
+        let jobs_enqueued: Vec<str> = []
+        for j in job_rows { jobs_enqueued.push(j.worker.clone()) }
+        let live_rows = sql"SELECT topics FROM rain_live WHERE seq>$live_before ORDER BY seq LIMIT 32".query_as<LiveTopicsRow>()?
+        let live_topics: Vec<str> = []
+        for l in live_rows { live_topics.push(l.topics.clone()) }
+        let ok = replayed && first.status == second.status && (max_sql < 0 || second_queries <= max_sql)
+        return ProbeRun {
+            variation:"duplicate", status:actual, ok, sql_statements:second_queries,
+            duration_us:elapsed, stages, jobs_enqueued, live_topics, replayed,
+            body_preview:probe_preview(resolved_path,second),
+        }
+    }
+
+    let start = std.sys.Clock.now()
+    Trace.reset()
+    let res = http.call_req(probe_http(method,resolved_path,cookie,body,keyed))
+    let elapsed = (std.sys.Clock.now() - start) / 1000
+    let actual = res.status.to_i64()
+    let trail = Trace.snapshot()
+    let queries = trail.queries
+    let stages = trail.stages
+    let job_rows = sql"SELECT worker FROM rain_jobs WHERE id>$jobs_before ORDER BY id LIMIT 32".query_as<JobWorkerRow>()?
+    let jobs_enqueued: Vec<str> = []
+    for j in job_rows { jobs_enqueued.push(j.worker.clone()) }
+    let live_rows = sql"SELECT topics FROM rain_live WHERE seq>$live_before ORDER BY seq LIMIT 32".query_as<LiveTopicsRow>()?
+    let live_topics: Vec<str> = []
+    for l in live_rows { live_topics.push(l.topics.clone()) }
+    let ok = if variation == "anonymous" || variation == "suspended" {
+        actual == 401 || actual == 403
+    } else if variation == "outsider" {
+        actual == 401 || actual == 403 || actual == 404
+    } else if variation == "invalid" {
+        actual == 400 || actual == 422
+    } else if expect_status >= 0 {
+        actual == expect_status
+    } else {
+        actual >= 200 && actual < 400
+    }
+    if max_sql >= 0 && queries > max_sql { ok = false }
+    ProbeRun {
+        variation:variation.clone(), status:actual, ok, sql_statements:queries,
+        duration_us:elapsed, stages, jobs_enqueued, live_topics,
+        body_preview:probe_preview(resolved_path,res),
+    }
+}
+
+@derive(sql.Row)
+priv struct TableNameRow { name: str }
+
+priv fn reset_memory_db() needs { sql.Db } fails { sql.Error } {
+    let tables = sql"SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'".query_as<TableNameRow>()?
+    if tables.is_empty() { return }
+    let script = "PRAGMA foreign_keys = OFF;"
+    for t in tables {
+        script.push(" DROP TABLE IF EXISTS \"${t.name}\";")
+    }
+    script.push(" PRAGMA foreign_keys = ON;")
+    sql.exec_script(script)?
+}
+
+priv fn run_isolated_probe(spec: ProbeSpec, variation: str, expect_status: i64 = -1, max_sql: i64 = -1) -> Option<ProbeRun>
+    needs { http.App, Trace, sql.Db, Sessions, std.sys.Random, std.sys.Clock }
+{
+    let result: Option<ProbeRun> = try {
+        reset_memory_db()?
+        .Some(probe_once(spec,variation,expect_status,max_sql)?)
+    } catch { _err => .None }
+    result
+}
+
+priv fn emit_probe_test(spec: ProbeSpec, expect_status: i64, max_sql: i64, matrix: Vec<str>, output: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if !output.ends_with("_tests.blood") || output.len() > 80 { return debug_error("Expected a local NAME_tests.blood filename","probe_usage","rain help probe") }
+    for i in 0..output.len()-6 {
+        if !std.text.is_ascii_alnum(output.byte(i)) && output.byte(i) != '_' { return debug_error("Use only letters, digits and underscores","probe_usage","rain help probe") }
+    }
+    if std.sys.Fs.exists(output) ?? true { return debug_error("Choose a new test filename","probe_usage","rain help probe") }
+    let encoded = std.json.encode(spec)
+    if encoded.contains("\"#####") { return debug_error("Unexpected probe delimiter","probe_error","rain help probe") }
+    let hash = std.enc.hex_32(std.crypto.sha256(encoded))[0..12].clone()
+    let lines = "namespace app\n\ntest \"probe $hash\" {\n    let spec = std.json.decode<ProbeSpec>(r#####\"$encoded\"#####)?\n    provide { WebTests } {\n        let run = probe_once(spec,\"primary\",$expect_status,$max_sql)?\n        assert run.ok\n    }\n"
+    for item in matrix {
+        lines.push("    provide { WebTests } {\n        let m = probe_once(spec,${std.json.encode(item)},-1,$max_sql)?\n        assert m.ok\n    }\n")
+    }
+    lines.push("}\n")
+    std.sys.Fs.write_atomic(output,std.bytes.of_str(lines)) ?? return debug_error("Could not write probe test","probe_error","rain help probe")
+    0u8
+}
+
+priv fn probe_cli(args: Vec<str>) -> u8 needs { http.App, Trace, sql.Db, Sessions, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 3 {
+        return debug_error("Expected probe METHOD PATH [--as ROLE] [--body JSON] [--keyed] [--matrix LIST] [--assert-status N] [--assert-sql-max N] [--save-test NAME_tests.blood]","probe_usage","rain help probe")
+    }
+    let method = std.text.upper(args[1])
+    if probe_method(method).is_none() {
+        return debug_error("Expected HTTP method GET, POST, PUT, DELETE or HEAD","probe_usage","rain help probe")
+    }
+    let path = args[2].clone()
+    if !path.starts_with("/") {
+        return debug_error("Expected path starting with /","probe_usage","rain help probe")
+    }
+    let as_role = "owner"
+    let body = ""
+    let has_body = false
+    let keyed = false
+    let matrix: Vec<str> = []
+    let expect_status = -1i64
+    let max_sql = -1i64
+    let save_test = ""
+    let i = 3u64
+    while i < args.len() {
+        let flag = args[i].clone()
+        i += 1
+        if flag == "--keyed" { keyed = true; continue }
+        if i >= args.len() { return debug_error("Missing value for $flag","probe_usage","rain help probe") }
+        let val = args[i].clone()
+        i += 1
+        if flag == "--as" { as_role = val }
+        else if flag == "--body" { body = val; has_body = true }
+        else if flag == "--matrix" {
+            for item in val.split(",") {
+                let name = item.trim().clone()
+                if name != "anonymous" && name != "outsider" && name != "suspended" && name != "duplicate" && name != "invalid" {
+                    return debug_error("Matrix supports anonymous, outsider, suspended, duplicate, invalid","probe_usage","rain help probe")
+                }
+                if !matrix.contains(name) { matrix.push(move name) }
+            }
+        } else if flag == "--assert-status" {
+            expect_status = std.num.parse_i64(val) ?? -1
+            if expect_status < 100 || expect_status > 599 { return debug_error("Expected HTTP status 100..599","probe_usage","rain help probe") }
+        } else if flag == "--assert-sql-max" {
+            max_sql = std.num.parse_i64(val) ?? -1
+            if max_sql < 0 { return debug_error("Expected nonnegative SQL statement budget","probe_usage","rain help probe") }
+        } else if flag == "--save-test" {
+            save_test = val
+        } else {
+            return debug_error("Unknown probe flag $flag","probe_usage","rain help probe")
+        }
+    }
+    let spec = ProbeSpec { method, path, as_role, body, has_body, keyed }
+    let .Some(primary) = run_isolated_probe(spec,"primary",expect_status,max_sql) else {
+        return debug_error("Probe execution failed. Check debug.blood fixture and route handler","probe_failed","rain doctor")
+    }
+    let matrix_runs: Vec<ProbeRun> = []
+    let all_ok = primary.ok
+    for item in matrix {
+        let .Some(run) = run_isolated_probe(spec,item,-1,max_sql) else {
+            return debug_error("Matrix variation '$item' failed to run","probe_failed","rain doctor")
+        }
+        if !run.ok { all_ok = false }
+        matrix_runs.push(move run)
+    }
+    let saved = ""
+    if !save_test.is_empty() {
+        let status_to_save = if expect_status >= 0 { expect_status } else { primary.status }
+        if emit_probe_test(spec,status_to_save,max_sql,matrix,save_test) != 0 { return 1u8 }
+        saved = save_test.clone()
+    }
+    let saved_field = if saved.is_empty() { "" } else { ",\"saved_test\":${std.json.encode(saved)}" }
+    std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":$all_ok,\"kind\":\"probe\",\"isolation\":\"sqlite-memory\",\"primary\":${std.json.encode(primary)},\"matrix\":${std.json.encode(matrix_runs)}$saved_field}\n") ?? return 1u8
+    if all_ok { 0u8 } else { 2u8 }
+}
+
+@derive(std.Json)
+priv struct AuditFinding {
+    route: str,
+    op_id: str,
+    check: str,
+    status: i64,
+    sql_statements: i64,
+    message: str,
+}
+
+priv fn audit_cli(args: Vec<str>) -> u8 needs { http.App, Trace, sql.Db, Sessions, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let max_sql = 25i64
+    let i = 1u64
+    while i < args.len() {
+        if args[i] == "--max-sql" && i + 1 < args.len() {
+            max_sql = std.num.parse_i64(args[i+1]) ?? -1
+            if max_sql < 1 { return debug_error("Expected positive integer for --max-sql","audit_usage","rain help audit") }
+            i += 2
+        } else {
+            return debug_error("Expected rain audit [--max-sql N]","audit_usage","rain help audit")
+        }
+    }
+    let doc = std.json.Doc.parse(web_contract()) ?? return debug_error("Invalid web.json contract","invalid_contract","rain views --check")
+    let root = doc.root()
+    let .Some(paths) = root.get("paths") else { return debug_error("Missing paths in web.json","invalid_contract","rain views --check") }
+    let root_secured = root.get("security") is .Some(s) && s.len() > 0
+    let findings: Vec<AuditFinding> = []
+    let checked = 0u64
+    let pit = paths.fields()
+    while pit.next(paths) is .Some(pentry) {
+        let p = pentry.key_str()
+        if p == "/" || p == "/openapi.json" || p == "/live/{topic}" || p.starts_with("/auth/") { continue }
+        let mit = pentry.value.fields()
+        while mit.next(pentry.value) is .Some(mentry) {
+            let verb = std.text.lower(mentry.key_str())
+            if verb != "get" && verb != "post" && verb != "put" && verb != "delete" { continue }
+            let op = mentry.value
+            let mounted = op.get("x-rain-route") is .Some(f) && (f.as_bool() ?? false)
+            if !mounted { continue }
+            let op_id = if op.get("operationId") is .Some(oid) { oid.as_str() ?? "" } else { "" }
+            let op_secured = if op.get("security") is .Some(s) { s.len() > 0 } else { root_secured }
+            let method = std.text.upper(verb)
+            let label = "$method $p"
+            let spec = ProbeSpec { method:method.clone(), path:p.clone(), as_role:"owner" }
+            checked += 1
+
+            if op_secured {
+                if run_isolated_probe(spec,"anonymous") is .Some(anon) && anon.status >= 200 && anon.status < 300 {
+                    findings.push(AuditFinding {
+                        route:label.clone(), op_id:op_id.clone(), check:"anonymous",
+                        status:anon.status, sql_statements:anon.sql_statements,
+                        message:"Secured route returned ${anon.status} to an anonymous caller",
+                    })
+                }
+                if run_isolated_probe(spec,"suspended") is .Some(susp) && susp.status >= 200 && susp.status < 300 {
+                    findings.push(AuditFinding {
+                        route:label.clone(), op_id:op_id.clone(), check:"suspended",
+                        status:susp.status, sql_statements:susp.sql_statements,
+                        message:"Secured route returned ${susp.status} to a suspended account",
+                    })
+                }
+                if (p.contains("{id}") || method != "GET") {
+                    if run_isolated_probe(spec,"outsider") is .Some(out) && out.status >= 200 && out.status < 300 {
+                        findings.push(AuditFinding {
+                            route:label.clone(), op_id:op_id.clone(), check:"outsider",
+                            status:out.status, sql_statements:out.sql_statements,
+                            message:"Secured route returned ${out.status} to an outsider account",
+                        })
+                    }
+                }
+            }
+            if run_isolated_probe(spec,"owner") is .Some(own) && own.sql_statements > max_sql {
+                findings.push(AuditFinding {
+                    route:label.clone(), op_id:op_id.clone(), check:"sql_budget",
+                    status:own.status, sql_statements:own.sql_statements,
+                    message:"Route executed ${own.sql_statements} SQL statements (budget: $max_sql)",
+                })
+            }
+        }
+    }
+    let ok = findings.is_empty()
+    let next = if ok { "rain verify" } else { "Inspect findings with rain probe and tighten web_app.blood policy or queries" }
+    std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":$ok,\"kind\":\"audit\",\"isolation\":\"sqlite-memory\",\"routes_checked\":$checked,\"max_sql\":$max_sql,\"finding_count\":${findings.len()},\"findings\":${std.json.encode(findings)},\"next\":${std.json.encode(next)}}\n") ?? return 1u8
+    if ok { 0u8 } else { 1u8 }
+}
+
+test "probe measures status, SQL statements and security matrix in memory" {
+    provide { WebTests } {
+        let spec = ProbeSpec { method:"GET", path:"/auth/me", as_role:"owner" }
+        let ok_run = probe_once(spec,"primary",200,10)?
+        assert ok_run.ok && ok_run.status == 200 && ok_run.sql_statements >= 0
+    }
+    provide { WebTests } {
+        let home = probe_once(ProbeSpec { method:"GET", path:"/", as_role:"owner" },"primary",200,10)?
+        assert home.ok && home.status == 200 && home.sql_statements >= 1
+    }
+    provide { WebTests } {
+        let spec = ProbeSpec { method:"GET", path:"/auth/me", as_role:"owner" }
+        let anon = probe_once(spec,"anonymous")?
+        assert anon.ok && anon.status == 401
+    }
+    provide { WebTests } {
+        let spec = ProbeSpec { method:"GET", path:"/auth/me", as_role:"owner" }
+        let susp = probe_once(spec,"suspended")?
+        assert susp.ok && susp.status == 401
     }
 }
 

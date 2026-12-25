@@ -23,25 +23,73 @@ priv fn verification_steps(paths: Vec<str>, web: bool, deployed: bool, client: b
     if !web && (contract || (full && client)) { checks.push("client") }
     if web && (deployment || (full && deployed)) { checks.push("deploy") }
     if web && (full || contract) { checks.push("graph") }
-    if code || full { checks.push("test"); checks.push("check") }
+    if code || full { checks.push("check"); checks.push("test") }
     checks
+}
+
+priv fn auto_fix_local(history: Vec<Model>, models: Vec<Model>, web: bool) -> Option<Vec<str>>
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed }
+{
+    let applied: Vec<str> = []
+    let targets: Vec<(str, str)> = [(FILE.clone(), generate(history)), ("rain_jobs.blood", if web { web_jobs() } else { JOBS_TEXT.clone() })]
+    if web {
+        targets.push(("rain_web.blood", WEB_RUNTIME_TEXT.clone()))
+        targets.push(("rain_storage.blood", STORAGE_TEXT.clone()))
+        targets.push(("rain_content.blood", CONTENT_TEXT.clone()))
+        targets.push(("rain_debug.blood", DEBUG_TEXT.clone()))
+    }
+    for (path, expected) in targets {
+        let current = if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { "" }
+        if current != expected {
+            std.sys.Fs.write_atomic(path, std.bytes.of_str(expected))?
+            applied.push("runtime_drift:$path")
+        }
+    }
+    if web && std.sys.Fs.exists("views")? {
+        if views(true,true)? != 0 {
+            if views(false,true)? != 0 { return .None }
+            applied.push("stale_views:rain_views.blood")
+            applied.push("stale_client:rain_client.ts")
+        }
+    } else if !web && std.sys.Fs.exists("rain_client.ts")? {
+        if bindings(openapi(render(models)),false) is .Some(routes) {
+            let old_client = std.sys.Fs.read_text("rain_client.ts")?
+            if old_client != routes.client {
+                if write_client(routes.client,false,true,routes.count)? != 0 { return .None }
+                applied.push("stale_client:rain_client.ts")
+            }
+        }
+    }
+    .Some(move applied)
 }
 
 priv fn verify_app(args: Vec<str>, history: Vec<Model>, models: Vec<Model>) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed }
 {
-    let dry = args.len() > 1 && args[1] == "--plan"
+    let dry = false
+    let auto_fix = false
+    let detail = false
     let paths: Vec<str> = []
     for i in 1..args.len() {
-        if i == 1 && dry { continue }
-        if args[i].starts_with("-") || args[i].is_empty() { return reject("Usage: rain verify [--plan] [relative file paths]","verify_usage","rain help verify")? }
+        if args[i] == "--plan" && paths.is_empty() && !dry { dry = true; continue }
+        if args[i] == "--fix" && paths.is_empty() && !auto_fix { auto_fix = true; continue }
+        if args[i] == "--detail" && paths.is_empty() && !detail { detail = true; continue }
+        if args[i].starts_with("-") || args[i].is_empty() { return reject("Usage: rain verify [--plan] [--fix] [--detail] [relative file paths]","verify_usage","rain help verify")? }
         paths.push(args[i].clone())
     }
-    let web = std.sys.Fs.exists("web.json")? || std.sys.Fs.exists("rain_web.blood")?
+    if dry && auto_fix { return reject("Cannot combine --plan and --fix","verify_usage","rain help verify")? }
+    let has_spec = std.sys.Fs.exists("web.json")?
+    let has_web = std.sys.Fs.exists("rain_web.blood")?
+    let web = has_spec || has_web
     let checks = verification_steps(paths,web,std.sys.Fs.exists("deploy")?,std.sys.Fs.exists("rain_client.ts")?)
     let scoped = !paths.is_empty()
     if dry {
         return emit("{\"schema_version\":1,\"ok\":true,\"scoped\":$scoped,\"planned\":${std.json.encode(checks)},\"ran\":[]}")?
+    }
+    let auto_fixed: Vec<str> = []
+    if auto_fix && has_spec == has_web {
+        let .Some(fixed) = auto_fix_local(history,models,web)? else { return 1 }
+        auto_fixed = move fixed
     }
     for check in checks {
         if check == "runtime" {
@@ -58,49 +106,58 @@ priv fn verify_app(args: Vec<str>, history: Vec<Model>, models: Vec<Model>) -> u
             if report.status != 0 { return write_agent(report)? }
         } else if check == "test" || check == "check" {
             if !std.sys.Fs.exists("package.lock")? { return reject("Missing package.lock. Run blood pkg lock","missing_lock","blood pkg lock")? }
-            if check == "test" {
-                let report = brief_tests(["blood","--json","test"])
+            if check == "check" {
+                let report = verify_types(detail)
+                if report.status != 0 { return write_agent(report)? }
+            } else {
+                let report = brief_tests(["blood","--json","test"],detail)
                 if report.status != 0 {
                     let _ = emit("{\"schema_version\":1,\"ok\":false,\"code\":\"test_failed\",\"failed\":\"test\",\"next\":\"rain test --json\",\"report\":${report.body}}")?
                     return 1
                 }
-            } else {
-                let report = verify_types()
-                if report.status != 0 { return write_agent(report)? }
             }
         } else { return reject("Unknown verification step","unknown_check","rain verify --plan")? }
     }
     let full_checks = verification_steps([],web,std.sys.Fs.exists("deploy")?,std.sys.Fs.exists("rain_client.ts")?)
     let skipped: Vec<str> = []
     for c in full_checks { if !checks.contains(c) { skipped.push(c.clone()) } }
+    let fixed_field = if auto_fix { ",\"auto_fixed\":${std.json.encode(auto_fixed)}" } else { "" }
     if scoped {
-        return emit("{\"schema_version\":1,\"ok\":true,\"scoped\":true,\"ran\":${std.json.encode(checks)},\"skipped\":${std.json.encode(skipped)},\"note\":\"Scoped verification checked only the supplied paths. Run rain verify before handoff.\"}")?
+        return emit("{\"schema_version\":1,\"ok\":true,\"scoped\":true,\"ran\":${std.json.encode(checks)},\"skipped\":${std.json.encode(skipped)}$fixed_field,\"note\":\"Scoped verification checked only the supplied paths. Run rain verify before handoff.\"}")?
     }
-    emit("{\"schema_version\":1,\"ok\":true,\"scoped\":false,\"ran\":${std.json.encode(checks)}}")?
+    emit("{\"schema_version\":1,\"ok\":true,\"scoped\":false,\"ran\":${std.json.encode(checks)}$fixed_field}")?
 }
 
 test "verification narrows only known paths and deduplicates checks" {
-    assert verification_steps([],true,true,true) == ["runtime","views+client","deploy","graph","test","check"]
+    assert verification_steps([],true,true,true) == ["runtime","views+client","deploy","graph","check","test"]
     assert verification_steps(["deploy/app.env.example"],true,true,true) == ["runtime","deploy"]
     assert verification_steps(["rain_client.ts"],false,false,true) == ["runtime","client"]
-    assert verification_steps(["views/chat.rain","views/post.rain"],true,true,true) == ["runtime","views+client","graph","test","check"]
+    assert verification_steps(["views/chat.rain","views/post.rain"],true,true,true) == ["runtime","views+client","graph","check","test"]
     assert verification_steps(["deploy/../main.blood"],true,true,true) == verification_steps([],true,true,true)
     assert verification_steps(["rain_client.ts","web.json"],true,true,true) == verification_steps([],true,true,true)
 }
 
-// Verification should not print source excerpts from the compiler or the test runner.
-priv fn verify_types() -> AgentReport needs { std.sys.Process } {
+// Verification should not print source excerpts from the compiler or the test runner
+// unless --detail is explicitly passed for local single-turn debugging.
+priv fn verify_types(include_detail: bool = false) -> AgentReport needs { std.sys.Process } {
     let command = std.sys.argv_command(["blood","--json","check"])
     command.stdout = .Capture
     command.stderr = .Capture
     let result = std.sys.Process.run_status(command) ?? return agent_error("check_runner_failed","Could not run Blood type checking.","blood check")
-    if result.status is .Code { code } { return type_result(result.stdout,code) }
+    if result.status is .Code { code } { return type_result(result.stdout,code,include_detail) }
     agent_error("check_interrupted","Blood type checking exited abnormally.","blood check")
 }
 
-priv fn type_result(output: str, status: u8) -> AgentReport {
+priv fn bounded_detail(raw: str, max_bytes: u64 = 512) -> str {
+    let trimmed = raw.trim()
+    if trimmed.len() <= max_bytes { return trimmed.clone() }
+    "${trimmed[..trimmed.floor_char_boundary(max_bytes - 3)]}..."
+}
+
+priv fn type_result(output: str, status: u8, include_detail: bool = false) -> AgentReport {
     let diagnostic = ""
     let location = ""
+    let detail = ""
     if (try std.json.Doc.parse(output)) is .Ok(doc) {
         if status == 0 && property(doc.root(),"stage") == "check" && doc.root().get("ok") is .Some(ok) && (ok.as_bool() ?? false) {
             return AgentReport { status:0,body:"" }
@@ -108,10 +165,12 @@ priv fn type_result(output: str, status: u8) -> AgentReport {
         if doc.root().get("diagnostics") is .Some(items) && items.at(0) is .Some(first) && first.as_str() is .Some(message) {
             diagnostic = diagnostic_code(message)
             location = test_location(message)
+            if include_detail { detail = bounded_detail(message, 512) }
         }
     }
     if status == 0 { return agent_error("check_report_invalid","No consistent Blood check result. Run Blood directly.","blood check") }
-    AgentReport { status:1,body:"{\"schema_version\":1,\"ok\":false,\"code\":\"check_failed\",\"failed\":\"check\",\"diagnostic\":${std.json.encode(diagnostic)},\"location\":${std.json.encode(location)},\"next\":\"blood check\"}" }
+    let extra = if include_detail && !detail.is_empty() { ",\"detail\":${std.json.encode(detail)}" } else { "" }
+    AgentReport { status:1,body:"{\"schema_version\":1,\"ok\":false,\"code\":\"check_failed\",\"failed\":\"check\",\"diagnostic\":${std.json.encode(diagnostic)},\"location\":${std.json.encode(location)}$extra,\"next\":\"blood check\"}" }
 }
 
 test "check output requires a successful verdict and process status" {
@@ -123,4 +182,6 @@ test "check output requires a successful verdict and process status" {
     let failed = type_result(failure,1)
     assert failed.status == 1 && failed.body.contains("type_mismatch") && failed.body.contains("file.blood:33")
     assert !failed.body.contains("secret") && !failed.body.contains("app/")
+    let detailed = type_result(failure,1,true)
+    assert detailed.status == 1 && detailed.body.contains("\"detail\":") && detailed.body.contains("type_mismatch")
 }

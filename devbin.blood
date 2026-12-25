@@ -1,0 +1,67 @@
+namespace rain
+
+priv const DEV_BIN_PATH: str = ".blood/rain-dev"
+priv const DEV_DIGEST_PATH: str = ".blood/rain-dev.digest"
+
+priv enum DevBinState {
+    Ready(str),
+    BuildFailed(u8),
+    Unavailable,
+}
+
+priv fn dev_binary_matches(expected_digest: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(DEV_BIN_PATH)? || !std.sys.Fs.exists(DEV_DIGEST_PATH)? { return false }
+    std.sys.Fs.read_text(DEV_DIGEST_PATH)?.trim() == expected_digest
+}
+
+priv fn ensure_dev_binary() -> DevBinState needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let .Some(banner) = blood_version_banner() else { return .Unavailable }
+    let digest_val = workspace_digest(banner)?
+    if dev_binary_matches(digest_val)? {
+        return .Ready(DEV_BIN_PATH.clone())
+    }
+    std.sys.Fs.make_dir_all(".blood")?
+    let code = run_blood(["build","-o",DEV_BIN_PATH.clone()],true)?
+    if code != 0 {
+        return .BuildFailed(code)
+    }
+    std.sys.Fs.write_atomic(DEV_DIGEST_PATH, std.bytes.of_str(digest_val))?
+    .Ready(DEV_BIN_PATH.clone())
+}
+
+priv fn run_binary(bin: str, args: Vec<str>) -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(bin))]
+    for arg in args { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(arg))) }
+    let status = std.sys.run_raw_inherit(std.sys.RawCommand.new(move argv), std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: false,
+    })?
+    if status is .Code { code } { return code }
+    1
+}
+
+// Execute an app subcommand using a workspace-digest-cached dev binary under .blood/rain-dev.
+// Rebuilds only when Blood version, package.lock, web.json, or any *.blood file changes.
+priv fn run_dev_app(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    match ensure_dev_binary()? {
+        .Ready(path) => run_binary(path, args)?,
+        .BuildFailed(code) => code,
+        .Unavailable => {
+            let run: Vec<str> = ["run","--dev","--"]
+            for a in args { run.push(a.clone()) }
+            run_blood(run)?
+        },
+    }
+}
+
+test "dev binary digest check detects missing and mismatched digests" {
+    provide { std.sys.MemFs } {
+        assert !dev_binary_matches("abc123")?
+        std.sys.Fs.make_dir_all(".blood")?
+        std.sys.write_text(DEV_BIN_PATH, "bin")?
+        assert !dev_binary_matches("abc123")?
+        std.sys.write_text(DEV_DIGEST_PATH, "other")?
+        assert !dev_binary_matches("abc123")?
+        std.sys.write_text(DEV_DIGEST_PATH, "abc123")?
+        assert dev_binary_matches("abc123")?
+    }
+}

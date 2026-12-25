@@ -195,7 +195,10 @@ test "web diagnostics are discoverable and replay switches to the test adapter" 
     let _ = std.json.Doc.parse(HELP_TEXT)?
     let _ = std.json.Doc.parse(WEB_INFO_TEXT)?
     let source = debug_main(storage_main(MAIN_TEXT))
-    assert source.contains("provide { WebTests } { replay_result(")
+    assert source.contains("provide { WebTests }")
+    assert source.contains("replay_result(")
+    assert source.contains("probe_cli(args)")
+    assert source.contains("audit_cli(args)")
     assert source.contains("return debug_run(args,production)?")
     assert web_jobs().contains("record_attempt(report)")
     assert !JOBS_TEXT.contains("record_attempt(report)")
@@ -213,7 +216,7 @@ test "same type bindings retain meaning when markup moves" {
 
 test "web entrypoint hooks are emitted exactly once" {
     let source = web_main()
-    for hook in ["return debug_run(args,production)?","return storage_command(args)?","let runtime = runtime_report()?","rain_serve(dev,production)","provide { WebTests }"] {
+    for hook in ["return debug_run(args,production)?","return storage_command(args)?","let runtime = runtime_report()?","rain_serve(dev,production)","provide { WebTests }","probe_cli(args)","audit_cli(args)"] {
         assert source.split(hook).len() == 2
     }
     assert source.split("install_runtime()?").len() == 3

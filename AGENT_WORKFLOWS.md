@@ -51,12 +51,15 @@ Run tests only in a trusted checkout. Tests can resolve dependencies and regener
 
 ```sh
 rain test --list -k membership
-rain test --brief -k membership
-rain test --brief
+rain test --affected --brief --detail
+rain test --brief --detail -k membership
+rain verify --fix --detail
+rain probe POST /messages --as owner --body '{"body":"hi"}' --matrix anonymous,outsider,suspended,duplicate --assert-sql-max 10
+rain audit --max-sql 25
 rain verify
 ```
 
-Use `rain test --list` to discover test names before choosing a filter. It requires package.lock and current generated views. Blood may update its workspace cache or report compiler diagnostics. Listing leaves generated code alone and does not run any tests. A successful listing has kind set to tests and contains up to 32 names. For another page append next_offset to the same command. Stop at null. An unmatched filter exits nonzero.
+Use `rain test --list` to discover test names before choosing a filter. Use `rain test --affected [REV]` to run only tests matching models, routes, views, or helpers changed since snapshot `REV` (or the latest saved snapshot). Pass `--detail` with `--brief` (or `rain verify --detail`) in local development to include bounded first-failure diagnostics inline without a second turn. Pass `rain verify --fix` to apply `auto_safe` local regenerations before running checks (`check` runs before `test` to fail fast on type errors). Runtime and debug commands (`doctor`, `watch`, `explain`, `replay`, `probe`, `audit`, `status`, `migrate`, `jobs`, `storage`) reuse a content-hashed dev binary under `.blood/rain-dev` to avoid recompiling when sources are unchanged.
 
 Use the JSON schema_version and ok fields with the process exit code. Brief test reports keep selected, executed, cached, passed, failed, skipped, refused and omitted counts. Use picked for the selected count. A filtered pass covers just the selected cases. Review skipped, refused and omitted counts before drawing conclusions.
 

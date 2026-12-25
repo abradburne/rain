@@ -4,14 +4,33 @@ test "test filters stay one Blood argument and never turn into flags" {
     assert test_argv(["test"]) == .Some(["blood","test"])
     let words = test_argv(["test","--brief","-k","single name & two"]) ?? []
     assert words == ["blood","--json","test","-k","single name & two"]
+    assert test_argv(["test","--brief","--detail","-k","single name & two"]) == .Some(words.clone())
     assert test_argv(["test","--json","-k","single name & two"]) == .Some(words)
     assert test_argv(["test","-k","membership"]) == .Some(["blood","test","-k","membership"])
     for bad in ["", " ", "--release", "tag\nother", "-x"] {
         assert test_argv(["test","--brief","-k",bad.clone()]).is_none()
     }
     assert test_argv(["test","-k"]).is_none()
+    assert test_argv(["test","--detail"]).is_none()
+    assert test_argv(["test","--json","--detail"]).is_none()
     assert test_argv(["test","--brief","--json"]).is_none()
     assert test_argv(["test","-k","a","-k","b"]).is_none()
+}
+
+test "detail flag surfaces bounded failure details while default brief stays redacted" {
+    let sample = r#"{"ok":false,"picked":1,"executed":1,"cached":0,"passed":0,"failed":1,"refused":0,"omitted":0,"skipped":0,"exit_code":1,"choices":[{"name":"app.check","observation":{"stop":"Failed","detail":"assert failed at handler_tests.blood:42\nexpected 201 got 403"}}]}"#
+    let redacted = summarize_tests(sample,1,false)
+    assert !redacted.body.contains("expected 201")
+    let detailed = summarize_tests(sample,1,true)
+    assert detailed.body.contains("expected 201 got 403")
+}
+
+test "affected test selection matches changed symbols case-insensitively" {
+    let all: Vec<str> = ["app.task creation", "app.user login", "app.comment_create_works"]
+    let selected = select_affected_tests(all, ["Comment", "tasks"])
+    assert selected == ["app.comment_create_works"]
+    let both = select_affected_tests(all, ["Task", "Comment"])
+    assert both == ["app.task creation", "app.comment_create_works"]
 }
 
 test "compact reports distinguish cached successes and contradictory or broken results" {

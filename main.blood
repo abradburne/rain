@@ -207,14 +207,12 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
         let .Some(out) = bindings(spec,enabled) else { return reject("Invalid Rain contract. Check paths, methods and unique operationIds","invalid_contract","rain routes")? }
         return write_client(out.client,args.len() == 2,false,out.count)?
     }
-    if args[0] == "access" || args[0] == "doctor" || args[0] == "explain" || args[0] == "watch" || args[0] == "replay" {
+    if args[0] == "access" || args[0] == "doctor" || args[0] == "explain" || args[0] == "watch" || args[0] == "replay" || args[0] == "probe" || args[0] == "audit" {
         if !enabled { return reject("Install rain web before debugging","web_required","rain help web")? }
         if !std.sys.Fs.exists("package.lock")? { return reject("Missing package.lock. Run blood pkg lock","missing_lock","blood pkg lock")? }
         if check_runtime(old,true)? != 0 { return 1 }
         if views(true,true)? != 0 { return 1 }
-        let run: Vec<str> = ["run","--dev","--"]
-        for a in args { run.push(a.clone()) }
-        return run_blood(run)?
+        return run_dev_app(args)?
     }
     if args[0] == "storage" && !enabled { return reject("Install rain web first","web_required","rain help web")? }
     if args[0] == "storage" || args[0] == "jobs" || (args.len() == 1 && (args[0] == "dev" || args[0] == "build")) {
@@ -228,14 +226,13 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
             if status != 0 { return status }
             return emit(r#"{"schema_version":1,"ok":true,"binary":"rain-app"}"#)?
         }
-        let run: Vec<str> = ["run","--dev","--"]
-        for a in args { run.push(a.clone()) }
-        return run_blood(run)?
+        return run_dev_app(args)?
     }
     if args.len() > 1 && args[0] == "test" && has_arg(args,"--list") { return list_tests(args)? }
+    if args.len() > 1 && args[0] == "test" && has_arg(args,"--affected") { return run_affected_tests(args,models,history)? }
     let tests: Vec<str> = []
     if args[0] == "test" {
-        let .Some(words) = test_argv(args) else { return write_agent(agent_error("test_usage","Expected rain test [--brief|--json] [-k TEXT] with a nonempty filter up to 256 bytes.","rain test --brief"))? }
+        let .Some(words) = test_argv(args) else { return write_agent(agent_error("test_usage","Expected rain test [--brief [--detail]|--json] [-k TEXT] or --affected [REV] with a nonempty filter up to 256 bytes.","rain test --brief"))? }
         tests = move words
     }
     if args.len() == 1 || args[0] == "test" {
@@ -264,7 +261,7 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
                 if rc != 0 { return reject("Dependency resolution failed. Run blood pkg lock for details","lock_failed","blood pkg lock")? }
             }
             if args[0] == "test" { return run_tests(args,tests)? }
-            return run_blood(["run", "--dev", "--", args[0].clone()])?
+            return run_dev_app([args[0].clone()])?
         }
     }
     if args.len() < 4 || args[0] != "generate"  { return reject("Invalid command. See rain help","invalid_command","rain help")? }

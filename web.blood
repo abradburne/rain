@@ -2009,7 +2009,12 @@ priv layer PolicyTest: http.App needs { Cookies, Sessions, sql.Db, std.sys.Clock
     fn handle(mut req: http.Request) -> http.Response {
         if ambiguous_request(req) { Trace.mark(.AmbiguousHeaders); return protect_response(invalid_headers()) }
         if http.unmatched_response(req) is .Some(res) { return protect_response(move res) }
-        protect_response(guarded(req,session_key(req),"open"))
+        let res = provide { sql.QueryBudget(std.u64.MAX) } {
+            let handled = guarded(req,session_key(req),"open")
+            Trace.set_queries(sql.QueryBudgetCtrl.used().to_i64())
+            handled
+        }
+        protect_response(move res)
     }
 }
 
