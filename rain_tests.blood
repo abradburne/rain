@@ -199,7 +199,7 @@ test "web diagnostics are discoverable and replay switches to the test adapter" 
     assert source.contains("return debug_run(args,production)?")
     assert web_jobs().contains("record_attempt(report)")
     assert !JOBS_TEXT.contains("record_attempt(report)")
-    assert HELP_TEXT.contains("replay ID [--test]")
+    assert HELP_TEXT.contains("replay ID [--as anonymous|outsider] [--duplicate] [--test]")
 }
 
 test "same type bindings retain meaning when markup moves" {

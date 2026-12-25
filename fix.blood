@@ -1,0 +1,148 @@
+namespace rain
+
+@derive(std.Json)
+priv struct FixAction {
+    code: str,
+    target: str,
+    effect: str,
+    auto_safe: bool,
+    command: str,
+    message: str,
+}
+
+priv fn collect_fixes(models: Vec<Model>, history: Vec<Model>) -> Vec<FixAction>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed }
+{
+    let fixes: Vec<FixAction> = []
+    let has_spec = std.sys.Fs.exists("web.json")?
+    let has_web = std.sys.Fs.exists("rain_web.blood")?
+    if has_spec != has_web {
+        fixes.push(FixAction {
+            code:"incomplete_web", target:"web.json", effect:"source_edit", auto_safe:false,
+            command:"rain runtime --check",
+            message:"web.json and rain_web.blood must both exist or both be absent.",
+        })
+        return fixes
+    }
+    let web = has_web
+    let runtime_targets: Vec<(str, str)> = [(FILE.clone(), generate(history)), ("rain_jobs.blood", if web { web_jobs() } else { JOBS_TEXT.clone() })]
+    if web {
+        runtime_targets.push(("rain_web.blood", WEB_RUNTIME_TEXT.clone()))
+        runtime_targets.push(("rain_storage.blood", STORAGE_TEXT.clone()))
+        runtime_targets.push(("rain_content.blood", CONTENT_TEXT.clone()))
+        runtime_targets.push(("rain_debug.blood", DEBUG_TEXT.clone()))
+    }
+    for (path, expected) in runtime_targets {
+        let current = if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { "" }
+        if current != expected {
+            fixes.push(FixAction {
+                code:"runtime_drift", target:path.clone(), effect:"local_regen", auto_safe:true,
+                command:"rain upgrade",
+                message:"Generated runtime file $path is out of date.",
+            })
+        }
+    }
+    if web && std.sys.Fs.exists("views")? {
+        let spec = std.sys.Fs.read_text("web.json")?
+        if bindings(spec,true) is .Some(routes) {
+            let old_client = if std.sys.Fs.exists("rain_client.ts")? { std.sys.Fs.read_text("rain_client.ts")? } else { "" }
+            if old_client != routes.client {
+                fixes.push(FixAction {
+                    code:"stale_client", target:"rain_client.ts", effect:"local_regen", auto_safe:true,
+                    command:"rain views",
+                    message:"rain_client.ts does not match web.json.",
+                })
+            }
+            if !std.sys.Fs.exists("rain_views.blood")? {
+                fixes.push(FixAction {
+                    code:"stale_views", target:"rain_views.blood", effect:"local_regen", auto_safe:true,
+                    command:"rain views",
+                    message:"rain_views.blood is missing.",
+                })
+            }
+        }
+    } else if !web && std.sys.Fs.exists("rain_client.ts")? {
+        if bindings(openapi(render(models)),false) is .Some(routes) {
+            let old_client = std.sys.Fs.read_text("rain_client.ts")?
+            if old_client != routes.client {
+                fixes.push(FixAction {
+                    code:"stale_client", target:"rain_client.ts", effect:"local_regen", auto_safe:true,
+                    command:"rain client",
+                    message:"rain_client.ts does not match the CRUD schema.",
+                })
+            }
+        }
+    }
+    if !std.sys.Fs.exists("package.lock")? {
+        fixes.push(FixAction {
+            code:"missing_lock", target:"package.lock", effect:"dependency_lock", auto_safe:false,
+            command:"blood pkg lock",
+            message:"package.lock is missing.",
+        })
+    }
+    if build_graph(models,history)? is .Some(snap) {
+        for d in snap.diagnostics {
+            fixes.push(FixAction {
+                code:d.code.clone(), target:d.target.clone(), effect:d.fix.effect.clone(),
+                auto_safe:d.fix.auto_safe, command:d.fix.command.clone(), message:d.message.clone(),
+            })
+        }
+    }
+    fixes
+}
+
+priv fn fix_command(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed }
+{
+    let apply = args.len() == 2 && args[1] == "--apply"
+    let preview = args.len() == 1 || (args.len() == 2 && args[1] == "--preview")
+    if !apply && !preview {
+        return reject("Expected rain fix [--preview|--apply]","fix_usage","rain help fix")?
+    }
+    let fixes = collect_fixes(models,history)?
+    let auto_count = 0u64
+    let manual_count = 0u64
+    for f in fixes {
+        if f.auto_safe { auto_count += 1 } else { manual_count += 1 }
+    }
+    if !apply {
+        let next = if auto_count > 0 { "rain fix --apply" } else if manual_count > 0 { "Review remaining manual fixes" } else { "rain verify" }
+        return emit("{\"schema_version\":1,\"ok\":true,\"kind\":\"fix_preview\",\"auto_safe_count\":$auto_count,\"manual_count\":$manual_count,\"fixes\":${std.json.encode(fixes)},\"next\":${std.json.encode(next)}}")?
+    }
+
+    let web = std.sys.Fs.exists("rain_web.blood")? && std.sys.Fs.exists("web.json")?
+    let applied: Vec<str> = []
+    let need_runtime = false
+    let need_views = false
+    let need_crud_client = false
+    for f in fixes {
+        if !f.auto_safe { continue }
+        if f.code == "runtime_drift" { need_runtime = true; applied.push("${f.code}:${f.target}") }
+        else if f.code == "stale_views" || (web && f.code == "stale_client") { need_views = true; applied.push("${f.code}:${f.target}") }
+        else if !web && f.code == "stale_client" { need_crud_client = true; applied.push("${f.code}:${f.target}") }
+    }
+    if need_runtime {
+        let targets: Vec<(str, str)> = [(FILE.clone(), generate(history)), ("rain_jobs.blood", if web { web_jobs() } else { JOBS_TEXT.clone() })]
+        if web {
+            targets.push(("rain_web.blood", WEB_RUNTIME_TEXT.clone()))
+            targets.push(("rain_storage.blood", STORAGE_TEXT.clone()))
+            targets.push(("rain_content.blood", CONTENT_TEXT.clone()))
+            targets.push(("rain_debug.blood", DEBUG_TEXT.clone()))
+        }
+        for (path, expected) in targets {
+            let current = if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { "" }
+            if current != expected { std.sys.Fs.write_atomic(path, std.bytes.of_str(expected))? }
+        }
+    }
+    if need_views && web && std.sys.Fs.exists("views")? {
+        if views(false,true)? != 0 { return 1 }
+    }
+    if need_crud_client && !web {
+        if bindings(openapi(render(models)),false) is .Some(routes) {
+            if write_client(routes.client,false,true,routes.count)? != 0 { return 1 }
+        }
+    }
+    let remaining = collect_fixes(models,history)?
+    let next = if remaining.is_empty() { "rain verify" } else { "Review remaining manual fixes before running rain verify" }
+    emit("{\"schema_version\":1,\"ok\":true,\"kind\":\"fix_apply\",\"applied\":${std.json.encode(applied)},\"remaining\":${std.json.encode(remaining)},\"next\":${std.json.encode(next)}}")?
+}

@@ -168,6 +168,9 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
     if args[0] == "upgrade" && (args.len() == 1 || (args.len() == 2 && args[1] == "--dry-run")) {
         return upgrade_runtime(history, args.len() == 2)?
     }
+    if args[0] == "fix" {
+        return fix_command(args,models,history)?
+    }
     if args.len() == 2 && args[0] == "runtime" && args[1] == "--check" { return check_runtime(generate(history),false)? }
     if generate(history) != old { return reject("Generated code differs. Run rain upgrade to refresh generated files while preserving migration history","generated_drift","rain upgrade")? }
     if args[0] == "context" { return write_agent(context(args,models,history)?)? }

@@ -4,10 +4,34 @@ priv fn debug_main(source: str) -> str {
     source.replace("    if dev { migrate()", "    if !args.is_empty() && debug_command(args[0]) { return debug_run(args,production)? }\n    if dev { migrate()")
         .replace("args[0] != \"jobs\" &&","!debug_command(args[0]) && args[0] != \"jobs\" &&")
         .replace("        let code: u8 = try {",r###"        if !args.is_empty() && args[0] == "replay" {
-            let emit_test = (args.len() == 3 || args.len() == 4) && args[2] == "--test"
-            let output = if args.len() == 4 { args[3].clone() } else { "" }
-            if args.len() == 4 && output.is_empty() { return debug_error("Expected a new local test filename") }
-            if args.len() != 2 && !emit_test { return debug_error("Expected replay REQUEST_ID [--test [NAME_tests.blood]]") }
+            if args.len() < 2 { return debug_error("Expected replay REQUEST_ID [--as anonymous|outsider] [--duplicate] [--test [NAME_tests.blood]]","replay_usage","rain help replay") }
+            let emit_test = false
+            let output = ""
+            let as_role = ""
+            let duplicate = false
+            let i = 2u64
+            while i < args.len() {
+                if args[i] == "--test" {
+                    if emit_test { return debug_error("Duplicate --test flag","replay_usage","rain help replay") }
+                    emit_test = true
+                    i += 1
+                    if i < args.len() && !args[i].starts_with("--") {
+                        output = args[i].clone()
+                        i += 1
+                    }
+                } else if args[i] == "--as" {
+                    if !as_role.is_empty() || i + 1 >= args.len() { return debug_error("Expected --as anonymous or --as outsider","replay_usage","rain help replay") }
+                    as_role = args[i+1].clone()
+                    if as_role != "anonymous" && as_role != "outsider" { return debug_error("Expected --as anonymous or --as outsider","replay_usage","rain help replay") }
+                    i += 2
+                } else if args[i] == "--duplicate" {
+                    if duplicate { return debug_error("Duplicate --duplicate flag","replay_usage","rain help replay") }
+                    duplicate = true
+                    i += 1
+                } else {
+                    return debug_error("Expected replay REQUEST_ID [--as anonymous|outsider] [--duplicate] [--test [NAME_tests.blood]]","replay_usage","rain help replay")
+                }
+            }
             let source = try {
                 if url is .Some(value) {
                     let pool = sql.pg.Pool.open_url(value)?
@@ -18,7 +42,7 @@ priv fn debug_main(source: str) -> str {
                 }
             } catch { _err => { std.sys.Stdio.eprintln("rain.replay journal read failed"); return debug_error("Could not read request journal. Run rain doctor") } }
             let .Some(row) = source else { return debug_error("Request not retained. Check rain watch --once") }
-            return try { provide { WebTests } { replay_result(row,emit_test,output) } } catch { _err => { std.sys.Stdio.eprintln("rain.replay test adapter failed"); debug_error("Could not start isolated replay") } }
+            return try { provide { WebTests } { replay_result(row,as_role,duplicate,emit_test,output) } } catch { _err => { std.sys.Stdio.eprintln("rain.replay test adapter failed"); debug_error("Could not start isolated replay") } }
         }
         let code: u8 = try {"###)
 }
@@ -386,20 +410,21 @@ priv fn doctor(production: bool) -> u8 needs { Storage, sql.Db, std.sys.Clock, s
 @derive(std.Json)
 priv struct ReplayResult {
     schema_version: i64 = 1, isolation: str = "sqlite-memory", synthetic: bool = true,
-    original: i64, actual: i64, matched: bool, status_match: bool, stage_match: bool, original_stages: str, stages: str,
+    variation: str = "default", original: i64, actual: i64, matched: bool,
+    status_match: bool, stage_match: bool, replayed: bool = false, original_stages: str, stages: str,
 }
 
 priv fn replay_http(row: ReplayCase, method: http.Method, cookie: str, body: str) -> http.TestReq {
     let path = row.pattern.replace("{id}","1")
     let req = http.TestReq.new(method,path)
     if !cookie.is_empty() { req = req.header("Cookie",cookie) }
-    let keyed = row.stages.contains("WriteKeyed")
+    let keyed = row.stages.contains("WriteKeyed") || row.duplicate
     if row.stages.contains("WriteKeyInvalid") { req = req.header("Idempotency-Key","short") }
     if method != .Get && method != .Head && !row.stages.contains("CsrfDenied") {
         let seed = fingerprint("synthetic replay")
         if cookie.is_empty() { req = req.header("Cookie","rain_csrf=$seed") }
         let token = csrf_token(cookie_value(cookie,"rain_session"),seed)
-        if row.status == 303 {
+        if row.status == 303 && body != "{}" {
             let prefix = if keyed { "_csrf=$token&_idempotency=synthetic-replay-key" } else { "_csrf=$token" }
             let form_body = if body.is_empty() { prefix } else { "$prefix&$body" }
             return req.header("Content-Type","application/x-www-form-urlencoded").body_text(form_body)
@@ -420,12 +445,29 @@ priv fn replay_request(row: ReplayCase) -> ReplayResult needs { http.App, Trace,
         _ => fail sql.Error.Usage,
     }
     let signed_in = row.stages.contains("SignedIn")
-    let cookie = if signed_in { test_session("Replay")? } else { "" }
-    // Seed a real receipt through the disposable HTTP adapter. A conflict
-    // fixture supplies two valid but distinct payloads for 201 and 409.
+    let owner_cookie = if signed_in { test_session("Replay")? } else { "" }
     let conflict = row.stages.contains("WriteConflict")
-    let body = replay_fixture(row.method,row.pattern,cookie,if conflict { 201 } else { row.status })?
-    if row.stages.contains("WriteKeyed") && (row.stages.contains("WriteReplayed") || conflict) {
+    let body = replay_fixture(row.method,row.pattern,owner_cookie,if conflict { 201 } else { row.status })?
+    let cookie = if row.as_role == "anonymous" { "" }
+        else if row.as_role == "outsider" { test_session("Outsider")? }
+        else { owner_cookie.clone() }
+    if row.duplicate {
+        if method != .Post { fail sql.Error.Usage }
+        Trace.reset()
+        let first = http.call_req(replay_http(row,method,cookie,body))
+        Trace.reset()
+        let second = http.call_req(replay_http(row,method,cookie,body))
+        let actual = second.status.to_i64()
+        let stages = Trace.snapshot().stages
+        let replayed = second.header("Idempotency-Replayed") == .Some("true")
+        let status_match = first.status == second.status
+        return ReplayResult {
+            variation:"duplicate", original:first.status.to_i64(), actual,
+            matched:replayed && status_match, status_match, stage_match:replayed,
+            replayed, original_stages:row.stages.clone(), stages,
+        }
+    }
+    if row.as_role.is_empty() && row.stages.contains("WriteKeyed") && (row.stages.contains("WriteReplayed") || conflict) {
         Trace.reset()
         let first = http.call_req(replay_http(row,method,cookie,body))
         if first.status < 200 || first.status >= 400 { fail sql.Error.Usage }
@@ -438,6 +480,14 @@ priv fn replay_request(row: ReplayCase) -> ReplayResult needs { http.App, Trace,
     let stages = Trace.snapshot().stages
     let status_match = row.status == actual
     let stage_match = row.stages == stages
+    if row.as_role == "anonymous" {
+        let denied = actual == 401 || actual == 403
+        return ReplayResult { variation:"as:anonymous", original:row.status, actual, matched:denied, status_match, stage_match, original_stages:row.stages.clone(), stages }
+    }
+    if row.as_role == "outsider" {
+        let denied = actual == 401 || actual == 403 || actual == 404
+        return ReplayResult { variation:"as:outsider", original:row.status, actual, matched:denied, status_match, stage_match, original_stages:row.stages.clone(), stages }
+    }
     ReplayResult { original:row.status,actual,matched:status_match && stage_match,status_match,stage_match,original_stages:row.stages.clone(),stages }
 }
 
@@ -461,10 +511,10 @@ priv fn find_trace(id: str) -> Option<Event> needs { sql.Db } fails { sql.Error 
     sql"SELECT seq,at,event,request_id,method,pattern,route,status,duration_us,stages,job_id,attempt FROM rain_events WHERE request_id=$id AND event='http.request' ORDER BY seq DESC LIMIT 1".query_opt<Event>()?
 }
 
-priv fn replay_result(row: Event, emit_test: bool, output: str) -> u8 needs { std.sys.Fs, http.App, Trace, sql.Db, Sessions, std.sys.Random, std.sys.Stdio } {
+priv fn replay_result(row: Event, as_role: str, duplicate: bool, emit_test: bool, output: str) -> u8 needs { std.sys.Fs, http.App, Trace, sql.Db, Sessions, std.sys.Random, std.sys.Stdio } {
     let blocked = replay_block(row)
     if !blocked.is_empty() { return debug_error(blocked) }
-    let input = replay_case(row)
+    let input = replay_case(row,as_role,duplicate)
     if emit_test { return emit_replay(input,output) }
     let result = replay_request(input) ?? return debug_error("Synthetic fixture failed. Check debug.blood")
     std.sys.Stdio.write_out("${std.json.encode(result)}\n") ?? return 1u8
@@ -498,10 +548,10 @@ priv fn request_source(row: Event) -> str {
 }
 
 @derive(std.Json)
-priv struct ReplayCase { method: str, pattern: str, status: i64, stages: str }
+priv struct ReplayCase { method: str, pattern: str, status: i64, stages: str, as_role: str = "", duplicate: bool = false }
 
-priv fn replay_case(row: Event) -> ReplayCase {
-    ReplayCase { method:row.method.clone(),pattern:row.pattern.clone(),status:row.status,stages:row.stages.clone() }
+priv fn replay_case(row: Event, as_role: str = "", duplicate: bool = false) -> ReplayCase {
+    ReplayCase { method:row.method.clone(),pattern:row.pattern.clone(),status:row.status,stages:row.stages.clone(),as_role:as_role.clone(),duplicate }
 }
 
 priv fn emit_replay(input: ReplayCase, output: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
@@ -509,7 +559,8 @@ priv fn emit_replay(input: ReplayCase, output: str) -> u8 needs { std.sys.Fs, st
     if fixture.contains("\"#####") { return debug_error("Unexpected fixture delimiter") }
     let hash = std.enc.hex_32(std.crypto.sha256(fixture))
     let name = hash[0..12].clone()
-    let code = "namespace app\n\ntest \"synthetic request $name\" {\n    provide { WebTests } {\n        let input = std.json.decode<ReplayCase>(r#####\"${fixture}\"#####)?\n        let result = replay_request(input)?\n        assert result.status_match\n        assert result.stage_match\n    }\n}\n"
+    let assertions = if !input.as_role.is_empty() || input.duplicate { "        assert result.matched\n" } else { "        assert result.status_match\n        assert result.stage_match\n" }
+    let code = "namespace app\n\ntest \"synthetic request $name\" {\n    provide { WebTests } {\n        let input = std.json.decode<ReplayCase>(r#####\"${fixture}\"#####)?\n        let result = replay_request(input)?\n$assertions    }\n}\n"
     if output.is_empty() { std.sys.Stdio.write_out(code) ?? return 1u8 }
     else {
         if !output.ends_with("_tests.blood") || output.len() > 80 { return debug_error("Expected a local NAME_tests.blood filename") }
@@ -532,6 +583,16 @@ priv fn debug_ready() -> bool needs { sql.Db } fails { sql.Error } {
 
 @derive(sql.Row)
 priv struct EventMarker { seq: i64, request_id: str, marks: str }
+
+test "replay variations test anonymous denial in isolated memory" {
+    provide { WebTests } {
+        let input = ReplayCase { method:"GET", pattern:"/auth/me", status:200, stages:"SignedIn", as_role:"anonymous" }
+        let result = replay_request(input)?
+        assert result.variation == "as:anonymous"
+        assert result.actual == 401
+        assert result.matched
+    }
+}
 
 test "standalone attempts persist without a request link" {
     provide { WebTests } {
