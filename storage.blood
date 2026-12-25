@@ -173,6 +173,8 @@ pub fn begin_upload(space: str, account: i64, scope: i64, input: UploadRequest) 
     let url = Storage.upload_url(key,size)?
     if url.is_empty() { return .Some(UploadGrant { driver,token:"",url:"",expires:0 }) }
     let expires = job_clock()+300
+    let now = job_clock()
+    if sql"SELECT count(*) FROM rain_uploads WHERE account_id=$account AND expires>$now".scalar<i64>()? >= 32 { return .None }
     track_object(key,expires+3600)?
     let _ = sql"INSERT INTO rain_uploads(token,driver,space,account_id,scope_id,filename,byte_size,checksum,expires) VALUES($token,$driver,$space,$account,$scope,$name,$size,$hash,$expires)".exec()?
     .Some(UploadGrant { driver,token,url,expires })
@@ -347,7 +349,11 @@ priv fn storage_command(args: Vec<str>) -> u8 needs { Storage, sql.Db, std.sys.C
             let key = item.object_key.clone()
             match try Storage.remove(key) {
                 .Ok(_) => { removed += sql"DELETE FROM rain_gc WHERE object_key=$key".exec()? },
-                .Err(_) => { failed += 1 },
+                .Err(_) => {
+                    failed += 1
+                    let retry_due = now + 300
+                    let _ = sql"UPDATE rain_gc SET due=$retry_due WHERE object_key=$key".exec()?
+                },
             }
         }
     } else if args.len() != 1 {
@@ -429,10 +435,13 @@ priv fn process_variants(job: Job) -> bool needs { Storage, sql.Db, std.sys.Cloc
     finish_job(job,at,"")?
 }
 
+@derive(sql.Row)
+priv struct FileMeta { filename: str, checksum: str }
+
 pub fn image_variant(space: str, id: i64, kind: Variant) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let edge = match kind { .Thumbnail => 240u32, .Preview => 800u32 }
     let variant = "png-$edge"
-    let .Some(file) = sql"SELECT filename,checksum,payload FROM rain_files WHERE space=$space AND record_id=$id".query_opt<StoredFile>()? else { return http.Response.empty(404) }
+    let .Some(file) = sql"SELECT filename,checksum FROM rain_files WHERE space=$space AND record_id=$id".query_opt<FileMeta>()? else { return http.Response.empty(404) }
     if !image_name(file.filename) { return http.Response.empty(415) }
     let checksum = file.checksum.clone()
     let .Some(hit) = sql"SELECT payload FROM rain_variants WHERE space=$space AND record_id=$id AND checksum=$checksum AND variant=$variant".scalar_opt<Vec<u8>>()? else {

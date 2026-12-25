@@ -26,7 +26,7 @@ priv layer RainApp: http.App needs { sql.Db } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let routes = endpoints()
         for i in 0..routes.len() {
-            b.add_endpoint(routes[i], i.to_u32())?
+            b.add_endpoint(routes[i].with_max_body(65536), i.to_u32())?
         }
     }
 
@@ -134,7 +134,17 @@ pub fn main() -> u8 {
             if production {
                 let parts = value.split("?")
                 if parts.len() == 2 {
-                    for param in parts[1].split("&") { if param == "sslmode=verify-full" { pg_tls_ok = true } }
+                    let ssl_count = 0i64
+                    let ssl_valid = false
+                    for param in parts[1].split("&") {
+                        let key = if (try std.text.split_once(param,"=")) is .Ok(pair) { std.text.lower(pair.before) } else { std.text.lower(param) }
+                        if key.contains("%") { ssl_count = 2; break }
+                        if key == "sslmode" {
+                            ssl_count += 1
+                            if param == "sslmode=verify-full" { ssl_valid = true }
+                        }
+                    }
+                    pg_tls_ok = ssl_count == 1 && ssl_valid
                 }
             }
             if std.sys.Env.var("RAIN_DB").is_some() || value.contains("#") || (!value.starts_with("postgres://") && !value.starts_with("postgresql://")) || !pg_tls_ok {

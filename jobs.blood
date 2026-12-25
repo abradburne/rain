@@ -226,7 +226,8 @@ priv fn jobs_command(args: Vec<str>) -> u8 needs { sql.Db, std.sys.Clock, std.sy
         let seen = sql"SELECT coalesce(max(seen_at),0) FROM rain_workers WHERE $value='' OR queue='' OR queue=$value".scalar<i64>()?
         let healthy = seen > 0 && seen >= now - 30
         let counts = sql"SELECT queue,state,count(*) AS total,min(run_at) AS oldest_due FROM rain_jobs WHERE $value='' OR queue=$value GROUP BY queue,state ORDER BY queue,state".query_as<QueueCount>()?
-        result = "{\"schema_version\":1,\"ok\":$healthy,\"healthy\":$healthy,\"last_seen\":$seen,\"now\":$now,\"counts\":${std.json.encode(counts)}}"
+        let status_ok = if action == "health" { healthy } else { true }
+        result = "{\"schema_version\":1,\"ok\":$status_ok,\"healthy\":$healthy,\"last_seen\":$seen,\"now\":$now,\"counts\":${std.json.encode(counts)}}"
         if action == "health" && !healthy { std.sys.Stdio.write_out("$result\n") ?? return 1u8; return 1u8 }
     } else if action == "schedules" {
         let plans: Vec<ScheduleInfo> = []
@@ -258,15 +259,16 @@ priv fn jobs_command(args: Vec<str>) -> u8 needs { sql.Db, std.sys.Clock, std.sy
         }
         result = "{\"schema_version\":1,\"ok\":true,\"scheduled\":$queued}"
     } else if action == "worker" {
-        let last = 0i64
+        let last_mono = 0u64
         loop {
+            let mono = std.sys.Clock.now()
             let at = job_clock()
-            if at - last >= 5 {
+            if last_mono == 0 || mono - last_mono >= 5000000000 {
                 heartbeat(value,at) catch {
                     sql.Error.Busy => { std.sys.Clock.sleep(std.time.millis(50)); continue },
                     err => fail err,
                 }
-                last = at
+                last_mono = mono
             }
             let report = run_one(value,at) catch {
                 sql.Error.Busy => { std.sys.Clock.sleep(std.time.millis(50)); continue },

@@ -53,6 +53,7 @@ priv struct Credentials {
 @derive(sql.Row)
 priv struct CredentialRow {
     id: i64,
+    name: str,
     salt: str,
     digest: str,
 }
@@ -64,7 +65,7 @@ priv fn registration_mode(production: bool) -> str needs { std.sys.Env } {
 
 priv fn access_schema() needs { sql.Db } fails { sql.Error } {
     infrastructure("CREATE TABLE IF NOT EXISTS rain_recoveries(account_id INTEGER PRIMARY KEY REFERENCES rain_accounts(id) ON DELETE CASCADE,token TEXT NOT NULL UNIQUE,expires INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS rain_recovery_expiry ON rain_recoveries(expires)")?
-    infrastructure("CREATE TABLE IF NOT EXISTS rain_suspended(account_id INTEGER PRIMARY KEY REFERENCES rain_accounts(id) ON DELETE CASCADE); CREATE TABLE IF NOT EXISTS rain_access(token TEXT PRIMARY KEY,account_id INTEGER NOT NULL REFERENCES rain_accounts(id) ON DELETE CASCADE,seen_at INTEGER NOT NULL,expires INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS rain_access_account ON rain_access(account_id); CREATE INDEX IF NOT EXISTS rain_access_expiry ON rain_access(expires); CREATE TABLE IF NOT EXISTS rain_invites(token TEXT PRIMARY KEY, expires INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS rain_attempts(subject TEXT PRIMARY KEY, minute INTEGER NOT NULL, hits INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS rain_runtime(version INTEGER PRIMARY KEY)")?
+    infrastructure("CREATE TABLE IF NOT EXISTS rain_suspended(account_id INTEGER PRIMARY KEY REFERENCES rain_accounts(id) ON DELETE CASCADE); CREATE TABLE IF NOT EXISTS rain_access(token TEXT PRIMARY KEY,account_id INTEGER NOT NULL REFERENCES rain_accounts(id) ON DELETE CASCADE,seen_at INTEGER NOT NULL,expires INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS rain_access_account ON rain_access(account_id); CREATE INDEX IF NOT EXISTS rain_access_expiry ON rain_access(expires); CREATE TABLE IF NOT EXISTS rain_invites(token TEXT PRIMARY KEY, expires INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS rain_attempts(subject TEXT PRIMARY KEY, minute INTEGER NOT NULL, hits INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS rain_attempts_minute ON rain_attempts(minute); CREATE TABLE IF NOT EXISTS rain_runtime(version INTEGER PRIMARY KEY)")?
 }
 
 priv fn active_account(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
@@ -259,24 +260,44 @@ priv fn charge(subject: str, minute: i64, limit: i64) -> bool needs { sql.Db } f
     hits <= limit
 }
 
-priv fn client_bucket(req: http.Request) -> str {
+priv fn normalize_ip(raw: str) -> str {
+    let host = raw.trim().clone()
+    if host.starts_with("[") {
+        if (try std.text.split_once(host[1..],"]")) is .Ok(pair) { host = pair.before.clone() }
+    }
+    let colons: Vec<str> = host.split(":")
+    if colons.len() == 2 && !host.contains("::") { return colons[0].clone() }
+    if colons.len() > 2 {
+        let prefix: Vec<str> = []
+        for i in 0..colons.len() {
+            if i == 4 { break }
+            prefix.push(colons[i].clone())
+        }
+        return std.text.join(prefix,":")
+    }
+    host
+}
+
+priv fn client_bucket(req: http.Request) -> str needs { Cookies } {
+    if !Cookies.secure() { return "local" }
     let forwarded = req.header("x-forwarded-for") ?? ""
     if !forwarded.is_empty() {
         let parts = forwarded.split(",")
         let i = parts.len()
         while i > 0 {
             i -= 1
-            let candidate = parts[i].trim()
-            if !candidate.is_empty() { return candidate.clone() }
+            let candidate = normalize_ip(parts[i])
+            if !candidate.is_empty() { return candidate }
         }
     }
-    let real = (req.header("x-real-ip") ?? "").trim()
-    if !real.is_empty() { return real.clone() }
+    let real = normalize_ip(req.header("x-real-ip") ?? "")
+    if !real.is_empty() { return real }
     "local"
 }
 
 priv fn admit_credential(client: str, name: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
     let minute = now/60
+    if !charge("service",minute,300)? { return false }
     if !charge(fingerprint("ip/$client"),minute,60)? { return false }
     charge(fingerprint("cred/$client/${std.text.lower(name)}"),minute,6)?
 }
@@ -332,7 +353,10 @@ priv fn runtime_report() -> str needs { sql.Db } fails { sql.Error } {
 }
 
 priv fn web_schema() needs { sql.Db } fails { sql.Error } {
-    infrastructure("CREATE TABLE IF NOT EXISTS rain_accounts(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, salt TEXT NOT NULL, digest TEXT NOT NULL); CREATE TABLE IF NOT EXISTS rain_sessions(token TEXT PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES rain_accounts(id), expires INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS rain_expiry ON rain_sessions(expires)")?
+    infrastructure("CREATE TABLE IF NOT EXISTS rain_accounts(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, salt TEXT NOT NULL, digest TEXT NOT NULL); CREATE TABLE IF NOT EXISTS rain_sessions(token TEXT PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES rain_accounts(id) ON DELETE CASCADE, expires INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS rain_expiry ON rain_sessions(expires)")?
+    if sql.Db.dialect() is .Postgres {
+        infrastructure("CREATE UNIQUE INDEX IF NOT EXISTS rain_accounts_lower ON rain_accounts(lower(name))")?
+    }
     access_schema()?
     infrastructure("CREATE TABLE IF NOT EXISTS rain_writes(token TEXT PRIMARY KEY,account_id INTEGER NOT NULL REFERENCES rain_accounts(id) ON DELETE CASCADE,signature TEXT NOT NULL,result_id INTEGER NOT NULL,expires INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS rain_write_expiry ON rain_writes(expires)")?
     infrastructure("CREATE TABLE IF NOT EXISTS rain_flash(token TEXT PRIMARY KEY,message TEXT NOT NULL,expires INTEGER NOT NULL)")?
@@ -687,14 +711,14 @@ priv const BROWSER: str = r####"<script>
   const attempts=new WeakMap()
   const newWriteKey=()=>crypto.randomUUID()
   async function submit(form,button,options={}) {
-    const action=local(button?.getAttribute('formaction')||form.action)
+    const action=local(button?.getAttribute('formaction')||form.getAttribute('action')||location.href)
     const fields=new FormData(form,button||undefined)
     const data=options.body?{...options.body}:Object.fromEntries(fields)
     delete data._csrf
     delete data._idempotency
     if(action.pathname==='/auth/login')delete data.invitation
     const method=form.dataset.method||'POST'
-    const headers={'Content-Type':'application/json','X-Rain-Form':'true'}
+    const headers={'Content-Type':'application/json','X-Rain-Form':(form.dataset.redirect||form.dataset.visit)?'navigate':'true'}
     const keys=fields.getAll('_idempotency'),field=form.elements.namedItem('_idempotency')
     if(field||keys.length){
       if(method!=='POST'||!(field instanceof HTMLInputElement)||keys.length!==1||!keys[0]||fields.getAll('_csrf').length!==1)
@@ -992,7 +1016,8 @@ pub fn write_once<T>(
         if grant.is_none() { return .Denied }
         token = fingerprint("rain/write/key/$account/$operation/$raw")
         let input = canonical()
-        let signature = fingerprint("rain/write/input/$account/$operation/$raw/$input")
+        let path = std.text.from_utf8_slice(req.path()) ?? ""
+        let signature = fingerprint("rain/write/input/$account/$operation/$path/$raw/$input")
         let expires = now+86400
         // A losing UPSERT waits for the winner and locks its receipt until
         // our transaction ends. A rollback leaves no claim to strand a retry.
@@ -1045,7 +1070,7 @@ pub fn write_response<T: std.Json>(req: http.Request, outcome: WriteOutcome<T>, 
         }
         http.Response.empty(303).with_header("Location",location)
     } else {
-        if (req.header("x-rain-form") ?? "") == "true" && !replayed && !message.is_empty() {
+        if (req.header("x-rain-form") ?? "") == "navigate" && !replayed && !message.is_empty() {
             optional_flash(flash_key(req),message)
         }
         match outcome {
@@ -1078,7 +1103,7 @@ priv fn repeated_header(req: http.Request, name: str) -> bool {
 }
 
 priv fn ambiguous_request(req: http.Request) -> bool {
-    if repeated_header(req,"cookie") || repeated_header(req,"authorization") { return true }
+    if repeated_header(req,"cookie") || repeated_header(req,"authorization") || repeated_header(req,"x-forwarded-for") || repeated_header(req,"x-real-ip") { return true }
     if req.route_id() == 900005 {
         return repeated_header(req,"origin") || repeated_header(req,"upgrade") || repeated_header(req,"sec-websocket-key") || repeated_header(req,"sec-websocket-version")
     }
@@ -1244,7 +1269,7 @@ priv fn recover_account(req: http.Request, raw: str) -> http.Response
     let now = web_now()
     if !admit_credential(client_bucket(req),name,now)? { return http.Response.error_json(429,"rate_limit","Try again next minute") }
     let token = fingerprint(input.code)
-    let .Some(id) = sql"SELECT r.account_id FROM rain_recoveries r JOIN rain_accounts a ON a.id=r.account_id WHERE r.token=$token AND r.expires>$now AND a.name=$name".scalar_opt<i64>()? else { return invalid_recovery() }
+    let .Some(id) = sql"SELECT r.account_id FROM rain_recoveries r JOIN rain_accounts a ON a.id=r.account_id WHERE r.token=$token AND r.expires>$now AND lower(a.name)=lower($name)".scalar_opt<i64>()? else { return invalid_recovery() }
     let salt = nonce()?
     let digest = password_hash(input.password,salt)?
     let seed = nonce()?
@@ -1272,6 +1297,7 @@ priv fn authenticate(req: http.Request, register: bool, registration: str) -> ht
     if !fields.errors.is_empty() { return fields.response() }
     if !admit_credential(client_bucket(req),name,web_now())? { return http.Response.error_json(429,"rate_limit","Try again next minute") }
     let id: i64 = 0
+    let display_name = name.clone()
     let verified_salt = ""
     if register {
         let invitation = c.invitation ?? ""
@@ -1285,23 +1311,25 @@ priv fn authenticate(req: http.Request, register: bool, registration: str) -> ht
             }
         })?
     } else {
-        let row = sql"SELECT id,salt,digest FROM rain_accounts WHERE name=$name".query_opt<CredentialRow>()?
-        let candidate = row ?? CredentialRow { id: 0, salt: "unregistered", digest: "" }
+        let row = sql"SELECT id,name,salt,digest FROM rain_accounts WHERE lower(name)=lower($name)".query_opt<CredentialRow>()?
+        let candidate = row ?? CredentialRow { id: 0, name: "", salt: "unregistered", digest: "" }
         let digest = password_hash(c.password, candidate.salt)?
         if !std.crypto.ct_eq(digest, candidate.digest) || candidate.id <= 0 {
             return http.Response.error_json(401,"credentials","Incorrect name or password")
         }
         verified_salt = candidate.salt.clone()
+        display_name = candidate.name.clone()
         id = candidate.id
     }
     if id == 0 { return http.Response.error_json(403,"invitation","A valid invitation is required") }
     let .Some(raw) = Sessions.issue(id,verified_salt)? else { return http.Response.error_json(401,"credentials","Incorrect name or password") }
     let previous = session_key(req)
     if !previous.is_empty() { Sessions.revoke(previous)?; Live.revoke(previous) }
-    if form_request(req) || (req.header("x-rain-form") ?? "") == "true" {
+    let rain_form = req.header("x-rain-form") ?? ""
+    if form_request(req) || rain_form == "true" || rain_form == "navigate" {
         optional_flash(fingerprint("session/$raw"),if register { "Account created" } else { "Signed in" })
     }
-    let response = if form_request(req) { http.Response.empty(303).with_header("Location","/") } else { http.Response.json(200, Principal { id, name }) }
+    let response = if form_request(req) { http.Response.empty(303).with_header("Location","/") } else { http.Response.json(200, Principal { id, name: display_name }) }
     clear_guest(response.with_header("Set-Cookie",browser_cookie("rain_session",raw,28800)))
 }
 
@@ -1553,6 +1581,7 @@ priv struct Peer {
 pub service Live {
     fn revoke(token: str)
     fn reserve(id: http.ConnId, move watch: Watch) -> bool
+    fn cancel(id: http.ConnId)
     fn attach(move conn: http.DetachedConn)
     fn pump()
 }
@@ -1566,7 +1595,7 @@ priv fn subscribed(w: Watch) -> bool needs { Sessions, sql.Db } {
 
 priv fn pump_peer(mut p: Peer, now: u64, t: http.SocketTransport) -> bool needs { Sessions, std.sys.Net, sql.Db } {
     if p.stalled_until != 0 && now >= p.stalled_until { return false }
-    if p.dirty || now - p.checked >= 5000 {
+    if (p.dirty && p.tx.is_empty()) || now - p.checked >= 5000 {
         if !subscribed(p.watch) { return false }
         p.checked = now
     }
@@ -1655,6 +1684,9 @@ priv layer LiveHub: Live needs { Sessions, std.sys.Net, std.sys.Clock, sql.Db } 
             s.pending.insert(id.slot,PendingSocket { generation:id.gen,watch:watch.clone() })
             true
         }
+    }
+    fn cancel(id: http.ConnId) {
+        state.with { s => let _ = take_watch(mut s.pending,id) }
     }
     fn attach(move conn: http.DetachedConn) {
         let (id,fd,rx) = http.DetachedConn.into_raw(move conn)
@@ -1773,10 +1805,13 @@ priv layer RainStream(instance: str, expected: str, authority: str, recording: b
             let key = req.header("sec-websocket-key") ?? ""
             if req.method() == .Get && req.head().is_upgrade() && std.text.lower(req.header("upgrade") ?? "") == "websocket"
                 && (req.header("sec-websocket-version") ?? "") == "13" && !http.websocket_accept_key(key).is_empty()
-                && parse_watch(raw,account,token) is .Some(watch) && subscribed(watch) && Live.reserve(id, watch.clone()) && http.write_websocket_upgrade(mut tx,key,"",date) {
-                if recording { record_request(req,request_id,queries,101,(std.sys.Clock.now()-start)/1000) catch { err => trace_write_failed(err) } }
-                observe(start,route,101,request_id)
-                return .UpgradeDetach
+                && parse_watch(raw,account,token) is .Some(watch) && subscribed(watch) && Live.reserve(id, watch.clone()) {
+                if http.write_websocket_upgrade(mut tx,key,"",date) {
+                    if recording { record_request(req,request_id,queries,101,(std.sys.Clock.now()-start)/1000) catch { err => trace_write_failed(err) } }
+                    observe(start,route,101,request_id)
+                    return .UpgradeDetach
+                }
+                Live.cancel(id)
             }
             forbidden()
         } else if recording {
@@ -1794,7 +1829,7 @@ priv layer RainStream(instance: str, expected: str, authority: str, recording: b
         http.write_response(mut tx,protect_response(move response).with_header("X-Request-ID",request_id),date,close,mode)
         .Respond
     }
-    fn on_stream_close(_id: http.ConnId, _reason: http.StreamCloseReason) {}
+    fn on_stream_close(id: http.ConnId, _reason: http.StreamCloseReason) { Live.cancel(id) }
     fn on_upgrade_detach(move detached: http.DetachedConn) { Live.attach(move detached) }
 }
 
@@ -3301,7 +3336,7 @@ priv fn install_web() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.
     if std.sys.Fs.exists("rain_web.blood")? { return reject("Web runtime already present. See rain inspect")? }
     if std.sys.Fs.read_text("main.blood")? != MAIN_TEXT { return reject("Custom main.blood. Install in a new app first and merge your changes")? }
     if std.sys.Fs.read_text("rain_jobs.blood")? != JOBS_TEXT { return reject("Generated jobs runtime changed")? }
-    for path in ["rain_debug.blood","debug.blood","storage.blood","rain_storage.blood","rain_content.blood","web.json","views/layout.rain","views/logout.rain","views/home.rain","views/signin.rain","web_app.blood","rain_views.blood"] {
+    for path in ["rain_debug.blood","debug.blood","storage.blood","rain_storage.blood","rain_content.blood","web.json","views/layout.rain","views/logout.rain","views/home.rain","views/signin.rain","web_app.blood","rain_views.blood","rain_client.ts"] {
         if std.sys.Fs.exists(path)? { return reject("Refusing to overwrite $path")? }
     }
     if std.sys.Fs.exists("views")? {

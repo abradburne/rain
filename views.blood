@@ -71,9 +71,11 @@ priv fn compile_template(name: str, src: str, mut scripts: Vec<str>, mut styles:
     let i: u64 = 0
     while i < src.len() {
         if src.byte(i) == '<' {
+            if lower[i..].starts_with("<?") { return .None }
             if lower[i..].starts_with("<!--") {
+                if lower[i..].starts_with("<!-->") || lower[i..].starts_with("<!--->") { return .None }
                 let end = lower.find_from("-->",i+4) ?? return .None
-                if binding_in(src[i..end]) { return .None }
+                if lower[i..end+3].contains("--!>") || binding_in(src[i..end]) { return .None }
                 i = end+3
                 continue
             }
@@ -180,7 +182,7 @@ priv fn views(check: bool, quiet: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio 
     let style_hashes = std.text.join(styles," ")
     if hashes.len() + style_hashes.len() > 4096 { return reject("Too many inline scripts or styles. Move shared assets to same-origin files")? }
     let style_src = if style_hashes.is_empty() { "'self'" } else { "'self' $style_hashes" }
-    output.push("\npriv const VIEW_POLICY: str = \"default-src 'self'; base-uri 'none'; frame-ancestors 'none'; frame-src 'none'; object-src 'none'; form-action 'self'; img-src 'self' data: blob:; style-src $style_src; script-src 'self' $hashes; script-src-attr 'none'\"\n")
+    output.push("\npriv const VIEW_POLICY: str = \"default-src 'self'; base-uri 'none'; frame-ancestors 'none'; frame-src 'none'; object-src 'none'; form-action 'self'; img-src 'self' data: blob:; style-src $style_src; connect-src 'self' https: http://127.0.0.1:*; script-src 'self' $hashes; script-src-attr 'none'\"\n")
     let digest = std.enc.hex_32(std.crypto.sha256("$runtime$output"))
     output.push("\npriv const VIEW_VERSION: str = \"$digest\"\n")
     let path = "rain_views.blood"

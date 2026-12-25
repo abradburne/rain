@@ -99,7 +99,12 @@ test "runtime check reports generated drift without changing app files" {
 }
 
 priv fn upgrade_runtime(history: Vec<Model>, dry: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    let web = std.sys.Fs.exists("web.json")? || std.sys.Fs.exists("rain_web.blood")?
+    let has_spec = std.sys.Fs.exists("web.json")?
+    let has_web = std.sys.Fs.exists("rain_web.blood")?
+    if has_spec != has_web {
+        return reject("The web runtime and web.json must both be present before upgrading.","incomplete_web","rain runtime --check")?
+    }
+    let web = has_web
     let targets: Vec<(str, str)> = [(FILE.clone(), generate(history)), ("rain_jobs.blood", if web { web_jobs() } else { JOBS_TEXT.clone() })]
     if web {
         targets.push(("rain_web.blood", WEB_RUNTIME_TEXT.clone()))
@@ -115,10 +120,23 @@ priv fn upgrade_runtime(history: Vec<Model>, dry: bool) -> u8 needs { std.sys.Fs
             updated.push(path.clone())
         }
     }
-    if !dry && web && std.sys.Fs.exists("views")? {
-        if views(false,true)? != 0 { return 1 }
+    if web && std.sys.Fs.exists("views")? {
+        if dry {
+            if views(true,true)? != 0 { updated.push("rain_views.blood"); updated.push("rain_client.ts") }
+        } else {
+            if views(false,true)? != 0 { return 1 }
+        }
+    } else if !web && std.sys.Fs.exists("rain_client.ts")? {
+        if project(history) is .Some(models) && bindings(openapi(render(models)),false) is .Some(out) {
+            let current = std.sys.Fs.read_text("rain_client.ts")?
+            if current != out.client {
+                if !dry { std.sys.Fs.write_atomic("rain_client.ts", std.bytes.of_str(out.client))? }
+                updated.push("rain_client.ts")
+            }
+        }
     }
-    let entry_changed = web && std.sys.Fs.exists("main.blood")? && std.sys.Fs.read_text("main.blood")? != web_main()
+    let expected_entry = if web { web_main() } else { MAIN_TEXT.clone() }
+    let entry_changed = std.sys.Fs.exists("main.blood")? && std.sys.Fs.read_text("main.blood")? != expected_entry
     let next = if dry { "rain upgrade" } else if entry_changed { "rain entrypoint --source" } else { "rain verify" }
     emit("{\"schema_version\":1,\"ok\":true,\"dry_run\":$dry,\"updated\":${std.json.encode(updated)},\"entrypoint_review_needed\":$entry_changed,\"next\":\"$next\"}")?
 }
@@ -145,7 +163,7 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
     if args[0] == "content" && args.len() == 2 && args[1] == "--source" { std.sys.Stdio.write_out(CONTENT_TEXT)?; return 0 }
     if args[0] == "content" && args.len() == 1 { return emit(CONTENT_INFO)? }
     if args[0] == "jobs" && args.len() == 2 && args[1] == "--source" { std.sys.Stdio.write_out(if std.sys.Fs.exists("rain_web.blood")? { web_jobs() } else { JOBS_TEXT.clone() })?; return 0 }
-    if args[0] == "entrypoint" && args.len() == 2 && args[1] == "--source" { std.sys.Stdio.write_out(web_main())?; return 0 }
+    if args[0] == "entrypoint" && args.len() == 2 && args[1] == "--source" { std.sys.Stdio.write_out(if std.sys.Fs.exists("rain_web.blood")? { web_main() } else { MAIN_TEXT.clone() })?; return 0 }
     if args[0] == "models" && args.len() == 2 && args[1] == "--source" { std.sys.Stdio.write_out(generate(history))?; return 0 }
     if args[0] == "upgrade" && (args.len() == 1 || (args.len() == 2 && args[1] == "--dry-run")) {
         return upgrade_runtime(history, args.len() == 2)?

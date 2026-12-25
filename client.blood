@@ -135,14 +135,20 @@ priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings
     let links = ""
     let calls = ""
     let it = paths.fields()
+    let seen_paths: Vec<str> = []
     while it.next(paths) is .Some(entry) {
         let path = entry.key_str()
+        if seen_paths.contains(path) { return .None }
+        seen_paths.push(path.clone())
         let socket = path == "/live/{topic}"
         if !socket && !route_path(path) { return .None }
         if !entry.value.is_object() { return .None }
         let operations = entry.value.fields()
+        let seen_verbs: Vec<str> = []
         while operations.next(entry.value) is .Some(pair) {
             let verb = pair.key_str()
+            if seen_verbs.contains(verb) { return .None }
+            seen_verbs.push(verb.clone())
             if verb == "parameters" { continue }
             let method = match verb {
                 "get" => "Get", "put" => "Put", "post" => "Post", "delete" => "Delete",
