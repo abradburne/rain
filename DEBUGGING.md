@@ -1,5 +1,7 @@
 # Debugging a Rain web app
 
+Audit requires a successful owner fixture before scoring SQL use. Check scenario counts and actual statuses. Repair the editable debug.blood fixture if a parent or target account is missing.
+
 Rain 0.0.3 · Blood 0.0.22 · [Example app](https://github.com/abradburne/ember-rain)
 
 A 403 might come from the browser origin, CSRF or an application policy. Start with the failed request's `X-Request-ID` header or a `request_id` in the server log. The generated TypeScript client carries this value as `RainError.requestId` when present.

@@ -50,6 +50,8 @@ priv struct SymbolHash {
     name: str,
     file: str,
     hash: str,
+    kind: str = "fn",
+    line: u64 = 0,
 }
 
 @derive(std.Json)
@@ -117,18 +119,14 @@ priv fn skip_workspace_dir(name: str) -> bool {
     name == ".blood" || name == ".git" || name == "node_modules" || name.starts_with(".")
 }
 
-priv fn collect_workspace_files(dir: str, prefix: str, mut files: Vec<str>, depth: u64) needs { std.sys.Fs } {
-    if depth > 8 { return }
-    let entries = match try std.sys.Fs.list(dir) {
-        .Ok(v) => v,
-        .Err(_) => return,
-    }
+priv fn collect_workspace_files(dir: str, prefix: str, mut files: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
     for entry in entries {
         if entry.name.is_empty() || entry.name == "." || entry.name == ".." { continue }
         let rel = if prefix.is_empty() { entry.name.clone() } else { "$prefix/${entry.name}" }
         if entry.kind == .Dir {
             if !skip_workspace_dir(entry.name) {
-                collect_workspace_files(rel, rel, mut files, depth + 1)
+                collect_workspace_files(rel, rel, mut files)?
             }
             continue
         }
@@ -142,21 +140,12 @@ priv fn collect_workspace_files(dir: str, prefix: str, mut files: Vec<str>, dept
 // Any edit to a transitive helper, slice, generated file or compiler upgrade invalidates the cache deterministically.
 priv fn workspace_digest(compiler_hash: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let files: Vec<str> = []
-    collect_workspace_files(".", "", mut files, 0)
-    if files.is_empty() {
-        collect_workspace_files("", "", mut files, 0)
-    }
-    if files.is_empty() {
-        for known in ["web.json","package.lock","main.blood","web_app.blood","models.blood","jobs.blood","debug.blood","storage.blood","rain_generated.blood","rain_web.blood","rain_views.blood","rain_contract.blood","rain_jobs.blood","rain_storage.blood","rain_content.blood","rain_debug.blood","gen/rain_generated.blood","gen/rain_web.blood","gen/rain_views.blood","gen/rain_contract.blood","gen/rain_jobs.blood","gen/rain_storage.blood","gen/rain_content.blood","gen/rain_debug.blood"] {
-            if std.sys.Fs.exists(known)? { files.push(known.clone()) }
-        }
-    }
+    collect_workspace_files(".", "", mut files)?
     files.sort()
-    let manifest = "rain-callees-v4\n$compiler_hash\n"
+    let manifest = "rain-callees-v5\n$compiler_hash\n"
     for name in files {
-        if (try digest(name)) is .Ok(h) {
-            manifest.push("$name:$h\n")
-        }
+        let h = digest(name)?
+        manifest.push("$name:$h\n")
     }
     std.enc.hex_32(std.crypto.sha256(manifest))
 }
@@ -741,13 +730,13 @@ priv fn collect_compiler_evidence(op_ids: Vec<str>, models: Vec<Model>) -> Compi
         }
     }
     let can_cache = !info.compiler.is_empty()
-    let before_digest = workspace_digest(info.compiler)?
+    let before_digest = workspace_digest("${info.compiler}/${info.capabilities.map_hashes}")?
     if can_cache && load_callees_cache(before_digest)? is .Some(cached) {
         return cached
     }
     let roots: Vec<str> = ["app.web_allowed","app.web_action","app.perform_job","app.schedules","app.web_page","app.web_subscribe"]
     for _attempt in 0..2 {
-        let start_digest = workspace_digest(info.compiler)?
+        let start_digest = workspace_digest("${info.compiler}/${info.capabilities.map_hashes}")?
         let .Some(items) = invoke_callees(roots) else {
             return CompilerEvidence {
                 status:"unavailable",
@@ -757,9 +746,35 @@ priv fn collect_compiler_evidence(op_ids: Vec<str>, models: Vec<Model>) -> Compi
         }
         let empty_fixtures: Map<str, CalleeItem> = Map.new()
         let ev = assemble_evidence(items, op_ids, models, true, empty_fixtures)
-        let end_digest = workspace_digest(info.compiler)?
+        if info.capabilities.map_hashes == 1 && ev.status == "complete" {
+            let argv: Vec<str> = ["blood","--json","map","--all"]
+            let files: Vec<str> = []
+            collect_workspace_files(".", "", mut files)?
+            files.sort()
+            for file in files {
+                if app_source(file) { argv.push(file.clone()) }
+            }
+            if argv.len() > 4 {
+                let listing = captured_stdout(argv) ?? "[]"
+                let rows = std.json.decode<Vec<SymbolHash>>(listing) ?? []
+                if rows.is_empty() {
+                    ev.status = "incomplete"
+                    ev.error_code = "definition_inventory_failed"
+                    ev.error_message = "Cannot map application definitions."
+                }
+                for row in rows {
+                    if !app_source(row.file) || row.hash.len() != 64 { continue }
+                    let index = for i in 0..ev.symbol_hashes.len() {
+                        if ev.symbol_hashes[i].name == row.name { break i }
+                    } else { ev.symbol_hashes.len() }
+                    if index == ev.symbol_hashes.len() { ev.symbol_hashes.push(row.clone()) }
+                    else { ev.symbol_hashes[index] = row.clone() }
+                }
+            }
+        }
+        let end_digest = workspace_digest("${info.compiler}/${info.capabilities.map_hashes}")?
         if start_digest == end_digest {
-            if can_cache && ev.status != "unavailable" {
+            if can_cache && ev.status == "complete" {
                 save_callees_cache(end_digest, ev)?
             }
             return ev

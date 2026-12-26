@@ -41,6 +41,11 @@ test "derive_affected_defs maps changed symbols and falls back on deletions or i
     let plan = derive_affected_defs(base,edited)
     assert plan.fallback.is_empty() && plan.defs == ["app.helper_a"]
 
+    let mixed = edited.clone()
+    mixed.inputs = [SymbolHash { file:"web_app.blood",name:"web_app.blood",hash:"changed" },SymbolHash { file:"assets/app.js",name:"assets/app.js",hash:"added" }]
+    assert derive_affected_defs(base,mixed).fallback == "unmapped_input"
+    assert changed_inputs(base,mixed) == ["assets/app.js","web_app.blood"]
+
     // Removed definition forces full-suite fallback.
     let removed = base.clone()
     removed.rev = "cccccccccccc"

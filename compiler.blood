@@ -9,6 +9,7 @@ priv struct CompilerCaps {
     show_callees: u64 = 0,
     check_faults: u64 = 0,
     test_affected: u64 = 0,
+    map_hashes: u64 = 0,
 }
 
 @derive(std.Json)
@@ -16,6 +17,7 @@ priv struct CompilerInfo {
     available: bool = false,
     version: str = "",
     compiler: str = "",
+    executable: str = "",
     store_vintage: str = "",
     capabilities: CompilerCaps = CompilerCaps {},
     error_code: str = "",
@@ -61,19 +63,22 @@ priv fn parse_compiler_info(raw: str, status: u8) -> CompilerInfo {
         return CompilerInfo {
             available:false,
             error_code:"compiler_version_invalid",
-            error_message:"blood --json --version did not report schema_version 1 and ok: true.",
+            version:property(root,"version"),compiler:property(root,"compiler"),
+            error_message:"Unsupported Blood image. Put the compiler and adjacent std-store from the Rain quickstart first on PATH. Run rain version to verify capabilities.",
         }
     }
     let caps = CompilerCaps {}
     if root.get("capabilities") is .Some(c) {
         if c.get("show_callees") is .Some(v) && v.as_u64() is .Some(n) { caps.show_callees = n }
         if c.get("check_faults") is .Some(v) && v.as_u64() is .Some(n) { caps.check_faults = n }
+        if c.get("map_hashes") is .Some(v) && v.as_u64() is .Some(n) { caps.map_hashes = n }
         if c.get("test_affected") is .Some(v) && v.as_u64() is .Some(n) { caps.test_affected = n }
     }
     CompilerInfo {
         available:true,
         version:property(root,"version"),
         compiler:property(root,"compiler"),
+        executable:property(root,"executable"),
         store_vintage:property(root,"store_vintage"),
         capabilities:caps,
     }
@@ -115,10 +120,14 @@ priv fn has_test_affected(info: CompilerInfo) -> bool {
 }
 
 priv fn compiler_summary_json(info: CompilerInfo) -> str {
-    if !info.available {
-        return "{\"available\":false,\"error_code\":${std.json.encode(info.error_code)}}"
-    }
-    "{\"available\":true,\"version\":${std.json.encode(info.version)},\"compiler\":${std.json.encode(info.compiler)},\"capabilities\":${std.json.encode(info.capabilities)}}"
+    let missing: Vec<str> = []
+    if !has_show_callees(info) { missing.push("show_callees") }
+    if !has_check_faults(info) { missing.push("check_faults") }
+    if !has_test_affected(info) { missing.push("test_affected") }
+    if info.capabilities.map_hashes != 1 { missing.push("map_hashes") }
+    let ready = missing.is_empty()
+    let next = if ready { "" } else { "Use the Blood build and std-store from the Rain quickstart on PATH, then run rain version." }
+    "{\"available\":${info.available},\"ready\":$ready,\"executable\":${std.json.encode(info.executable)},\"version\":${std.json.encode(info.version)},\"compiler\":${std.json.encode(info.compiler)},\"capabilities\":${std.json.encode(info.capabilities)},\"missing_v1\":${std.json.encode(missing)},\"error_code\":${std.json.encode(info.error_code)},\"next\":${std.json.encode(next)}}"
 }
 
 test "capability discovery validates schema, ok flag, and each capability independently" {

@@ -254,6 +254,20 @@ priv fn derive_affected_defs(before: SemanticSnapshot, after: SemanticSnapshot) 
         if !same { route_changed = true }
     }
 
+    for file in changed_inputs(before,after) {
+        let mapped = false
+        if app_source(file) {
+            for sym in after.symbol_hashes {
+                if sym.file == file && defs.contains(sym.name) {
+                    if sym.kind != "fn" { mapped = false; break }
+                    mapped = true
+                }
+            }
+        }
+        if !mapped {
+            return AffectedPlan { fallback:"unmapped_input", fallback_reason:"$file requires wider checks. Running all Blood tests. Run rain verify for assets and contracts." }
+        }
+    }
     if defs.is_empty() {
         if model_changed {
             return AffectedPlan {
@@ -396,6 +410,10 @@ priv fn affected_tests_report(
         return agent_error("stale_views","Views or client are stale. Run rain views.","rain views")
     }
 
+    if !listing && std.sys.Fs.exists("web.json")? {
+        let assets = verify_assets(false)?
+        if assets.status != 0 { return assets }
+    }
     let info = compiler_info()
     let rev = base_rev_in.clone()
     let plan = AffectedPlan {}

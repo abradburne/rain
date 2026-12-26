@@ -151,16 +151,65 @@ priv fn digest(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } 
     std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
 }
 
-priv fn release(count: u64) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+priv fn check_release() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let data = read_optional("rain-release.json")?
+    let .Ok(doc) = try std.json.Doc.parse(data) else { return reject("Missing or invalid receipt","invalid_release","rain release")? }
+    let root = doc.root()
+    let assets = root.get("assets")
+    if !std.sys.Fs.exists("rain-app")? || property(root,"sha256") != digest("rain-app")? ||
+       !(assets is .Some(items) && items.encode() == std.json.encode(asset_manifest()?)) {
+        return reject("Package differs from release receipt","release_mismatch","rain release")?
+    }
+    emit(r#"{"schema_version":1,"ok":true,"checked":["binary","assets"]}"#)?
+}
+
+priv fn rehearse() -> bool needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = ".blood/release-migration"
+    std.sys.Fs.create_dir_mode(dir,448u32)?
+    let ok = for i in 0..2 {
+        let cmd = std.sys.argv_command(["./rain-app","migrate"])
+        cmd.env = .Some(["RAIN_DB=$dir/test.db"])
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        let out = std.sys.Process.run_status(cmd)?
+        let .Ok(doc) = try std.json.Doc.parse(out.stdout) else { break false }
+        if !(out.status is .Code { code:0 }) || !(doc.root().get("ok") is .Some(v) && v.as_bool() == .Some(true)) ||
+           (i == 1 && !(doc.root().get("changed") is .Some(n) && n.as_u64() == .Some(0))) {
+            break false
+        }
+    } else {
+        true
+    }
+    std.sys.Fs.remove_tree(dir)?
+    ok
+}
+
+priv fn release(history: Vec<Model>, models: Vec<Model>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, CompilerEnv } fails { std.sys.IoError, std.Malformed } {
     if !std.sys.Fs.exists("package.lock")? { return reject("Commit package.lock before release","missing_lock","blood pkg lock")? }
-    if deploy(true,true)? != 0 || views(true,true)? != 0 { return 1 }
-    if run_blood(["test"],true)? != 0 { return reject("Tests failed. Run rain test --json","tests_failed","rain test --brief")? }
-    if run_blood(["check"],true)? != 0 { return reject("Blood check failed","check_failed","blood check")? }
+    let count = history.len()
+    let before = std.json.encode(source_manifest()?)
+    if deploy(true,true)? != 0 { return 1 }
+    let receipt = provide { std.sys.Stdio.Capture } {
+        let status = verify_app(["verify"],history,models)?
+        (status,std.sys.Stdio.Capture.stdout_text()?.trim().clone())
+    }
+    if receipt.0 != 0 { return write_agent(AgentReport { status:receipt.0,body:receipt.1 })? }
+    let lint: Vec<str> = ["lint"]
+    for input in source_manifest()? {
+        let file = input.file
+        if file.ends_with(".blood") && file != "package.blood" && (!is_framework_file(file) || file == gen_path(FILE)?) { lint.push("./$file") }
+    }
+    if run_blood(lint,true)? != 0 { return reject("Blood lint failed","lint_failed","blood lint")? }
     if run_blood(["build","-o","rain-app"])? != 0 { return reject("Release build failed","build_failed","rain build")? }
+    if !rehearse()? { return reject("Isolated SQLite migration failed","migration_failed","rain status")? }
     let binary = digest("rain-app")?
     let lock = digest("package.lock")?
     let api = digest("web.json")?
-    let manifest = "{\"ok\":true,\"schema_version\":1,\"binary\":\"rain-app\",\"sha256\":\"$binary\",\"lock_sha256\":\"$lock\",\"api_sha256\":\"$api\",\"migrations\":$count,\"checks\":[\"deploy\",\"views\",\"runtime\",\"test\",\"check\",\"build\"]}"
+    let assets = asset_manifest()?
+    if before != std.json.encode(source_manifest()?) { return reject("Inputs changed during release","stale_release","rain release")? }
+    let source = std.enc.hex_32(std.crypto.sha256(before))
+    let compiler = compiler_info()
+    let manifest = "{\"ok\":true,\"schema_version\":1,\"binary\":\"rain-app\",\"sha256\":\"$binary\",\"lock_sha256\":\"$lock\",\"api_sha256\":\"$api\",\"migrations\":$count,\"rain\":\"$RAIN_VERSION\",\"compiler\":${std.json.encode(compiler.compiler)},\"source_sha256\":\"$source\",\"assets\":${std.json.encode(assets)},\"verification\":${receipt.1},\"checks\":[\"deploy\",\"verify\",\"lint_app_and_models\",\"build\",\"sqlite_migrate_twice\"]}"
     std.sys.Fs.write_atomic("rain-release.json",std.bytes.of_str("$manifest\n"))?
     emit(manifest)?
 }

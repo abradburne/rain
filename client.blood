@@ -310,6 +310,11 @@ priv const KEY_HEADER: str = r###"  if (idempotencyKey !== undefined) {
   } else "###
 
 priv const LIVE_CLIENT: str = r###"
+export function isLiveChange(data: unknown): boolean {
+  if (typeof data !== 'string') return false
+  try { return JSON.parse(data)?.event === 'changed' }
+  catch { return false }
+}
 export type LiveTopic = number | 'me'
 function liveTopics(input: LiveTopic | readonly LiveTopic[]): string {
   const topics = Array.isArray(input) ? input : [input]
@@ -416,7 +421,7 @@ export class RainError extends Error {
   readonly data: unknown
   readonly requestId: string | null
   constructor(status: number, data: unknown, requestId: string | null = null) {
-    super('Rain HTTP ' + status)
+    super((data && typeof data === 'object' && 'message' in data && typeof data.message === 'string') ? data.message : 'Rain HTTP ' + status)
     this.status = status
     this.data = data
     this.requestId = requestId

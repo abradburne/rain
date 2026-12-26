@@ -341,7 +341,11 @@ priv fn generate_slice_source(op: IntentOp, models: Vec<Model>) -> Option<str> {
     out.push("priv fn allow_${op.id}($allow_user, _req: http.Request$id_param) -> bool needs { sql.Db } fails { sql.Error } {\n")
     out.push("    $allow_body\n}\n\n")
     out.push("priv fn handle_${op.id}(user: Principal, req: http.Request$id_param) -> http.Response needs { Authorized, Cookies, Trace, sql.Db, Live, std.sys.Clock } fails { sql.Error } {\n")
-    if op.collection && !op.res_model.is_empty() {
+    if op.collection && has_id {
+        out.push("    let _ = (user, req)\n")
+        out.push("    // Scope the query to the authorized parent before applying pagination.\n")
+        out.push("    http.Response.error_json(501, \"scope_required\", \"Implement scoped collection\")\n")
+    } else if op.collection && !op.res_model.is_empty() {
         out.push("    let _ = user\n")
         out.push("    let q = ${op.res_model}Query {}\n")
         out.push("    q.collection(req, collection_op_${op.id}())?\n")
@@ -467,6 +471,7 @@ priv fn intent_command(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) 
                 pending_slices.push((sfile.clone(), move src))
                 next_spec = move updated
                 contract_changed = true
+                policy_stubs.push("allow_${item.id}")
                 reports.push(IntentStepReport { op:"add_slice", target:item.id.clone(), effect:"slice_create", changed:true, detail:"${std.text.upper(item.method)} ${item.path} -> $sfile" })
             } else {
                 next_spec = move updated
@@ -496,16 +501,23 @@ priv fn intent_command(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) 
     }
     if web && (contract_changed || schema_changed || !pending_slices.is_empty()) && std.sys.Fs.exists("views")? {
         files.push(contract_file)
-        if !std.sys.Fs.exists(views_file)? { files.push(views_file) }
+        files.push(views_file)
         files.push(client_file.clone())
     } else if !web && schema_changed && std.sys.Fs.exists(client_file)? {
         files.push(client_file.clone())
     }
 
     if !apply {
-        return emit("{\"schema_version\":1,\"ok\":true,\"kind\":\"intent_plan\",\"base_rev\":${std.json.encode(before_snap.rev)},\"files\":${std.json.encode(files)},\"slices\":${std.json.encode(slice_files)},\"steps\":${std.json.encode(reports)},\"migrations\":${std.json.encode(migrations)},\"client_comparison\":${std.json.encode(comparison)},\"policy_stubs\":${std.json.encode(policy_stubs)},\"next\":\"rain intent apply '<JSON>' --expect-rev ${before_snap.rev}\"}")?
+        return emit("{\"schema_version\":1,\"ok\":true,\"kind\":\"intent_plan\",\"base_rev\":${std.json.encode(before_snap.rev)},\"files\":${std.json.encode(files)},\"slices\":${std.json.encode(slice_files)},\"steps\":${std.json.encode(reports)},\"migrations\":${std.json.encode(migrations)},\"client_comparison\":${std.json.encode(comparison)},\"behavior_verified\":false,\"slice_obligations\":[\"policy\",\"scope\",\"implementation\",\"validation\",\"fixture\",\"tests\"],\"policy_stubs\":${std.json.encode(policy_stubs)},\"next\":\"rain intent apply '<JSON>' --expect-rev ${before_snap.rev}\"}")?
     }
 
+    let backups: Vec<FileBackup> = []
+    for file in files { backups.push(snapshot_file(file)?) }
+    if !begin_publish(backups)? { return reject("Review .blood/rain-intent/before.json before continuing.","pending_intent","rain verify")? }
+    if std.json.encode(before_snap.inputs) != std.json.encode(source_manifest()?) {
+        std.sys.Fs.remove_tree(JOURNAL)?
+        return reject("Source changed during planning. Re-run the plan.","rev_mismatch","rain graph")?
+    }
     if schema_changed {
         ensure_parent_dir(gen_file)?
         std.sys.Fs.write_atomic(gen_file, std.bytes.of_str(generate(next_history)))?
@@ -522,6 +534,7 @@ priv fn intent_command(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) 
     } else if !web && schema_changed && std.sys.Fs.exists(client_file)? {
         if write_client(after_bound.client,false,true,after_bound.count)? != 0 { return 1 }
     }
+    std.sys.Fs.remove_tree(JOURNAL)?
     let after_rev = match build_graph(after_models,next_history)? {
         .Some(snap) => snap.rev,
         .None => before_snap.rev.clone(),
@@ -529,5 +542,5 @@ priv fn intent_command(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) 
     let next = if !slice_files.is_empty() { "Edit ${std.text.join(slice_files,", ")}, then run rain probe and rain verify --fix --detail" }
         else if !policy_stubs.is_empty() { "Authorize and handle ${std.text.join(policy_stubs,", ")} in web_app.blood, then run rain verify" }
         else { "rain verify" }
-    emit("{\"schema_version\":1,\"ok\":true,\"kind\":\"intent_apply\",\"base_rev\":${std.json.encode(before_snap.rev)},\"rev\":${std.json.encode(after_rev)},\"files\":${std.json.encode(files)},\"slices\":${std.json.encode(slice_files)},\"steps\":${std.json.encode(reports)},\"migrations\":${std.json.encode(migrations)},\"client_comparison\":${std.json.encode(comparison)},\"policy_stubs\":${std.json.encode(policy_stubs)},\"next\":${std.json.encode(next)}}")?
+    emit("{\"schema_version\":1,\"ok\":true,\"kind\":\"intent_apply\",\"base_rev\":${std.json.encode(before_snap.rev)},\"rev\":${std.json.encode(after_rev)},\"files\":${std.json.encode(files)},\"slices\":${std.json.encode(slice_files)},\"steps\":${std.json.encode(reports)},\"migrations\":${std.json.encode(migrations)},\"client_comparison\":${std.json.encode(comparison)},\"behavior_verified\":false,\"slice_obligations\":[\"policy\",\"scope\",\"implementation\",\"validation\",\"fixture\",\"tests\"],\"policy_stubs\":${std.json.encode(policy_stubs)},\"next\":${std.json.encode(next)}}")?
 }

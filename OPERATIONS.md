@@ -1,5 +1,7 @@
 # Operating Rain 0.0.3
 
+Run `rain deploy --check` and `rain release` in a trusted checkout. Keep the asset manifest and verification receipt with the binary. Compare packaged assets before serving traffic. Use Node 24 for module checks. Import `/assets/rain.js` from your browser entry point and run `rain verify --fix` to regenerate it from the public client. Full web verification runs asset checks and isolated route audits. A configured `tests/browser.mjs` receives the app binary path and must exit nonzero on failure. Check the browser status when handing off.
+
 ## Development
 
 Run these from a generated web project. Back up existing data first.
@@ -218,3 +220,5 @@ Run `./rain-app doctor` with the service environment. Follow [the debugging guid
 ## Job ownership
 
 Claims last 60 seconds. A cancelled, superseded or expired attempt cannot renew, complete or report a retry. Keep perform_job short and database-only. For work outside a transaction use the image processor as the example. Call renew_job(job,now) before the lease expires and stop if it returns false. Scope job_effect_key(job) to your deployment and operation at an idempotent receiver. The key survives retries of that job ID. A newly enqueued job receives a different ID. Cancellation cannot undo an external effect. Check queue, worker, attempt and claim_delay_s in each worker report. The delay measures time since the scheduled run time, including time awaiting lease recovery.
+
+Release lint covers authored Blood and generated models. Generated optional runtimes are checked for drift and compilation. The release binary runs two migrations on a private SQLite database with an isolated environment. Copy rain-app, rain-release.json and assets/ together. In that directory run `rain release --check` to compare binary and asset bytes with the trusted receipt. Keep production credentials separate.

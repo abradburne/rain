@@ -21,10 +21,12 @@ priv fn verification_steps(paths: Vec<str>, web: bool, deployed: bool, client: b
     let checks: Vec<str> = ["runtime"]
     if web && (full || contract) { checks.push("views+client") }
     if !web && (contract || (full && client)) { checks.push("client") }
+    if web && (full || contract) { checks.push("assets") }
     if web && (deployment || (full && deployed)) { checks.push("deploy") }
     if code || full { checks.push("check") }
     if web && (full || contract) { checks.push("graph") }
     if code || full { checks.push("test") }
+    if web && full { checks.push("audit") }
     checks
 }
 
@@ -90,6 +92,8 @@ priv fn verify_app(args: Vec<str>, history: Vec<Model>, models: Vec<Model>) -> u
     let web = has_spec || has_web
     let checks = verification_steps(paths,web,std.sys.Fs.exists("deploy")?,std.sys.Fs.exists(client_file)?)
     let scoped = !paths.is_empty()
+    let has_browser = web && std.sys.Fs.exists("tests/browser.mjs")?
+    if has_browser && !scoped { checks.push("browser") }
     if dry {
         return emit("{\"schema_version\":1,\"ok\":true,\"scoped\":$scoped,\"planned\":${std.json.encode(checks)},\"ran\":[]}")?
     }
@@ -98,6 +102,7 @@ priv fn verify_app(args: Vec<str>, history: Vec<Model>, models: Vec<Model>) -> u
         let .Some(fixed) = auto_fix_local(history,models,web)? else { return 1 }
         auto_fixed = move fixed
     }
+    let audited = 0u64
     for check in checks {
         if check == "runtime" {
             if check_runtime(generate(history),true,true)? != 0 { return 1 }
@@ -106,6 +111,23 @@ priv fn verify_app(args: Vec<str>, history: Vec<Model>, models: Vec<Model>) -> u
         } else if check == "client" {
             let .Some(routes) = bindings(openapi(render(models)),false) else { return reject("Invalid CRUD contract","invalid_contract","rain routes")? }
             if write_client(routes.client,true,true,routes.count)? != 0 { return 1 }
+        } else if check == "assets" {
+            let asset_report = verify_assets(auto_fix)?
+            if asset_report.status != 0 { return write_agent(asset_report)? }
+        } else if check == "audit" {
+            let audit = capture_dev_app(["audit"])?
+            if audit.status != 0 { return write_agent(audit)? }
+            let .Ok(doc) = try std.json.Doc.parse(audit.body) else { return reject("Invalid audit receipt","invalid_audit","rain audit")? }
+            let r = doc.root()
+            if property(r,"kind") != "audit" || !(r.get("ok") is .Some(v) && v.as_bool() == .Some(true)) ||
+               !(r.get("planned") is .Some(p) && r.get("passed") is .Some(n) && p.as_u64().is_some() && p.as_u64() == n.as_u64()) {
+                return reject("Incomplete audit evidence","invalid_audit","rain audit")?
+            }
+            if r.get("passed") is .Some(total) { audited = total.as_u64() ?? 0 }
+        } else if check == "browser" {
+            if captured_stdout(["node","tests/browser.mjs",DEV_BIN_PATH]).is_none() {
+                return reject("Browser checks failed or the runner is unavailable. Run the suite directly for details.","browser_failed","node tests/browser.mjs .blood/rain-dev")?
+            }
         } else if check == "deploy" {
             if deploy(true,true)? != 0 { return 1 }
         } else if check == "graph" {
@@ -126,20 +148,24 @@ priv fn verify_app(args: Vec<str>, history: Vec<Model>, models: Vec<Model>) -> u
         } else { return reject("Unknown verification step","unknown_check","rain verify --plan")? }
     }
     let full_checks = verification_steps([],web,std.sys.Fs.exists("deploy")?,std.sys.Fs.exists(client_file)?)
+    if has_browser { full_checks.push("browser") }
     let skipped: Vec<str> = []
     for c in full_checks { if !checks.contains(c) { skipped.push(c.clone()) } }
+    let browser_status = if !web { "not_applicable" } else if !has_browser { "not_configured" } else if scoped { "skipped" } else { "passed" }
+    let identity = compiler_info()
+    let receipt = ",\"audit_passed\":$audited,\"browser\":\"$browser_status\",\"compiler\":${std.json.encode(identity.compiler)}"
     let fixed_field = if auto_fix { ",\"auto_fixed\":${std.json.encode(auto_fixed)}" } else { "" }
     if scoped {
-        return emit("{\"schema_version\":1,\"ok\":true,\"scoped\":true,\"ran\":${std.json.encode(checks)},\"skipped\":${std.json.encode(skipped)}$fixed_field,\"note\":\"Scoped verification checked only the supplied paths. Run rain verify before handoff.\"}")?
+        return emit("{\"schema_version\":1,\"ok\":true,\"scoped\":true,\"ran\":${std.json.encode(checks)},\"skipped\":${std.json.encode(skipped)}$receipt$fixed_field,\"note\":\"Scoped verification checked only the supplied paths. Run rain verify before handoff.\"}")?
     }
-    emit("{\"schema_version\":1,\"ok\":true,\"scoped\":false,\"ran\":${std.json.encode(checks)}$fixed_field}")?
+    emit("{\"schema_version\":1,\"ok\":true,\"scoped\":false,\"ran\":${std.json.encode(checks)}$receipt$fixed_field}")?
 }
 
 test "verification narrows only known paths and deduplicates checks" {
-    assert verification_steps([],true,true,true) == ["runtime","views+client","deploy","check","graph","test"]
+    assert verification_steps([],true,true,true) == ["runtime","views+client","assets","deploy","check","graph","test","audit"]
     assert verification_steps(["deploy/app.env.example"],true,true,true) == ["runtime","deploy"]
     assert verification_steps(["rain_client.ts"],false,false,true) == ["runtime","client"]
-    assert verification_steps(["views/chat.rain","views/post.rain"],true,true,true) == ["runtime","views+client","check","graph","test"]
+    assert verification_steps(["views/chat.rain","views/post.rain"],true,true,true) == ["runtime","views+client","assets","check","graph","test"]
     assert verification_steps(["deploy/../main.blood"],true,true,true) == verification_steps([],true,true,true)
     assert verification_steps(["rain_client.ts","web.json"],true,true,true) == verification_steps([],true,true,true)
 }

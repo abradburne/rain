@@ -160,7 +160,7 @@ priv fn public_context(spec: str, web: bool, args: Vec<str>, models: Vec<Model>,
     if args.len() == 1 {
         let mode = if web { "web" } else { "crud" }
         let edit: Vec<str> = ["models.blood","jobs.blood","main.blood"]
-        if web { for f in ["web.json","web_app.blood","slices/","views/","storage.blood","debug.blood"] { edit.push(f.clone()) } }
+        if web { for f in ["web.json","web_app.blood","slices/","views/","assets/","tests/","storage.blood","debug.blood"] { edit.push(f.clone()) } }
         let names: Vec<str> = []
         for model in models { if names.len() == CONTEXT_PAGE { break }; names.push(model.name.clone()) }
         let truncated = models.len() > CONTEXT_PAGE
@@ -201,6 +201,14 @@ priv fn context(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -> Agen
     let contract = std.sys.Fs.exists("web.json")?
     let runtime = std.sys.Fs.exists(gen_path("rain_web.blood")?)?
     let web = contract || runtime
+    if args.len() == 4 && args[1] == "route" && args[3] == "--implementation" {
+        let public_route = context(["context","route",args[2].clone()],models,history)?
+        if public_route.status != 0 { return public_route }
+        let evidence = graph_command(["graph",args[2].clone()],models,history)?
+        if evidence.status != 0 { return evidence }
+        let argv: Vec<str> = ["rain","test","--affected","--brief","app.handle_${args[2]}"]
+        return context_reply("route_implementation","\"contract\":${public_route.body},\"graph\":${evidence.body},\"next_argv\":${std.json.encode(argv)}","rain verify")
+    }
     if args.len() > 1 {
         if args[1] == "--snapshot" && args.len() == 2 {
             let .Some(snap) = build_graph(models,history)? else { return bad_contract() }

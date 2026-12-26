@@ -201,6 +201,7 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
         let comp = compiler_summary_json(compiler_info())
         return emit("{\"schema_version\":1,\"ok\":true,\"version\":\"$RAIN_VERSION\",\"compiler\":$comp}")?
     }
+    if args.len() == 2 && args[0] == "release" && args[1] == "--check" { return check_release()? }
     if args[0] == "mcp" && args.len() == 1 { return mcp_serve()? }
     if args[0] == "new" && args.len() == 2 { return create(args[1])? }
     let gen_file = gen_path(FILE)?
@@ -249,7 +250,7 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
     if args.len() == 1 && args[0] == "release" {
         if !enabled { return reject("Install rain web before release","web_required","rain help web")? }
         if check_runtime(old,true)? != 0 { return 1 }
-        return release(history.len())?
+        return release(history,models)?
     }
     if args[0] == "deploy" && (args.len() == 1 || (args.len() == 2 && args[1] == "--check")) {
         if !enabled { return reject("Install rain web before generating deployment files","web_required","rain help web")? }

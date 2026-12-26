@@ -14,6 +14,7 @@ test "mcp handles initialize, notifications, ping, tools/list and parse errors" 
         let pong = mcp_handle_line(r#"{"jsonrpc":"2.0","id":"p1","method":"ping"}"#)? ?? ""
         assert pong == r#"{"jsonrpc":"2.0","id":"p1","result":{}}"#
         let tools = mcp_handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)? ?? ""
+        assert tools.contains("rain_plan") && tools.contains("rain_verify")
         assert tools.contains("rain_context") && tools.contains("rain_try") && tools.contains("rain_probe") && tools.contains("rain_audit")
         let bad = mcp_handle_line("not json")? ?? ""
         assert bad.contains("-32700")
@@ -45,13 +46,13 @@ test "mcp tools/call dispatches rain_context, rain_try rollback, missing lock te
         assert chk_res.contains("\"isError\":true") && chk_res.contains("compiler_capability_missing")
 
         // rain_try with test:true and no package.lock must roll back and never claim tested:true.
-        let lock_req = r#"{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"rain_try","arguments":{"test":true,"ops_json":"[{\"op\":\"add_model\",\"name\":\"Ghost\",\"fields\":[\"title:string\"]}]"}}}"#
+        let lock_req = r#"{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"rain_try","arguments":{"test":true,"ops":[{"op":"add_model","name":"Ghost","fields":["title:string"]}]}}}"#
         let lock_res = mcp_handle_line(lock_req)? ?? ""
         assert lock_res.contains("\"isError\":true") && lock_res.contains("missing_lock") && !lock_res.contains("\"tested\":true")
         assert std.sys.Fs.read_text(FILE)? == generate([])
 
         // Speculative try with valid slice succeeds and writes slice file.
-        let try_req = r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"rain_try","arguments":{"ops_json":"[{\"op\":\"add_model\",\"name\":\"Note\",\"fields\":[\"body:string\"]},{\"op\":\"add_slice\",\"method\":\"get\",\"path\":\"/notes\",\"id\":\"listNotes\",\"res_model\":\"Note\",\"collection\":true,\"policy\":\"authenticated\"}]"}}}"#
+        let try_req = r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"rain_try","arguments":{"ops":[{"op":"add_model","name":"Note","fields":["body:string"]},{"op":"add_slice","method":"get","path":"/notes","id":"listNotes","res_model":"Note","collection":true,"policy":"authenticated"}]}}}"#
         let try_res = mcp_handle_line(try_req)? ?? ""
         assert try_res.contains("\"isError\":false")
         assert std.sys.Fs.exists("slice_listNotes.blood")?
@@ -60,7 +61,7 @@ test "mcp tools/call dispatches rain_context, rain_try rollback, missing lock te
         std.sys.write_text("views/home.rain","<a href='{@bad}'>")?
         let before_gen = std.sys.Fs.read_text(FILE)?
         let before_spec = std.sys.Fs.read_text("web.json")?
-        let fail_req = r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"rain_try","arguments":{"ops_json":"[{\"op\":\"add_slice\",\"method\":\"post\",\"path\":\"/notes\",\"id\":\"createNote\",\"req\":[\"body:string\"]}]"}}}"#
+        let fail_req = r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"rain_try","arguments":{"ops":[{"op":"add_slice","method":"post","path":"/notes","id":"createNote","req":["body:string"]}]}}}"#
         let fail_res = mcp_handle_line(fail_req)? ?? ""
         assert fail_res.contains("\"isError\":true")
         assert fail_res.contains("rolled_back")

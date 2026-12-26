@@ -223,7 +223,7 @@ test "CRUD-only apps work with zero compiler overhead and incremental context di
         assert diff.status == 0 && diff.body.contains("\"changed\":true") && diff.body.contains("+M2 Task")
 
         let impact = graph_reply(["graph","Team","--impact"], snap2)?
-        assert impact.status == 0 && impact.body.contains("\"blocked\":true") && impact.body.contains("Task.team_id")
+        assert impact.status == 0 && impact.body.contains("\"blocked_by_foreign_keys\":true") && impact.body.contains("Task.team_id")
         let field_impact = graph_reply(["graph","Task","--impact","remove:team_id"], snap2)?
         assert field_impact.status == 0 && field_impact.body.contains("index(team_id,id)")
     }

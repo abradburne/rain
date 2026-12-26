@@ -708,6 +708,8 @@ priv struct ProbeRun {
     ok: bool,
     sql_statements: i64,
     duration_us: u64,
+    timing_available: bool = false,
+    original_sql: i64 = 0,
     stages: str,
     jobs_enqueued: Vec<str>,
     live_topics: Vec<str>,
@@ -814,7 +816,12 @@ priv fn probe_once(spec: ProbeSpec, variation: str, expect_status: i64 = -1, max
     if variation == "duplicate" {
         if method != .Post { fail sql.Error.Usage }
         Trace.reset()
+        let receipts = sql"SELECT count(*) FROM rain_writes".scalar<i64>()?
+        Trace.reset()
         let first = http.call_req(probe_http(method,resolved_path,cookie,body,true))
+        let original_sql = Trace.snapshot().queries
+        let live_after_first = live_sequence()?
+        let jobs_after_first = sql"SELECT coalesce(max(id),0) FROM rain_jobs".scalar<i64>()?
         let start = std.sys.Clock.now()
         Trace.reset()
         let second = http.call_req(probe_http(method,resolved_path,cookie,body,true))
@@ -830,10 +837,14 @@ priv fn probe_once(spec: ProbeSpec, variation: str, expect_status: i64 = -1, max
         let live_rows = sql"SELECT topics FROM rain_live WHERE seq>$live_before ORDER BY seq LIMIT 32".query_as<LiveTopicsRow>()?
         let live_topics: Vec<str> = []
         for l in live_rows { live_topics.push(l.topics.clone()) }
-        let ok = replayed && first.status == second.status && (max_sql < 0 || second_queries <= max_sql)
+        let ok = replayed && first.status == second.status && first.body == second.body &&
+            actual >= 200 && actual < 300 && (expect_status < 0 || actual == expect_status) &&
+            (max_sql < 0 || (second_queries <= max_sql && original_sql <= max_sql)) &&
+            live_after_first == live_sequence()? && jobs_after_first == sql"SELECT coalesce(max(id),0) FROM rain_jobs".scalar<i64>()? &&
+            receipts + 1 == sql"SELECT count(*) FROM rain_writes WHERE result_id>0".scalar<i64>()?
         return ProbeRun {
-            variation:"duplicate", status:actual, ok, sql_statements:second_queries,
-            duration_us:elapsed, stages, jobs_enqueued, live_topics, replayed,
+            variation:"duplicate", status:actual, ok, original_sql, sql_statements:second_queries,
+            duration_us:elapsed, timing_available:elapsed > 0, stages, jobs_enqueued, live_topics, replayed,
             body_preview:probe_preview(resolved_path,second),
         }
     }
@@ -866,7 +877,7 @@ priv fn probe_once(spec: ProbeSpec, variation: str, expect_status: i64 = -1, max
     if max_sql >= 0 && queries > max_sql { ok = false }
     ProbeRun {
         variation:variation.clone(), status:actual, ok, sql_statements:queries,
-        duration_us:elapsed, stages, jobs_enqueued, live_topics,
+        duration_us:elapsed, timing_available:elapsed > 0, stages, jobs_enqueued, live_topics,
         body_preview:probe_preview(resolved_path,res),
     }
 }
@@ -1014,62 +1025,63 @@ priv fn audit_cli(args: Vec<str>) -> u8 needs { http.App, Trace, sql.Db, Session
     let .Some(paths) = root.get("paths") else { return debug_error("Missing paths in web.json","invalid_contract","rain views --check") }
     let root_secured = root.get("security") is .Some(s) && s.len() > 0
     let findings: Vec<AuditFinding> = []
+    let excluded_builtin = 0u64
+    let excluded_unmounted = 0u64
+    let excluded_verb = 0u64
     let checked = 0u64
+    let planned = 0u64
+    let inconclusive = 0u64
     let pit = paths.fields()
     while pit.next(paths) is .Some(pentry) {
         let p = pentry.key_str()
-        if p == "/" || p == "/openapi.json" || p == "/live/{topic}" || p.starts_with("/auth/") { continue }
+        let builtin = p == "/" || p == "/openapi.json" || p == "/live/{topic}" || p.starts_with("/auth/")
         let mit = pentry.value.fields()
         while mit.next(pentry.value) is .Some(mentry) {
             let verb = std.text.lower(mentry.key_str())
-            if verb != "get" && verb != "post" && verb != "put" && verb != "delete" { continue }
+            if mentry.value.get("operationId").is_none() { continue }
+            if builtin { excluded_builtin += 1; continue }
+            if verb != "get" && verb != "post" && verb != "put" && verb != "delete" { excluded_verb += 1; continue }
             let op = mentry.value
             let mounted = op.get("x-rain-route") is .Some(f) && (f.as_bool() ?? false)
-            if !mounted { continue }
+            if !mounted { excluded_unmounted += 1; continue }
             let op_id = if op.get("operationId") is .Some(oid) { oid.as_str() ?? "" } else { "" }
             let op_secured = if op.get("security") is .Some(s) { s.len() > 0 } else { root_secured }
             let method = std.text.upper(verb)
             let label = "$method $p"
             let spec = ProbeSpec { method:method.clone(), path:p.clone(), as_role:"owner" }
             checked += 1
-
+            let scenarios: Vec<str> = ["owner"]
             if op_secured {
-                if run_isolated_probe(spec,"anonymous") is .Some(anon) && anon.status >= 200 && anon.status < 300 {
-                    findings.push(AuditFinding {
-                        route:label.clone(), op_id:op_id.clone(), check:"anonymous",
-                        status:anon.status, sql_statements:anon.sql_statements,
-                        message:"Secured route returned ${anon.status} to an anonymous caller",
-                    })
-                }
-                if run_isolated_probe(spec,"suspended") is .Some(susp) && susp.status >= 200 && susp.status < 300 {
-                    findings.push(AuditFinding {
-                        route:label.clone(), op_id:op_id.clone(), check:"suspended",
-                        status:susp.status, sql_statements:susp.sql_statements,
-                        message:"Secured route returned ${susp.status} to a suspended account",
-                    })
-                }
-                if p.contains("{id}") || method == "PUT" || method == "DELETE" {
-                    if run_isolated_probe(spec,"outsider") is .Some(out) && out.status >= 200 && out.status < 300 {
-                        findings.push(AuditFinding {
-                            route:label.clone(), op_id:op_id.clone(), check:"outsider",
-                            status:out.status, sql_statements:out.sql_statements,
-                            message:"Secured route returned ${out.status} to an outsider account",
-                        })
-                    }
-                }
+                scenarios.push("anonymous")
+                scenarios.push("suspended")
+                if p.contains("{id}") || method == "PUT" || method == "DELETE" { scenarios.push("outsider") }
             }
-            if run_isolated_probe(spec,"owner") is .Some(own) && own.sql_statements > max_sql {
-                findings.push(AuditFinding {
-                    route:label.clone(), op_id:op_id.clone(), check:"sql_budget",
-                    status:own.status, sql_statements:own.sql_statements,
-                    message:"Route executed ${own.sql_statements} SQL statements (budget: $max_sql)",
-                })
+            if op.get("x-rain-idempotency") is .Some(key) && (key.as_bool() ?? false) { scenarios.push("duplicate") }
+            for scenario in scenarios {
+                planned += 1
+                let .Some(run) = run_isolated_probe(spec,scenario,-1,max_sql) else {
+                    inconclusive += 1
+                    findings.push(AuditFinding { route:label.clone(),op_id:op_id.clone(),check:scenario.clone(),
+                        status:0,sql_statements:0,message:"Probe failed before producing a result" })
+                    continue
+                }
+                let success = scenario == "owner" || scenario == "duplicate"
+                let declared = op.get("responses") is .Some(responses) && responses.get(std.text.show(run.status)).is_some()
+                let over = run.sql_statements > max_sql || run.original_sql > max_sql
+                if !run.ok || (success && (!declared || run.status < 200 || run.status >= 300)) {
+                    let reason = if over { "SQL budget exceeded ($max_sql)" }
+                        else if success { "Expected declared 2xx response. Check fixture, handler and replay." }
+                        else { "Expected access denial" }
+                    findings.push(AuditFinding { route:label.clone(),op_id:op_id.clone(),check:scenario.clone(),
+                        status:run.status,sql_statements:run.sql_statements,message:reason })
+                }
             }
         }
     }
-    let ok = findings.is_empty()
+    let ok = findings.is_empty() && excluded_verb == 0
+    let shown = if findings.len() > 16 { findings.slice(0,16) } else { findings.clone() }
     let next = if ok { "rain verify" } else { "Inspect findings with rain probe and tighten web_app.blood policy or queries" }
-    std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":$ok,\"kind\":\"audit\",\"isolation\":\"sqlite-memory\",\"routes_checked\":$checked,\"max_sql\":$max_sql,\"finding_count\":${findings.len()},\"findings\":${std.json.encode(findings)},\"next\":${std.json.encode(next)}}\n") ?? return 1u8
+    std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":$ok,\"kind\":\"audit\",\"isolation\":\"sqlite-memory\",\"routes_checked\":$checked,\"excluded\":{\"builtin\":$excluded_builtin,\"unmounted\":$excluded_unmounted,\"unsupported_verb\":$excluded_verb},\"omitted\":${findings.len() - shown.len()},\"planned\":$planned,\"ran\":${planned - inconclusive},\"passed\":${planned - findings.len()},\"failed\":${findings.len() - inconclusive},\"skipped\":0,\"inconclusive\":$inconclusive,\"max_sql\":$max_sql,\"finding_count\":${findings.len()},\"findings\":${std.json.encode(shown)},\"next\":${std.json.encode(next)}}\n") ?? return 1u8
     if ok { 0u8 } else { 1u8 }
 }
 

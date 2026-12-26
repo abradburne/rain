@@ -19,12 +19,19 @@ For live server requests, run `rain doctor` and `rain watch --once --errors`. Gi
 
 ## Start with an API
 
-Install Blood 0.0.22 and put `blood` on your PATH. From this checkout on macOS or Linux, build the CLI and create an app outside the repository.
+Build a paired toolchain from adjacent Blood and Rain checkouts with a working Blood bootstrap compiler. A 0.0.22 banner alone cannot establish compatibility. From Rain run
 
 ```sh
-mkdir -p "$HOME/.local/bin"
-blood build -o "$HOME/.local/bin/rain"
-export PATH="$HOME/.local/bin:$PATH"
+tools=$(mktemp -d)
+(cd ../Blood && blood build blood.drive.main -o "$tools/blood" && BLOOD_STD_STORE=0 "$tools/blood" build --std-store "$tools/std-store")
+export PATH="$tools:$PATH"
+blood build -o "$tools/rain"
+rain version
+```
+
+Keep the three outputs together. Check for show_callees, check_faults, test_affected and map_hashes revision 1. Use Node 24 for module checks. Import `/assets/rain.js` from your browser entry point and run `rain verify --fix` to regenerate it from the public client. Full web verification runs asset checks and isolated route audits. A configured `tests/browser.mjs` receives the app binary path and must exit nonzero on failure. Check the browser status when handing off.
+
+```sh
 cd ~
 rain new studio
 cd studio
@@ -93,7 +100,7 @@ if (result.meta.next) {
 
 ## Agent workflow
 
-Start in the app directory—or connect your AI client directly to `rain mcp` (native stdio JSON-RPC 2.0 MCP server exposing `rain_context`, `rain_graph`, `rain_try`, `rain_probe`, `rain_audit`, `rain_test`, and `rain_check`).
+Start in the app directory—or connect your AI client directly to `rain mcp` (native stdio JSON-RPC 2.0 MCP server exposing `rain_context`, `rain_graph`, `rain_plan`, `rain_verify`, `rain_try`, `rain_probe`, `rain_audit`, `rain_test`, and `rain_check`).
 
 ```sh
 rain context
