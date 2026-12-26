@@ -2,7 +2,7 @@
 
 An **AI-first** web framework for [Blood](https://github.com/anomalyco/blood). Rain is built for agents to write, check, probe, audit, debug, and ship typed web apps at maximum speed—with a native stdio MCP server (`rain mcp`), speculative transactional intents with auto-rollback (`rain try`), co-located vertical slices (`add_slice`), zero-server in-memory route probing & security auditing (`rain probe`, `rain audit`), compile-time `Authorized` capabilities, cached dev binaries, SQLite/PostgreSQL migrations, OpenAPI 3.1, and isolated HTTP tests. The CLI and generated server are written in Blood.
 
-[Developer site](https://bloodrain.dev/) · [Guides](https://bloodrain.dev/docs) · [Agent reference](https://bloodrain.dev/llms.txt) · [Website source](https://github.com/abradburne/rain-website)
+[Developer site](https://bloodrain.dev/) · [Guides](https://bloodrain.dev/docs) · [Agent reference](https://bloodrain.dev/llms.txt) · [Board example](https://github.com/abradburne/board-rain) · [Ember example](https://github.com/abradburne/ember-rain) · [Website source](https://github.com/abradburne/rain-website)
 
 [Benchmark SQLite writes](https://github.com/abradburne/ember-rain/blob/main/BENCHMARKS.md) and review [checkpoint latency](OPERATIONS.md#sqlite-checkpoint-latency) before changing `RAIN_SQLITE_CHECKPOINT_PAGES`. See `rain inspect` for the accepted range.
 
