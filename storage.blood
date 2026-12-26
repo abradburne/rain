@@ -11,7 +11,7 @@ priv const STORAGE_REGISTRY: str = r######"namespace app
 
 // App-owned provider registry. Bind a custom Storage layer here before run_app.
 priv fn storage_app(args: Vec<str>, dev: bool, production: bool) -> u8
-    needs { sql.Db, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { sql.Error }
+    needs { sql.Db, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { sql.Error }
 {
     let driver = std.sys.Env.var("RAIN_STORAGE") ?? "database"
     if driver == "database" {

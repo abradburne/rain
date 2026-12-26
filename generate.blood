@@ -17,7 +17,7 @@ priv fn valid_name(s: str) -> bool {
 
 priv fn is_reserved_model_name(name: str) -> bool {
     if name.ends_with("Page") || name.ends_with("Query") || name.starts_with("Draft") { return true }
-    let reserved: Vec<str> = ["Access", "AccessCounts", "AccessStatus", "ActiveSession", "Activity", "Audience", "Authorized", "Change", "Changes", "Checkpoint", "Claims", "CleanupDue", "Collection", "CollectionInput", "CookiePolicy", "Cookies", "CookieSessions", "Coverage", "CredentialRow", "Credentials", "CsrfToken", "DatabaseSessions", "DatabaseStorage", "Draft", "Event", "EventMarker", "ExternalObject", "FieldError", "FileMeta", "FileReport", "FixtureStorage", "FlashRow", "Granted", "HubState", "ImageWork", "InvalidFields", "Job", "JobInfo", "JobSpec", "LinkedJob", "Live", "LiveHub", "LiveRow", "LiveTopic", "LocalCookies", "Manifest", "Markup", "MultipartRequest", "None", "NoTrace", "Option", "Original", "PageInfo", "PageWindow", "Peer", "PendingFile", "PendingSocket", "PolicyTest", "Principal", "QueueCount", "QueueMetric", "RainApp", "RainStream", "RainVersion", "RecentSearch", "Recorder", "RecoveryInput", "ReplayCase", "ReplayResult", "Result", "RunReport", "S3Config", "S3Storage", "Schedule", "ScheduleInfo", "Self", "SessionConfigError", "Sessions", "Set", "Some", "Step", "Storage", "StorageReport", "StorageSource", "StoredFile", "StoredPart", "StreamProgress", "StreamTicket", "Ticket", "TopicCounts", "TopicPreference", "Trace", "Trail", "UploadCursor", "UploadGrant", "UploadRequest", "Validation", "Variant", "VariantJob", "Vec", "Verification", "Watch", "WebRoute", "WebTests", "Window", "WriteKey", "WriteOutcome", "WriteReceipt", "WriteResult", "Map"]
+    let reserved: Vec<str> = ["Access", "AccessCounts", "AccessStatus", "ActiveSession", "Activity", "Audience", "Authorized", "Change", "Changes", "Checkpoint", "Claims", "CleanupDue", "Collection", "CollectionInput", "CookiePolicy", "Cookies", "CookieSessions", "Coverage", "CredentialRow", "Credentials", "CsrfToken", "DatabaseSessions", "DatabaseStorage", "Draft", "Event", "EventMarker", "ExternalObject", "FieldError", "FileMeta", "FileReport", "FixtureStorage", "FlashRow", "Granted", "HubState", "ImageWork", "InvalidFields", "Job", "JobInfo", "JobSpec", "LinkedJob", "Live", "LiveHub", "LiveRateLimit", "LiveRow", "LiveTopic", "LocalCookies", "Manifest", "Markup", "MultipartRequest", "None", "NoRateLimit", "NoTrace", "Option", "Original", "PageInfo", "PageWindow", "Peer", "PendingFile", "PendingSocket", "PolicyTest", "Principal", "QueueCount", "QueueMetric", "RainApp", "RainStream", "RainVersion", "RateLimit", "RecentSearch", "Recorder", "RecoveryInput", "ReplayCase", "ReplayResult", "Result", "RunReport", "S3Config", "S3Storage", "Schedule", "ScheduleInfo", "Self", "SessionConfigError", "Sessions", "Set", "Some", "Step", "Storage", "StorageReport", "StorageSource", "StoredFile", "StoredPart", "StreamProgress", "StreamTicket", "Ticket", "TopicCounts", "TopicPreference", "Trace", "Trail", "UploadCursor", "UploadGrant", "UploadRequest", "Validation", "Variant", "VariantJob", "Vec", "Verification", "Watch", "WebRoute", "WebTests", "Window", "WriteKey", "WriteOutcome", "WriteReceipt", "WriteResult", "Map"]
     reserved.contains(name)
 }
 
@@ -107,12 +107,14 @@ priv fn render(models: Vec<Model>) -> Output {
     out
 }
 
-priv const RAIN_VERSION: str = "0.0.2"
+priv const RAIN_VERSION: str = "0.0.3"
 
 priv fn parse_generated_history(src: str) -> Option<Vec<Model>> {
     let header = std.text.split_once(src, "\n") ?? return .None
     let line = header.before.clone()
-    let payload = if line.starts_with("// rain 0.0.2 ") {
+    let payload = if line.starts_with("// rain 0.0.3 ") {
+        line[14..].clone()
+    } else if line.starts_with("// rain 0.0.2 ") {
         line[14..].clone()
     } else if line.starts_with("// rain 0.0.1 ") {
         line[14..].clone()

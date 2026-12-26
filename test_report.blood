@@ -50,11 +50,15 @@ priv fn test_location(detail: str) -> str {
     let i = prefix.len()
     while i > 0 {
         let b = prefix.byte(i-1)
-        if !(std.text.is_ascii_alnum(b) || b == 95 || b == 45) { break }
+        if !(std.text.is_ascii_alnum(b) || b == 95 || b == 45 || b == 47) { break }
         i -= 1
     }
     if i == prefix.len() || prefix.len() - i > 128 { return "" }
     let file = prefix[i..].clone()
+    if file.starts_with("/") {
+        file = if (try std.text.rsplit_once(file, "/")) is .Ok(tail) { tail.after.clone() } else { "" }
+    }
+    if file.is_empty() || file.ends_with("/") || file.contains("//") { return "" }
     let digits = split.after.clone()
     let end = 0u64
     while end < digits.len() && std.text.is_ascii_digit(digits.byte(end)) { end += 1 }

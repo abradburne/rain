@@ -109,7 +109,8 @@ rain audit --max-sql 25
 rain verify --fix --detail
 ```
 
-- **Co-located vertical slices (`add_slice`)**: Instead of editing monolithic `web.json` and `web_app.blood`, `rain intent apply` / `rain try` generates a typed OpenAPI contract and a self-contained `slice_<op>.blood` (`Req_<op>`, `Res_<op>`, `allow_<op>`, `handle_<op>`), automatically wired via `slice_allowed` and `slice_action` in `rain_views.blood`. Multiple features and parallel subagents never collide.
+- **Standard directory layout (`gen/`, `slices/`, `views/`, `tests/`)**: New Rain apps place all Rain-owned generated files under `gen/` (`gen/rain_generated.blood`, `gen/rain_web.blood`, `gen/rain_views.blood`, `gen/rain_client.ts`, etc.) so they are trivially excluded from search and never hand-edited, vertical slices under `slices/<op>.blood`, templates under `views/*.rain`, and app tests under `tests/*_tests.blood`. Existing flat-root apps remain fully supported.
+- **Co-located vertical slices (`add_slice`)**: Instead of editing monolithic `web.json` and `web_app.blood`, `rain intent apply` / `rain try` generates a typed OpenAPI contract and a self-contained `slices/<op>.blood` (`Req_<op>`, `Res_<op>`, `allow_<op>`, `handle_<op>`), automatically wired via `slice_allowed` and `slice_action` in `gen/rain_views.blood`. Multiple features and parallel subagents never collide.
 - **Speculative transactions (`rain try '<JSON>' [--test]`)**: Snapshots touched files, applies the intent, regenerates views/client, runs `blood check` (and optional tests), and **automatically rolls back every change on failure** so broken edits never dirty the checkout.
 - **Compile-time `Authorized` capability**: `web_reply` provides `Authorized` (`Authorized.actor()`, `Authorized.route()`) *only* after `web_allowed` returns `true`. Domain helpers declaring `needs { Authorized }` cannot be called from unauthenticated or unauthorized code paths—enforced by the Blood compiler.
 - **Single-turn verification & affected tests**: `rain verify` runs `check` before `test` to fail fast on type errors. Pass `--fix` to auto-refresh stale local outputs and `--detail` (on `verify` or `test --brief`) to include bounded first-failure output inline. Use `rain test --affected [REV]` to run only tests matching changes since a snapshot.
@@ -118,7 +119,7 @@ Read [Agent workflows](AGENT_WORKFLOWS.md) for paging, failure handling, coverag
 
 ## Migration limits
 
-Rain 0.0.2 supports forward-only table creation, scalar column additions, indexes and unique constraints via unique indexes. Added columns backfill with zero or an empty string. Define required references when creating a table. Review uniqueness against existing data first. No automatic down migrations, arbitrary SQL editing or schema introspection. Checksums verify migration history, not manual changes to live tables.
+Rain 0.0.3 supports forward-only table creation, scalar column additions, indexes and unique constraints via unique indexes. Added columns backfill with zero or an empty string. Define required references when creating a table. Review uniqueness against existing data first. No automatic down migrations, arbitrary SQL editing or schema introspection. Checksums verify migration history, not manual changes to live tables.
 
 ## Accounts, authorization and WebSockets
 
@@ -164,13 +165,20 @@ WebTests uses in-memory SQLite and the same cookie lookup, routes and applicatio
 
 ## Views
 
-Put trusted HTML in views/*.rain. A file named home.rain containing `<h1>Hello, {@name}</h1>` compiles to `view_home(name)`. Each distinct text binding becomes a string parameter sorted by binding name. Rain escapes values in text nodes. Bindings inside tags, comments, script and style are rejected. Use Blood functions for logic. There is no arbitrary expression evaluation or raw insertion from user input.
+Put trusted HTML in `views/*.rain`. A file named `home.rain` containing `<h1>Hello, {@name}</h1>` compiles to `view_home(v_name: str)`, `append_view_home(mut html, v_name: str)`, a named props struct `pub struct ViewHome { pub name: str }`, and `render_view_home(p: ViewHome)` / `append_view_home_props(mut html, p: ViewHome)`. Each distinct binding becomes a parameter sorted by binding name.
 
-`rain views` writes rain_views.blood and rain_client.ts. `rain views --check` reports stale files without rewriting them. Test and serve refresh the generated file. Commit the sources and output together. This is a small context scanner, not a full HTML parser. Inspired by [Herb](https://herb-tools.dev/) and [HEEx](https://hexdocs.pm/phoenix_live_view/Phoenix.Component.html).
+Templates compile straight into a single `http.HtmlBuf` with zero intermediate allocations:
+
+- **Typed & text bindings**: `{@title}` (`str`, SIMD-escaped), `{@id:i64}` (`html.i64`), `{@total:u64}` (`html.u64`), `{+body}` (compiler-sealed `Markup` slot backed by Blood's `http.SafeHtml`, ready for `pkg/html.Html` in Blood v0.0.23).
+- **Safe double-quoted attribute bindings**: `<a href="{@url}">` (validated via `html.attr_url`), `<a href="/tickets/{@id:i64}" class="pill pill-{@status}" data-id="{@id:i64}">`, `<input value="{@title}">`. Templated URLs require a static prefix starting with `/`, `./`, `../`, `#`, `http://`, or `https://`. Dangerous attributes (`on*`, `style`, `srcdoc`, `srcset`), `{+slot}` in attributes, unquoted/single-quoted bindings, comments, `<script>`, and `<style>` fail closed with `file:line:col` diagnostics.
+- **Conditionals & loops**: `{#if active}...{#else}...{/if}`, `{#if !hidden}...{/if}`, `{#each tags as tag}<li>{@tag}</li>{/each}`, and typed struct loops `{#each tickets:Ticket as ticket}<a href="/tickets/{@ticket.id:i64}">{@ticket.title}</a>{#if ticket.done}<span>Done</span>{/if}{/each}`.
+- **Zero-copy partials**: `{>badge label=@status}` or `{>card item=@ticket body=+extra}` compile directly to `append_view_<name>(mut html, ...)` in the same buffer, with compile-time checks for missing/unknown arguments and partial cycles.
+
+`rain views` writes `gen/rain_views.blood`, `gen/rain_contract.blood`, and `gen/rain_client.ts`. `rain views --check` reports stale files without rewriting them. Test and serve refresh the generated file. Commit the sources and output together. This is a small context scanner, not a full HTML parser. Inspired by [Herb](https://herb-tools.dev/) and [HEEx](https://hexdocs.pm/phoenix_live_view/Phoenix.Component.html).
 
 ## Runtime boundaries
 
-The server uses Blood's unaudited Argon2id and WebSocket helpers on plain loopback HTTP. Both session modes use HttpOnly SameSite=Strict cookies and an eight-hour lifetime. Account names are 1–48 printable ASCII bytes and matched case-insensitively. Login, registration and recovery enforce per-client-IP (60/min, IPv6 normalized to `/64`), per-(IP, account) (6/min) and global safety-valve (300/min) limits in the database. The socket hub supports up to 256 local connections (at most 8 per account) and checks session and topic authorization on updates and periodically. Production requires RAIN_REGISTRATION set to closed, invite or open. Development defaults to open. See [account controls and upgrades](OPERATIONS.md). Use disposable credentials for development. See [operations](OPERATIONS.md) for single-host production configuration with external TLS. To recover a verified account, follow the [operator recovery guide](OPERATIONS.md#recover-an-account). A signed-out user submits a private code and new password through the sign-in page. Successful recovery terminates every session for that account.
+The server uses Blood's unaudited Argon2id and WebSocket helpers on plain loopback HTTP. Both session modes use HttpOnly SameSite=Strict cookies and an eight-hour lifetime. Account names are 1–48 printable ASCII bytes and matched case-insensitively. Login, registration and recovery enforce in-memory GCRA throttling via Blood's `pkg/ratelimit` (`RateLimit` service, 60/min with burst 20, returning `429` with `Retry-After`) in front of per-client-IP (60/min, IPv6 normalized to `/64`), per-(IP, account) (6/min) and global safety-valve (300/min) limits in the database. `rain dev` watches `.rain`, `web.json` and user `.blood` files via `pkg/watch` for automatic live reload (pass `--no-watch` to run without watching). The socket hub supports up to 256 local connections (at most 8 per account) and checks session and topic authorization on updates and periodically. Production requires RAIN_REGISTRATION set to closed, invite or open. Development defaults to open. See [account controls and upgrades](OPERATIONS.md). Use disposable credentials for development. See [operations](OPERATIONS.md) for single-host production configuration with external TLS. To recover a verified account, follow the [operator recovery guide](OPERATIONS.md#recover-an-account). A signed-out user submits a private code and new password through the sign-in page. Successful recovery terminates every session for that account.
 
 See [AGENTS.md](AGENTS.md) for development and verification commands.
 
@@ -219,20 +227,20 @@ For validation, collect failures in `let fields = Validation {}` with `fields.le
 
 Run `rain views --check` to get the compiled function signatures and asset version as JSON. A stale client, template or contract makes the check fail. Regenerate with `rain views` and run `blood check` to verify the calling code. The version covers the installed runtime, templates and public contract. Run `rain migrate` for the flash table even if no application migrations are pending.
 
-Each template returns `Markup`. Bind a string with `{@title}` and a rendered component with `{+body}`. A component can compose another component or accumulate children with `Markup.append`. For example, save the following as views/card.rain.
+Each template returns `Markup`, a compiler-sealed wrapper around Blood's `http.SafeHtml` (ready for `pkg/html.Html` in Blood v0.0.23) that cannot be constructed from an arbitrary unescaped `str`. Bind a string with `{@title}` and a rendered component with `{+body}`. Use `Markup.empty()`, `view_text(s)` (for escaped text as `Markup`), `Markup.from_safe(buf.finish())`, `Markup.as_str()`, `Markup.into_safe()`, or `Markup.append` to compose values. For example, save the following as views/card.rain.
 
 ```html
 <section><h2>{@title}</h2>{+body}</section>
 ```
 
-Pass a compiled component with `view_card(view_logout(csrf), "Account")`. Arguments follow generated binding names in sorted order, so moving a binding preserves its position in the function signature. The compiler rejects mixed text and slot names, malformed bindings and interpolation in tags, comments, scripts and styles. Templates and manually constructed Markup are trusted source. Never wrap request data in a Markup literal. Compose text through escaped bindings.
+Pass a compiled component with `view_card(view_logout(csrf), "Account")`. Arguments follow generated binding names in sorted order, so moving a binding preserves its position in the function signature. The compiler rejects mixed text and slot names, malformed bindings and interpolation in tags, comments, scripts and styles. Because `Markup` seals `http.SafeHtml`, untrusted strings can only enter HTML through escaped bindings or `view_text`.
 
 For a list of cards, write each one into the same HTML buffer. The generated `append_view_card` takes the buffer first and uses the same escaping and slot types as `view_card`.
 
 ```blood
 let cards = http.HtmlBuf.new()
-for task in tasks { append_view_card(mut cards,Markup {},task.body) }
-let content = Markup { html:cards.finish().into_str() }
+for task in tasks { append_view_card(mut cards, Markup.empty(), task.body) }
+let content = Markup.from_safe(cards.finish())
 ```
 
 The default layout takes content, flash text, runtime and title in order. Keep the rain-page and rain-flash IDs and place the runtime slot after the page. Register persistent listeners in the layout. Scripts in swapped content are not initialized automatically.
@@ -268,7 +276,7 @@ rain client --check
 rain test --json
 ```
 
-Web generation writes rain_views.blood and rain_client.ts. In a plain CRUD app use `rain client` explicitly after model changes. Commit generated files. Both checks return JSON and fail on drift. The TypeScript module exposes `paths`, `api` and `RainError` with status and data. It uses same-origin fetch and native WebSocket. Vue, React and Svelte can import it directly. This example assumes the app exposes room_messages and readThrough.
+Web generation writes `gen/rain_views.blood` and `gen/rain_client.ts`. In a plain CRUD app use `rain client` explicitly after model changes. Commit generated files. Both checks return JSON and fail on drift. The TypeScript module exposes `paths`, `api` and `RainError` with status and data. It uses same-origin fetch and native WebSocket. Vue, React and Svelte can import it directly. This example assumes the app exposes room_messages and readThrough.
 
 ```ts
 import { api, paths } from './rain_client'

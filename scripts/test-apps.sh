@@ -59,11 +59,11 @@ crud() {
     step "$rain" generate add Project sent_at:integer
     app_tests crud
     step "$rain" runtime --check
-    same rain_generated.blood models
-    same rain_jobs.blood jobs
+    same gen/rain_generated.blood models
+    same gen/rain_jobs.blood jobs
     migrate_twice
     step blood check
-    step blood lint main.blood rain_generated.blood
+    step blood lint main.blood gen/rain_generated.blood
 }
 
 web() {
@@ -77,17 +77,18 @@ web() {
     step "$rain" test --brief -k "login accepts only the exact password"
     step "$rain" runtime --check
     same main.blood entrypoint
-    same rain_generated.blood models
-    same rain_web.blood web
-    same rain_jobs.blood jobs
-    same rain_storage.blood storage
-    same rain_content.blood content
-    same rain_debug.blood debug
+    same gen/rain_generated.blood models
+    same gen/rain_web.blood web
+    same gen/rain_jobs.blood jobs
+    same gen/rain_storage.blood storage
+    same gen/rain_content.blood content
+    same gen/rain_debug.blood debug
     step "$rain" views --check
+    [ -f gen/rain_views.blood ] && [ -f gen/rain_contract.blood ]
     step "$rain" client --check
     migrate_twice
     step blood check
-    step blood lint main.blood rain_generated.blood
+    step blood lint main.blood gen/rain_generated.blood
 }
 
 step blood -V

@@ -33,7 +33,8 @@ test "new apps include local instructions and a contract before the first model"
     provide { std.sys.MemFs, std.sys.SystemStdio } {
         assert create("demo")? == 0
         assert std.sys.Fs.exists("demo/.agents/skills/rain/SKILL.md")?
-        assert std.sys.Fs.read_text("demo/rain_generated.blood")? == generate([])
+        assert std.sys.Fs.read_text("demo/gen/rain_generated.blood")? == generate([])
+        assert !std.sys.Fs.exists("demo/rain_generated.blood")?
         assert create("demo")? == 1
     }
 }
@@ -117,7 +118,7 @@ test "public operations produce typed path matching and same-origin clients" {
 
 test "client checks fail on drift and preserve hand-written files" {
     provide { std.sys.MemFs, std.sys.SystemStdio } {
-        let path = "rain_client.ts"
+        let path = "gen/rain_client.ts"
         assert write_client(CLIENT_TEXT,true,false,0)? == 1
         assert write_client(CLIENT_TEXT,false,false,0)? == 0
         assert write_client(CLIENT_TEXT,true,false,0)? == 0
@@ -146,7 +147,7 @@ test "models emit typed filters, atomic inserts and both preload directions" {
 test "generated projects separate worker handlers and runtime" {
     provide { std.sys.MemFs, std.sys.SystemStdio } {
         assert create("studio")? == 0
-        assert std.sys.Fs.read_text("studio/rain_jobs.blood")? == JOBS_TEXT
+        assert std.sys.Fs.read_text("studio/gen/rain_jobs.blood")? == JOBS_TEXT
         assert std.sys.Fs.read_text("studio/jobs.blood")? == WORKERS_TEXT
         assert std.sys.Fs.read_text("studio/models.blood")? == RULES_TEXT
     }
@@ -247,6 +248,7 @@ test "new apps accept hyphenated directory names and reject reserved model names
         assert out.contains("reserved_model_name") && out.contains("Ticket")
         assert parse_generated_history("// rain 0.0.1 []\nnamespace app\n").is_some()
         assert parse_generated_history("// rain 0.0.2 []\nnamespace app\n").is_some()
+        assert parse_generated_history("// rain 0.0.3 []\nnamespace app\n").is_some()
         assert parse_generated_history("// rain 9.9.9 []\nnamespace app\n").is_none()
     }
 }

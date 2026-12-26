@@ -15,22 +15,26 @@ priv fn collect_fixes(models: Vec<Model>, history: Vec<Model>) -> Vec<FixAction>
 {
     let fixes: Vec<FixAction> = []
     let has_spec = std.sys.Fs.exists("web.json")?
-    let has_web = std.sys.Fs.exists("rain_web.blood")?
+    let web_file = gen_path("rain_web.blood")?
+    let views_file = gen_path("rain_views.blood")?
+    let contract_file = gen_path("rain_contract.blood")?
+    let client_file = gen_path("rain_client.ts")?
+    let has_web = std.sys.Fs.exists(web_file)?
     if has_spec != has_web {
         fixes.push(FixAction {
             code:"incomplete_web", target:"web.json", effect:"source_edit", auto_safe:false,
             command:"rain runtime --check",
-            message:"web.json and rain_web.blood must both exist or both be absent.",
+            message:"web.json and $web_file must both exist or both be absent.",
         })
         return fixes
     }
     let web = has_web
-    let runtime_targets: Vec<(str, str)> = [(FILE.clone(), generate(history)), ("rain_jobs.blood", if web { web_jobs() } else { JOBS_TEXT.clone() })]
+    let runtime_targets: Vec<(str, str)> = [(gen_path(FILE)?, generate(history)), (gen_path("rain_jobs.blood")?, if web { web_jobs() } else { JOBS_TEXT.clone() })]
     if web {
-        runtime_targets.push(("rain_web.blood", WEB_RUNTIME_TEXT.clone()))
-        runtime_targets.push(("rain_storage.blood", STORAGE_TEXT.clone()))
-        runtime_targets.push(("rain_content.blood", CONTENT_TEXT.clone()))
-        runtime_targets.push(("rain_debug.blood", DEBUG_TEXT.clone()))
+        runtime_targets.push((web_file, WEB_RUNTIME_TEXT.clone()))
+        runtime_targets.push((gen_path("rain_storage.blood")?, STORAGE_TEXT.clone()))
+        runtime_targets.push((gen_path("rain_content.blood")?, CONTENT_TEXT.clone()))
+        runtime_targets.push((gen_path("rain_debug.blood")?, DEBUG_TEXT.clone()))
     }
     for (path, expected) in runtime_targets {
         let current = if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { "" }
@@ -45,30 +49,37 @@ priv fn collect_fixes(models: Vec<Model>, history: Vec<Model>) -> Vec<FixAction>
     if web && std.sys.Fs.exists("views")? {
         let spec = std.sys.Fs.read_text("web.json")?
         if bindings(spec,true) is .Some(routes) {
-            let old_client = if std.sys.Fs.exists("rain_client.ts")? { std.sys.Fs.read_text("rain_client.ts")? } else { "" }
+            let old_client = if std.sys.Fs.exists(client_file)? { std.sys.Fs.read_text(client_file)? } else { "" }
             if old_client != routes.client {
                 fixes.push(FixAction {
-                    code:"stale_client", target:"rain_client.ts", effect:"local_regen", auto_safe:true,
+                    code:"stale_client", target:client_file.clone(), effect:"local_regen", auto_safe:true,
                     command:"rain views",
-                    message:"rain_client.ts does not match web.json.",
+                    message:"$client_file does not match web.json.",
                 })
             }
-            if !std.sys.Fs.exists("rain_views.blood")? {
+            if !std.sys.Fs.exists(views_file)? {
                 fixes.push(FixAction {
-                    code:"stale_views", target:"rain_views.blood", effect:"local_regen", auto_safe:true,
+                    code:"stale_views", target:views_file.clone(), effect:"local_regen", auto_safe:true,
                     command:"rain views",
-                    message:"rain_views.blood is missing.",
+                    message:"$views_file is missing.",
+                })
+            }
+            if !std.sys.Fs.exists(contract_file)? {
+                fixes.push(FixAction {
+                    code:"stale_views", target:contract_file.clone(), effect:"local_regen", auto_safe:true,
+                    command:"rain views",
+                    message:"$contract_file is missing.",
                 })
             }
         }
-    } else if !web && std.sys.Fs.exists("rain_client.ts")? {
+    } else if !web && std.sys.Fs.exists(client_file)? {
         if bindings(openapi(render(models)),false) is .Some(routes) {
-            let old_client = std.sys.Fs.read_text("rain_client.ts")?
+            let old_client = std.sys.Fs.read_text(client_file)?
             if old_client != routes.client {
                 fixes.push(FixAction {
-                    code:"stale_client", target:"rain_client.ts", effect:"local_regen", auto_safe:true,
+                    code:"stale_client", target:client_file.clone(), effect:"local_regen", auto_safe:true,
                     command:"rain client",
-                    message:"rain_client.ts does not match the CRUD schema.",
+                    message:"$client_file does not match the CRUD schema.",
                 })
             }
         }
@@ -110,7 +121,7 @@ priv fn fix_command(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -> 
         return emit("{\"schema_version\":1,\"ok\":true,\"kind\":\"fix_preview\",\"auto_safe_count\":$auto_count,\"manual_count\":$manual_count,\"fixes\":${std.json.encode(fixes)},\"next\":${std.json.encode(next)}}")?
     }
 
-    let web = std.sys.Fs.exists("rain_web.blood")? && std.sys.Fs.exists("web.json")?
+    let web = std.sys.Fs.exists(gen_path("rain_web.blood")?)? && std.sys.Fs.exists("web.json")?
     let applied: Vec<str> = []
     let need_runtime = false
     let need_views = false
@@ -122,16 +133,19 @@ priv fn fix_command(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -> 
         else if !web && f.code == "stale_client" { need_crud_client = true; applied.push("${f.code}:${f.target}") }
     }
     if need_runtime {
-        let targets: Vec<(str, str)> = [(FILE.clone(), generate(history)), ("rain_jobs.blood", if web { web_jobs() } else { JOBS_TEXT.clone() })]
+        let targets: Vec<(str, str)> = [(gen_path(FILE)?, generate(history)), (gen_path("rain_jobs.blood")?, if web { web_jobs() } else { JOBS_TEXT.clone() })]
         if web {
-            targets.push(("rain_web.blood", WEB_RUNTIME_TEXT.clone()))
-            targets.push(("rain_storage.blood", STORAGE_TEXT.clone()))
-            targets.push(("rain_content.blood", CONTENT_TEXT.clone()))
-            targets.push(("rain_debug.blood", DEBUG_TEXT.clone()))
+            targets.push((gen_path("rain_web.blood")?, WEB_RUNTIME_TEXT.clone()))
+            targets.push((gen_path("rain_storage.blood")?, STORAGE_TEXT.clone()))
+            targets.push((gen_path("rain_content.blood")?, CONTENT_TEXT.clone()))
+            targets.push((gen_path("rain_debug.blood")?, DEBUG_TEXT.clone()))
         }
         for (path, expected) in targets {
             let current = if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { "" }
-            if current != expected { std.sys.Fs.write_atomic(path, std.bytes.of_str(expected))? }
+            if current != expected {
+                ensure_parent_dir(path)?
+                std.sys.Fs.write_atomic(path, std.bytes.of_str(expected))?
+            }
         }
     }
     if need_views && web && std.sys.Fs.exists("views")? {

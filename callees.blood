@@ -113,26 +113,46 @@ priv fn invoke_callees(symbols: Vec<str>) -> Option<Vec<CalleeItem>> needs { std
     parse_callees_batch(out.stdout, symbols)
 }
 
-// Hash full compiler image hash, package.lock, web.json, and every *.blood file in the project root.
-// Any edit to a transitive helper or compiler upgrade invalidates the cache deterministically.
-priv fn workspace_digest(compiler_hash: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    let files: Vec<str> = []
-    let entries = match try std.sys.Fs.list(".") {
+priv fn skip_workspace_dir(name: str) -> bool {
+    name == ".blood" || name == ".git" || name == "node_modules" || name.starts_with(".")
+}
+
+priv fn collect_workspace_files(dir: str, prefix: str, mut files: Vec<str>, depth: u64) needs { std.sys.Fs } {
+    if depth > 8 { return }
+    let entries = match try std.sys.Fs.list(dir) {
         .Ok(v) => v,
-        .Err(_) => match try std.sys.Fs.list("") { .Ok(v) => v, .Err(_) => [] },
+        .Err(_) => return,
     }
     for entry in entries {
-        if entry.name.ends_with(".blood") || entry.name == "web.json" || entry.name == "package.lock" {
-            if !files.contains(entry.name) { files.push(entry.name.clone()) }
+        if entry.name.is_empty() || entry.name == "." || entry.name == ".." { continue }
+        let rel = if prefix.is_empty() { entry.name.clone() } else { "$prefix/${entry.name}" }
+        if entry.kind == .Dir {
+            if !skip_workspace_dir(entry.name) {
+                collect_workspace_files(rel, rel, mut files, depth + 1)
+            }
+            continue
+        }
+        if entry.name.ends_with(".blood") || (prefix.is_empty() && (entry.name == "web.json" || entry.name == "package.lock")) {
+            if !files.contains(rel) { files.push(move rel) }
         }
     }
+}
+
+// Hash full compiler image hash, package.lock, web.json, and every *.blood file in the project tree.
+// Any edit to a transitive helper, slice, generated file or compiler upgrade invalidates the cache deterministically.
+priv fn workspace_digest(compiler_hash: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<str> = []
+    collect_workspace_files(".", "", mut files, 0)
     if files.is_empty() {
-        for known in ["web.json","package.lock","main.blood","web_app.blood","models.blood","jobs.blood","debug.blood","storage.blood","rain_generated.blood","rain_web.blood","rain_views.blood","rain_jobs.blood","rain_storage.blood","rain_content.blood","rain_debug.blood"] {
+        collect_workspace_files("", "", mut files, 0)
+    }
+    if files.is_empty() {
+        for known in ["web.json","package.lock","main.blood","web_app.blood","models.blood","jobs.blood","debug.blood","storage.blood","rain_generated.blood","rain_web.blood","rain_views.blood","rain_contract.blood","rain_jobs.blood","rain_storage.blood","rain_content.blood","rain_debug.blood","gen/rain_generated.blood","gen/rain_web.blood","gen/rain_views.blood","gen/rain_contract.blood","gen/rain_jobs.blood","gen/rain_storage.blood","gen/rain_content.blood","gen/rain_debug.blood"] {
             if std.sys.Fs.exists(known)? { files.push(known.clone()) }
         }
     }
     files.sort()
-    let manifest = "rain-callees-v3\n$compiler_hash\n"
+    let manifest = "rain-callees-v4\n$compiler_hash\n"
     for name in files {
         if (try digest(name)) is .Ok(h) {
             manifest.push("$name:$h\n")
@@ -155,10 +175,16 @@ priv fn save_callees_cache(digest_hex: str, evidence: CompilerEvidence) needs { 
     std.sys.Fs.write_atomic(CALLEES_CACHE_PATH, std.bytes.of_str(payload))?
 }
 
+priv fn strip_gen_prefix(file: str) -> str {
+    if file.starts_with("gen/") { return file[4..].clone() }
+    file.clone()
+}
+
 priv fn is_framework_file(file: str) -> bool {
-    file == "rain_web.blood" || file == "rain_generated.blood" || file == "rain_views.blood" ||
-        file == "rain_jobs.blood" || file == "rain_content.blood" || file == "rain_storage.blood" ||
-        file == "rain_debug.blood" || file.starts_with("std/") || file.starts_with(".blood/")
+    let f = strip_gen_prefix(file)
+    f == "rain_web.blood" || f == "rain_generated.blood" || f == "rain_views.blood" || f == "rain_contract.blood" ||
+        f == "rain_jobs.blood" || f == "rain_content.blood" || f == "rain_storage.blood" ||
+        f == "rain_debug.blood" || file.starts_with("gen/") || file.starts_with("std/") || file.starts_with(".blood/")
 }
 
 priv fn is_app_helper(call: CalleeSite) -> bool {
@@ -166,30 +192,31 @@ priv fn is_app_helper(call: CalleeSite) -> bool {
 }
 
 priv fn framework_primitive(call: CalleeSite) -> str {
-    if call.kind == "dot" && call.file == "rain_generated.blood" && call.target.ends_with("Query.collection") {
+    let file = strip_gen_prefix(call.file)
+    if call.kind == "dot" && file == "rain_generated.blood" && call.target.ends_with("Query.collection") {
         return "collection"
     }
     if call.kind != "direct" { return "" }
     let t = call.target.clone()
-    if call.file == "rain_generated.blood" && t.starts_with("app.collection_") {
+    if file == "rain_generated.blood" && t.starts_with("app.collection_") {
         return "collection"
     }
-    if call.file == "rain_web.blood" {
+    if file == "rain_web.blood" {
         for p in ["write_once","write_response","live_change","record_activity","record_activity_batch","read_through","set_preference","forget_activity","can_manage","account_set","render_page","refresh_fragment","fragment_response","page_window","prune_writes","still_authorized"] {
             if t == "app.$p" { return p.clone() }
         }
     }
-    if call.file == "rain_content.blood" {
+    if file == "rain_content.blood" {
         for p in ["matching_ids","index_text","unindex","attach","detach","download","remember_search","recent_searches","clear_searches"] {
             if t == "app.$p" { return p.clone() }
         }
     }
-    if call.file == "rain_storage.blood" {
+    if file == "rain_storage.blood" {
         for p in ["begin_upload","verify_upload","resume_upload","write_part","image_variant","prepare_file"] {
             if t == "app.$p" { return p.clone() }
         }
     }
-    if call.file == "rain_jobs.blood" {
+    if file == "rain_jobs.blood" {
         for p in ["enqueue","prune_jobs"] {
             if t == "app.$p" { return p.clone() }
         }
@@ -198,7 +225,7 @@ priv fn framework_primitive(call: CalleeSite) -> str {
 }
 
 priv fn model_from_call(call: CalleeSite, models: Vec<Model>) -> str {
-    if call.file != "rain_generated.blood" || !call.target.starts_with("app.") { return "" }
+    if strip_gen_prefix(call.file) != "rain_generated.blood" || !call.target.starts_with("app.") { return "" }
     let fname = call.target[4..].clone()
     if call.kind == "dot" {
         for m in models {
@@ -221,7 +248,7 @@ priv fn model_from_call(call: CalleeSite, models: Vec<Model>) -> str {
 }
 
 priv fn view_from_call(call: CalleeSite) -> str {
-    if call.kind != "direct" || call.file != "rain_views.blood" || !call.target.starts_with("app.") { return "" }
+    if call.kind != "direct" || strip_gen_prefix(call.file) != "rain_views.blood" || !call.target.starts_with("app.") { return "" }
     let fname = call.target[4..].clone()
     if fname.starts_with("view_") { return fname[5..].clone() }
     if fname.starts_with("append_view_") { return fname[12..].clone() }
@@ -249,7 +276,7 @@ priv fn analyze_entry_arms(item: CalleeItem, op_ids: Vec<str>) -> EntryAnalysis 
     let typed_exprs: Vec<u64> = []
     let has_typed_route = false
     for call in item.calls {
-        if call.kind == "direct" && call.target == "app.typed_route" && call.file == "rain_views.blood" {
+        if call.kind == "direct" && call.target == "app.typed_route" && (strip_gen_prefix(call.file) == "rain_contract.blood" || strip_gen_prefix(call.file) == "rain_views.blood") {
             has_typed_route = true
             if !typed_exprs.contains(call.expr) { typed_exprs.push(call.expr) }
         }
@@ -498,7 +525,7 @@ priv fn assemble_evidence(
         for call in job_item.calls {
             if is_uncertain_kind(call.kind) {
                 ev.jobs_incomplete = true
-            } else if call.kind == "direct" && call.target == "app.prune_writes" && call.file == "rain_web.blood" {
+            } else if call.kind == "direct" && call.target == "app.prune_writes" && strip_gen_prefix(call.file) == "rain_web.blood" {
                 ev.jobs_prune_writes = true
                 ev.jobs_prune_chain = ["app.perform_job", "app.prune_writes"]
             } else if is_app_helper(call) {
@@ -620,7 +647,7 @@ priv fn assemble_evidence(
                     }
                     frontier.push(TraversalTask { role:task.role.clone(), op_id:task.op_id.clone(), symbol:call.target.clone(), depth:task.depth+1, chain:next_chain })
                 } else if task.role == "jobs" {
-                    if call.kind == "direct" && call.target == "app.prune_writes" && call.file == "rain_web.blood" {
+                    if call.kind == "direct" && call.target == "app.prune_writes" && strip_gen_prefix(call.file) == "rain_web.blood" {
                         ev.jobs_prune_writes = true
                         let c = task.chain.clone()
                         c.push(call.target.clone())
@@ -742,5 +769,42 @@ priv fn collect_compiler_evidence(op_ids: Vec<str>, models: Vec<Model>) -> Compi
         status:"incomplete",
         error_code:"checkout_changed",
         error_message:"Workspace files changed during compiler call-graph traversal. Retry the command.",
+    }
+}
+
+test "workspace_digest recurses into slices/ and gen/ and ignores .blood/ and .git/" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("gen")?
+        std.sys.Fs.make_dir_all("slices")?
+        std.sys.Fs.make_dir_all(".blood")?
+        std.sys.Fs.make_dir_all(".git")?
+        std.sys.write_text("main.blood", "namespace app\n")?
+        std.sys.write_text("gen/rain_generated.blood", "// v1\n")?
+        std.sys.write_text("slices/createTicket.blood", "// s1\n")?
+        std.sys.write_text(".blood/cache.blood", "// ignored\n")?
+        std.sys.write_text(".git/ignored.blood", "// ignored\n")?
+
+        let d1 = workspace_digest("comp1")?
+        // Editing a file in slices/ invalidates the digest.
+        std.sys.write_text("slices/createTicket.blood", "// s2\n")?
+        let d2 = workspace_digest("comp1")?
+        assert d1 != d2
+
+        // Editing a file in gen/ invalidates the digest.
+        std.sys.write_text("gen/rain_generated.blood", "// v2\n")?
+        let d3 = workspace_digest("comp1")?
+        assert d2 != d3
+
+        // Editing files inside .blood/ or .git/ does NOT change the digest.
+        std.sys.write_text(".blood/cache.blood", "// changed\n")?
+        std.sys.write_text(".git/ignored.blood", "// changed\n")?
+        assert workspace_digest("comp1")? == d3
+
+        // Framework file and primitive helpers recognize both root and gen/ paths.
+        assert is_framework_file("gen/rain_web.blood")
+        assert is_framework_file("gen/rain_generated.blood")
+        assert !is_framework_file("slices/createTicket.blood")
+        let site = CalleeSite { expr:1, arm:0, kind:"direct", target:"app.write_once", file:"gen/rain_web.blood", member:"" }
+        assert framework_primitive(site) == "write_once"
     }
 }

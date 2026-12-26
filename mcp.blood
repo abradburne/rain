@@ -19,6 +19,7 @@ priv fn snapshot_file(path: str) -> FileBackup needs { std.sys.Fs } fails { std.
 priv fn restore_backups(backups: Vec<FileBackup>) needs { std.sys.Fs } fails { std.sys.IoError } {
     for b in backups {
         if b.existed {
+            ensure_parent_dir(b.path)?
             std.sys.Fs.write_atomic(b.path, std.bytes.of_str(b.content))?
         } else if std.sys.Fs.exists(b.path)? {
             std.sys.Fs.remove(b.path)?
@@ -32,20 +33,26 @@ priv fn try_intent_report(ops_json: str, run_test: bool, models: Vec<Model>, his
     let .Some(ops) = parse_intents(ops_json) else {
         return agent_error("invalid_intent","Expected a JSON intent object or non-empty array of up to 32 intent objects","rain help intent")
     }
+    let gen_file = gen_path(FILE)?
+    let web_file = gen_path("rain_web.blood")?
+    let views_file = gen_path("rain_views.blood")?
+    let contract_file = gen_path("rain_contract.blood")?
+    let client_file = gen_path("rain_client.ts")?
     let backups: Vec<FileBackup> = [
-        snapshot_file(FILE)?,
+        snapshot_file(gen_file)?,
         snapshot_file("web.json")?,
-        snapshot_file("rain_views.blood")?,
-        snapshot_file("rain_client.ts")?,
+        snapshot_file(views_file)?,
+        snapshot_file(contract_file)?,
+        snapshot_file(client_file)?,
     ]
     for op in ops {
         if op.op == "add_slice" && valid_name(op.id) {
-            backups.push(snapshot_file(slice_filename(op.id))?)
+            backups.push(snapshot_file(slice_path(op.id)?)?)
         }
     }
 
     let has_spec = std.sys.Fs.exists("web.json")?
-    let has_web = std.sys.Fs.exists("rain_web.blood")?
+    let has_web = std.sys.Fs.exists(web_file)?
     if has_spec != has_web {
         return agent_error("incomplete_web","The web runtime and web.json must both be present.","rain runtime --check")
     }
@@ -86,7 +93,7 @@ priv fn try_intent_report(ops_json: str, run_test: bool, models: Vec<Model>, his
                 return agent_error("invalid_route_intent","Invalid ${item.op} intent for ${item.id}","rain context routes")
             }
             if item.op == "add_slice" {
-                let sfile = slice_filename(item.id)
+                let sfile = slice_path(item.id)?
                 if std.sys.Fs.exists(sfile)? {
                     return agent_error("slice_exists","Slice file $sfile already exists","rain context routes")
                 }
@@ -103,10 +110,14 @@ priv fn try_intent_report(ops_json: str, run_test: bool, models: Vec<Model>, his
     }
 
     let .Some(after_models) = project(next_history) else { return agent_error("invalid_schema","Invalid resulting schema","rain inspect") }
-    if schema_changed { std.sys.Fs.write_atomic(FILE, std.bytes.of_str(generate(next_history)))? }
+    if schema_changed {
+        ensure_parent_dir(gen_file)?
+        std.sys.Fs.write_atomic(gen_file, std.bytes.of_str(generate(next_history)))?
+    }
     if contract_changed { std.sys.Fs.write_atomic("web.json", std.bytes.of_str(next_spec))? }
     let slice_files: Vec<str> = []
     for (sfile, ssrc) in pending_slices {
+        ensure_parent_dir(sfile)?
         std.sys.Fs.write_atomic(sfile, std.bytes.of_str(ssrc))?
         slice_files.push(sfile.clone())
     }
@@ -115,7 +126,7 @@ priv fn try_intent_report(ops_json: str, run_test: bool, models: Vec<Model>, his
             restore_backups(backups)?
             return AgentReport { status:1, body:r#"{"schema_version":1,"ok":false,"kind":"try","rolled_back":true,"failed":"views","error":"View/client generation failed; rolled back all changes"}"# }
         }
-    } else if !web && schema_changed && std.sys.Fs.exists("rain_client.ts")? {
+    } else if !web && schema_changed && std.sys.Fs.exists(client_file)? {
         if bindings(openapi(render(after_models)),false,true) is .Some(bound) {
             if write_client(bound.client,false,true,bound.count)? != 0 {
                 restore_backups(backups)?
@@ -207,8 +218,9 @@ priv fn mcp_tool_result(id_raw: str, report: AgentReport) -> str {
 }
 
 priv fn load_app_state() -> Option<(Vec<Model>, Vec<Model>)> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    if !std.sys.Fs.exists(FILE)? { return .None }
-    let old = std.sys.Fs.read_text(FILE)?
+    let gen_file = gen_path(FILE)?
+    if !std.sys.Fs.exists(gen_file)? { return .None }
+    let old = std.sys.Fs.read_text(gen_file)?
     let history = parse_generated_history(old) ?? return .None
     let .Some(models) = project(history) else { return .None }
     .Some((models, history))

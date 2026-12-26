@@ -1,6 +1,6 @@
 # Debugging a Rain web app
 
-Rain 0.0.2 · Blood 0.0.22 · [Example app](https://github.com/abradburne/ember-rain)
+Rain 0.0.3 · Blood 0.0.22 · [Example app](https://github.com/abradburne/ember-rain)
 
 A 403 might come from the browser origin, CSRF or an application policy. Start with the failed request's `X-Request-ID` header or a `request_id` in the server log. The generated TypeScript client carries this value as `RainError.requestId` when present.
 
@@ -66,4 +66,4 @@ Each recorded request or worker attempt adds a database write. Rain trims entrie
 
 Inspect sql.statements in rain explain for the traced request handler. A value of -1 means unavailable. Check doctor for worker coverage and scheduler freshness. File export requires a new local filename ending in _tests.blood. Existing tests are preserved.
 
-Web logs report through_journal_us, which includes the journal write. The journal records duration_us before its own write. Neither includes network delivery. The server prefixes request IDs with a process identifier. Monitor stderr for trace.write_failed events. Busy job journal writes retry up to three times independently of the job handler.
+Web logs emit `http.request` JSON lines on stderr with `at`, `request_id`, `method`, static route `pattern` (`null` when unmatched), numeric `route` (`null` when unmatched), `status`, and `through_journal_us`, which includes the journal write (never raw URLs, paths, or query strings). The journal records duration_us before its own write. Neither includes network delivery. The server prefixes request IDs with a process identifier. Monitor stderr for trace.write_failed events. Busy job journal writes retry up to three times independently of the job handler.

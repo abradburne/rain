@@ -2,6 +2,38 @@
 
 All notable changes to Rain are documented in this file.
 
+## v0.0.3 — 2026-12-26
+
+A major template, architecture, and Blood 0.0.22 ecosystem release focused on fast SSR views, clean agent-first directory boundaries, live-reloading `rain dev`, built-in rate limiting, and readable PII-safe logs.
+
+### Added
+- **Standard Agent-First Directory Layout (`gen/`, `slices/`, `views/`, `tests/`)**:
+  - New apps place all Rain-owned generated files under `gen/` (`gen/rain_generated.blood`, `gen/rain_web.blood`, `gen/rain_views.blood`, `gen/rain_contract.blood`, `gen/rain_debug.blood`, `gen/rain_jobs.blood`, `gen/rain_storage.blood`, `gen/rain_content.blood`, `gen/rain_client.ts`) and vertical slices under `slices/<op>.blood`, keeping `namespace app` with zero `pub`/`use` churn.
+  - Legacy flat-root v0.0.1 / v0.0.2 apps are auto-detected transparently via `uses_gen_dir()` so existing apps continue working without migration breakage.
+  - Subdirectory-aware `callees.blood` (`workspace_digest` recursion), `test_report.blood` (`slices/foo.blood:42` paths), `devbin.blood` (`gen/` ignored), `context.blood`, `graph.blood`, and transactional `rain try` snapshot/rollback.
+- **Static Asset Serving & Externalized Browser Runtime (`/_rain/browser.<hash>.js`, `/assets/*path`)**:
+  - Externalized Rain's 11.6 KB browser runtime to `/_rain/browser.<hash>.js` with `Cache-Control: public, max-age=31536000, immutable` and `ETag`/304 support, cutting 11.6 KB from every HTML page response.
+  - Added symlink-safe `/assets/*path` serving (`read_regular_bounded_nofollow`, strict path traversal rejection, safe MIME allowlist, `ETag`/304, immutable caching for fingerprinted files). Edits in `assets/` never trigger Blood rebuilds in `rain dev`.
+- **Real SSR Template Compiler (`views/*.rain`) — Tiers 1, 2 & 3**:
+  - **Split `gen/rain_contract.blood` out of `gen/rain_views.blood`**: Starter `rain_views.blood` dropped 71% (26.3 KB → 7.6 KB), and `.rain`-only edits no longer rewrite the OpenAPI contract or TypeScript client.
+  - **Safe double-quoted attribute bindings**: `{@field}`, `{@id:i64}`, `{@total:u64}`, and `{@item.field}` in `href`/`src`/`action`/`class`/`data-*`/`value`. URL attributes use Blood's `http.HtmlBuf.attr_url` (or strict safe-prefix checks); dangerous `on*`/`style`/`srcdoc`/`srcset` and `{+slot}` in attributes fail closed.
+  - **Single-buffer structural primitives**: `{#if cond}` / `{#else}` / `{#if !cond}`, `{#each tags as tag}` / `{#each tickets:Ticket as ticket}`, and two-pass validated `{>partial key=@val}` (checking unknown partials, cycles, and argument completeness) — compiling directly to native Blood `if`/`for`/`append_view_*` into one `http.HtmlBuf`.
+  - **Named View Props Structs & Typed Bindings**: Generates `pub struct View<Name>` + `render_view_<name>(p)` alongside positional `view_<name>(...)`, and writes `:i64`/`:u64` bindings directly via `html.i64(...)`/`html.u64(...)`.
+  - **Compiler-Sealed `Markup` backed by Blood's `http.SafeHtml`**: Replaced unsealed `pub struct Markup { pub html: str }` with `pub struct Markup { priv safe: http.SafeHtml }` (with `Markup.empty()`, `view_text(s)`, `Markup.from_safe(...)`, `Markup.as_str(...)`, `Markup.into_safe(...)`, `Markup.append(...)`), eliminating redundant `into_str()` / `raw_trusted()` round-trips and preparing cleanly for Blood `v0.0.23`'s `pkg/html.Html`.
+  - **Structured `file:line:col` JSON Template Diagnostics**: `rain views` / `rain views --check` now report exact `file`, `line`, `col`, `code`, and `message` across 13+ distinct error codes.
+- **First-Party `pkg/watch` Live Reload in `rain dev`**:
+  - `rain dev` watches `.rain`, `web.json`, and user `.blood` files via Blood's native `pkg/watch` (`FSEvents`/`inotify`/`IOCP`), recompiling views and restarting `.blood/rain-dev` automatically while ignoring `gen/`, `assets/`, and generated files. Added `rain dev --no-watch` for single-process runs.
+- **First-Party `pkg/ratelimit` Auth Throttling**:
+  - Added `Dep { name: "ratelimit", source: .Blood }` and `pub service RateLimit` (`LiveRateLimit` GCRA `60/min`, burst `20`, `max_keys: 10000` in `serve_loop`; `NoRateLimit` in `WebTests`/`FrameworkTests`), returning HTTP `429 Too Many Requests` + `Retry-After` on `/auth/register`, `/auth/login`, and `/auth/recover` bursts.
+- **Agent-Friendly, PII-Safe `http.request` Stderr Logs**:
+  - `observe()` now emits static `"method"` and `"pattern"` alongside `"route"`, `"status"`, and `"through_journal_us"`, and emits `"route":null,"pattern":null` on unmatched 404 routes instead of `4294967295`. Raw URLs and query strings are never logged.
+
+### Improved & Fixed
+- **Single-buffer `render_page` and `pagination()`**: Eliminated redundant `HtmlBuf` allocations and `SafeHtml` unwrap/rewrap copies.
+- **Backwards-compatible `rain_generated.blood` header**: Parses `// rain 0.0.1 `, `// rain 0.0.2 `, and `// rain 0.0.3 ` so existing apps upgrade cleanly via `rain upgrade`.
+
+---
+
 ## v0.0.2 — 2026-12-26
 
 An AI-first release focused on single-turn speed, compiler-backed verification, zero-server route probing, co-located vertical slices, and native MCP integration (for Blood 0.0.22).

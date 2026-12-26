@@ -116,7 +116,7 @@ priv fn security_keys(node: std.json.DocNode) -> Vec<Vec<str>> {
     alternatives
 }
 
-priv fn route_context(spec: str, shape: ClientShape, item: RouteItem, web: bool) -> AgentReport {
+priv fn route_context(spec: str, shape: ClientShape, item: RouteItem, web: bool, gen_file: str = "rain_generated.blood") -> AgentReport {
     let doc = std.json.Doc.parse(spec) ?? return bad_contract()
     let root = doc.root()
     let .Some(paths) = root.get("paths") else { return bad_contract() }
@@ -144,7 +144,7 @@ priv fn route_context(spec: str, shape: ClientShape, item: RouteItem, web: bool)
     for key in ["x-rain-route","x-rain-collection","x-rain-window","x-rain-transfer","x-rain-part","x-rain-idempotency"] {
         if op.get(key) is .Some(flag) && (flag.as_bool() ?? false) { flags.push(key.clone()) }
     }
-    let source = if web { "web.json" } else { "rain_generated.blood" }
+    let source = if web { "web.json" } else { gen_file.clone() }
     let next = if web { "rain views --check" } else { "rain client --check" }
     let data = "\"route\":${std.json.encode(item)},\"source\":\"$source\",\"flags\":${std.json.encode(flags)},\"security_schemes\":${std.json.encode(security)},\"parameters\":${std.json.encode(params)}"
     if flags.contains("x-rain-idempotency") {
@@ -155,12 +155,12 @@ priv fn route_context(spec: str, shape: ClientShape, item: RouteItem, web: bool)
     context_reply("route",data,"rain routes")
 }
 
-priv fn public_context(spec: str, web: bool, args: Vec<str>, models: Vec<Model>, versions: u64, comp_json: str = "") -> AgentReport {
+priv fn public_context(spec: str, web: bool, args: Vec<str>, models: Vec<Model>, versions: u64, comp_json: str = "", gen_file: str = "rain_generated.blood") -> AgentReport {
     let .Some(bound) = bindings(spec,web,args.len() > 1) else { return bad_contract() }
     if args.len() == 1 {
         let mode = if web { "web" } else { "crud" }
         let edit: Vec<str> = ["models.blood","jobs.blood","main.blood"]
-        if web { for f in ["web.json","web_app.blood","views/","storage.blood","debug.blood"] { edit.push(f.clone()) } }
+        if web { for f in ["web.json","web_app.blood","slices/","views/","storage.blood","debug.blood"] { edit.push(f.clone()) } }
         let names: Vec<str> = []
         for model in models { if names.len() == CONTEXT_PAGE { break }; names.push(model.name.clone()) }
         let truncated = models.len() > CONTEXT_PAGE
@@ -190,7 +190,7 @@ priv fn public_context(spec: str, web: bool, args: Vec<str>, models: Vec<Model>,
             let data = "\"route\":${std.json.encode(item)},\"args\":${std.json.encode(binding.args)},\"sort\":\"${binding.default_sort}\",\"size\":25,\"max\":100,\"one_of\":[\"before\",\"after\",\"page\"],\"counts\":\"page only\",\"links\":[\"meta.previous\",\"meta.next\"]"
             return context_reply("collection",data,"rain context route ${shape.name}")
         }
-        if args[1] == "route" { return route_context(spec,shape,item,web) }
+        if args[1] == "route" { return route_context(spec,shape,item,web,gen_file) }
         items.push(std.json.encode(item))
     }
     if search || args[1] == "routes" { return context_page(args[1],items,args,"rain routes") }
@@ -199,7 +199,7 @@ priv fn public_context(spec: str, web: bool, args: Vec<str>, models: Vec<Model>,
 
 priv fn context(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -> AgentReport needs { std.sys.Fs, std.sys.Process, CompilerEnv } fails { std.sys.IoError, std.Malformed } {
     let contract = std.sys.Fs.exists("web.json")?
-    let runtime = std.sys.Fs.exists("rain_web.blood")?
+    let runtime = std.sys.Fs.exists(gen_path("rain_web.blood")?)?
     let web = contract || runtime
     if args.len() > 1 {
         if args[1] == "--snapshot" && args.len() == 2 {
@@ -230,13 +230,28 @@ priv fn context(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -> Agen
                 if entry.name.ends_with(".rain") { files.push(entry.name.clone()) }
             }
             files.sort()
-            let items: Vec<str> = []
+            let entries: Vec<(str, str, str)> = []
             for file in files {
                 let src = std.sys.Fs.read_text("views/$file")?
                 let name = file[0..file.len()-5].clone()
-                let sig = match compile_view(name,src) {
-                    .Some(fn_text) => if (try std.text.split_once(fn_text," {")) is .Ok(pair) { pair.before.clone() } else { "" },
-                    .None => "invalid",
+                entries.push(("views/$file", name, src))
+            }
+            let scripts: Vec<str> = []
+            let styles: Vec<str> = []
+            let compiled_set = compile_view_set(entries, mut scripts, mut styles)
+            let items: Vec<str> = []
+            for idx in 0..files.len() {
+                let file = files[idx].clone()
+                let sig = match compiled_set {
+                    .Ok(list) => if (try std.text.split_once(list[idx].1, " {")) is .Ok(pair) { pair.before.clone() } else { "" },
+                    .Err(_) => {
+                        let src = std.sys.Fs.read_text("views/$file")?
+                        let name = file[0..file.len()-5].clone()
+                        match compile_view(name,src) {
+                            .Some(fn_text) => if (try std.text.split_once(fn_text," {")) is .Ok(pair) { pair.before.clone() } else { "" },
+                            .None => "invalid",
+                        }
+                    },
                 }
                 items.push("{\"file\":${std.json.encode("views/$file")},\"signature\":${std.json.encode(sig)}}")
             }
@@ -249,7 +264,7 @@ priv fn context(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -> Agen
     if contract != runtime { return agent_error("incomplete_web","The web runtime and web.json must both be present.","rain runtime --check") }
     let spec = if web { std.sys.Fs.read_text("web.json")? } else { openapi(render(models)) }
     let comp_json = if args.len() == 1 { compiler_summary_json(compiler_info()) } else { "" }
-    public_context(spec,web,args,models,history.len(),comp_json)
+    public_context(spec,web,args,models,history.len(),comp_json,gen_path(FILE)?)
 }
 
 priv fn valid_hex(s: str) -> bool {

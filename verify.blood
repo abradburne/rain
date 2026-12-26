@@ -9,7 +9,7 @@ priv fn verification_steps(paths: Vec<str>, web: bool, deployed: bool, client: b
     for path in paths {
         if path.starts_with("deploy/") && !path.contains("..") && web {
             deployment = true
-        } else if path == "rain_client.ts" {
+        } else if path == "rain_client.ts" || path == "gen/rain_client.ts" || path == "rain_contract.blood" || path == "gen/rain_contract.blood" {
             contract = true
         } else if web && path.starts_with("views/") && path.ends_with(".rain") && !path.contains("..") {
             contract = true
@@ -32,16 +32,20 @@ priv fn auto_fix_local(history: Vec<Model>, models: Vec<Model>, web: bool) -> Op
     needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed }
 {
     let applied: Vec<str> = []
-    let targets: Vec<(str, str)> = [(FILE.clone(), generate(history)), ("rain_jobs.blood", if web { web_jobs() } else { JOBS_TEXT.clone() })]
+    let views_file = gen_path("rain_views.blood")?
+    let contract_file = gen_path("rain_contract.blood")?
+    let client_file = gen_path("rain_client.ts")?
+    let targets: Vec<(str, str)> = [(gen_path(FILE)?, generate(history)), (gen_path("rain_jobs.blood")?, if web { web_jobs() } else { JOBS_TEXT.clone() })]
     if web {
-        targets.push(("rain_web.blood", WEB_RUNTIME_TEXT.clone()))
-        targets.push(("rain_storage.blood", STORAGE_TEXT.clone()))
-        targets.push(("rain_content.blood", CONTENT_TEXT.clone()))
-        targets.push(("rain_debug.blood", DEBUG_TEXT.clone()))
+        targets.push((gen_path("rain_web.blood")?, WEB_RUNTIME_TEXT.clone()))
+        targets.push((gen_path("rain_storage.blood")?, STORAGE_TEXT.clone()))
+        targets.push((gen_path("rain_content.blood")?, CONTENT_TEXT.clone()))
+        targets.push((gen_path("rain_debug.blood")?, DEBUG_TEXT.clone()))
     }
     for (path, expected) in targets {
         let current = if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { "" }
         if current != expected {
+            ensure_parent_dir(path)?
             std.sys.Fs.write_atomic(path, std.bytes.of_str(expected))?
             applied.push("runtime_drift:$path")
         }
@@ -49,15 +53,16 @@ priv fn auto_fix_local(history: Vec<Model>, models: Vec<Model>, web: bool) -> Op
     if web && std.sys.Fs.exists("views")? {
         if views(true,true)? != 0 {
             if views(false,true)? != 0 { return .None }
-            applied.push("stale_views:rain_views.blood")
-            applied.push("stale_client:rain_client.ts")
+            applied.push("stale_views:$views_file")
+            applied.push("stale_views:$contract_file")
+            applied.push("stale_client:$client_file")
         }
-    } else if !web && std.sys.Fs.exists("rain_client.ts")? {
+    } else if !web && std.sys.Fs.exists(client_file)? {
         if bindings(openapi(render(models)),false) is .Some(routes) {
-            let old_client = std.sys.Fs.read_text("rain_client.ts")?
+            let old_client = std.sys.Fs.read_text(client_file)?
             if old_client != routes.client {
                 if write_client(routes.client,false,true,routes.count)? != 0 { return .None }
-                applied.push("stale_client:rain_client.ts")
+                applied.push("stale_client:$client_file")
             }
         }
     }
@@ -80,9 +85,10 @@ priv fn verify_app(args: Vec<str>, history: Vec<Model>, models: Vec<Model>) -> u
     }
     if dry && auto_fix { return reject("Cannot combine --plan and --fix","verify_usage","rain help verify")? }
     let has_spec = std.sys.Fs.exists("web.json")?
-    let has_web = std.sys.Fs.exists("rain_web.blood")?
+    let has_web = std.sys.Fs.exists(gen_path("rain_web.blood")?)?
+    let client_file = gen_path("rain_client.ts")?
     let web = has_spec || has_web
-    let checks = verification_steps(paths,web,std.sys.Fs.exists("deploy")?,std.sys.Fs.exists("rain_client.ts")?)
+    let checks = verification_steps(paths,web,std.sys.Fs.exists("deploy")?,std.sys.Fs.exists(client_file)?)
     let scoped = !paths.is_empty()
     if dry {
         return emit("{\"schema_version\":1,\"ok\":true,\"scoped\":$scoped,\"planned\":${std.json.encode(checks)},\"ran\":[]}")?
@@ -119,7 +125,7 @@ priv fn verify_app(args: Vec<str>, history: Vec<Model>, models: Vec<Model>) -> u
             }
         } else { return reject("Unknown verification step","unknown_check","rain verify --plan")? }
     }
-    let full_checks = verification_steps([],web,std.sys.Fs.exists("deploy")?,std.sys.Fs.exists("rain_client.ts")?)
+    let full_checks = verification_steps([],web,std.sys.Fs.exists("deploy")?,std.sys.Fs.exists(client_file)?)
     let skipped: Vec<str> = []
     for c in full_checks { if !checks.contains(c) { skipped.push(c.clone()) } }
     let fixed_field = if auto_fix { ",\"auto_fixed\":${std.json.encode(auto_fixed)}" } else { "" }

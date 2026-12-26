@@ -83,6 +83,202 @@ priv fn capture_dev_app(args: Vec<str>) -> AgentReport needs { std.sys.Fs, std.s
     AgentReport { status:status_code, body }
 }
 
+@derive(Copy, Eq)
+priv enum DevWatchAction {
+    Ignore,
+    RebuildCode,
+    RebuildViewsAndCode,
+}
+
+priv fn path_basename(path: str) -> str {
+    let slash = path.len()
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            slash = i
+            break
+        }
+    }
+    if slash < path.len() { return path[slash + 1..].clone() }
+    path.clone()
+}
+
+priv fn classify_dev_change(path: str) -> DevWatchAction {
+    if path.is_empty() { return .Ignore }
+    if path.starts_with(".blood/") || path.contains("/.blood/") || path.contains("\\.blood\\") { return .Ignore }
+    if path.starts_with(".git/") || path.contains("/.git/") || path.contains("\\.git\\") { return .Ignore }
+    if path.starts_with("gen/") || path.contains("/gen/") || path.contains("\\gen\\") { return .Ignore }
+    if path.starts_with("assets/") || path.contains("/assets/") || path.contains("\\assets\\") { return .Ignore }
+    let base = path_basename(path)
+    if base.is_empty() || base.starts_with("rain.db") || base.ends_with(".tmp") || base.ends_with(".swp") || base.ends_with(".bak") {
+        return .Ignore
+    }
+    if base == "web.json" || base.ends_with(".rain") { return .RebuildViewsAndCode }
+    if base.ends_with(".blood") {
+        if base.starts_with("rain_") { return .Ignore }
+        return .RebuildCode
+    }
+    .Ignore
+}
+
+priv fn merge_dev_action(a: DevWatchAction, b: DevWatchAction) -> DevWatchAction {
+    if a == .RebuildViewsAndCode || b == .RebuildViewsAndCode { return .RebuildViewsAndCode }
+    if a == .RebuildCode || b == .RebuildCode { return .RebuildCode }
+    .Ignore
+}
+
+priv fn spawn_dev_child(bin: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(bin)
+    std.sys.arg(mut cmd, "dev")
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: true,
+        reset_sigpipe: false,
+    })?
+}
+
+priv fn stop_dev_child(move child: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match move child {
+        .Some(c) => std.sys.IoChild.abort(move c),
+        .None => {},
+    }
+}
+
+priv fn run_dev_watch() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, CompilerEnv } fails { std.sys.IoError, std.Malformed } {
+    let cfg = watch.Config {
+        ignore: [".blood", ".git", "gen", "assets", "node_modules", "rain.db", "rain.db-wal", "rain.db-shm", "rain.db-journal", "*.tmp", "*.swp"],
+        coalesce_ms: 100u64,
+        gitignore: false,
+    }
+    let w = watch.Watch.open(move cfg) catch {
+        _ => {
+            std.sys.Stdio.eprintln(r#"{"event":"dev.watch_unavailable","fallback":"no_watch"}"#)
+            return run_dev_app(["dev"])?
+        },
+    }
+    defer watch.Watch.close(move w)
+    if w.attach(".").is_none() {
+        std.sys.Stdio.eprintln(r#"{"event":"dev.watch_unavailable","fallback":"no_watch"}"#)
+        return run_dev_app(["dev"])?
+    }
+    let child: Option<std.sys.IoChild> = .None
+    defer stop_dev_child(move child)
+    match ensure_dev_binary()? {
+        .Ready(path) => {
+            match try spawn_dev_child(path) {
+                .Ok(c) => {
+                    let pid = c.pid()
+                    stop_dev_child(std.mem.replace<Option<std.sys.IoChild>>(mut child, .Some(move c)))
+                    std.sys.Stdio.eprintln("{\"event\":\"dev.watching\",\"pid\":$pid}")
+                },
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("{\"event\":\"dev.spawn_failed\",\"error\":${std.json.encode(std.text.show(err))},\"status\":\"waiting_for_changes\"}")
+                },
+            }
+        },
+        .BuildFailed(code) => {
+            std.sys.Stdio.eprintln("{\"event\":\"dev.rebuild_failed\",\"stage\":\"build\",\"code\":$code,\"status\":\"waiting_for_changes\"}")
+        },
+        .Unavailable => return run_dev_app(["dev"])?,
+    }
+    let events: Vec<watch.Event> = []
+    let overflows: Vec<watch.Overflow> = []
+    loop {
+        events.clear()
+        overflows.clear()
+        let _ = w.next_batch(mut events, 250u64) catch {
+            err => {
+                std.sys.Stdio.eprintln("{\"event\":\"dev.watch_error\",\"error\":${std.json.encode(std.text.show(err))}}")
+                break 1u8
+            },
+        }
+        let had_overflow = w.take_overflow(mut overflows) > 0u64
+        let action = if had_overflow { DevWatchAction.RebuildViewsAndCode } else { DevWatchAction.Ignore }
+        for ev in events {
+            action = merge_dev_action(action, classify_dev_change(ev.path))
+        }
+        let current = std.mem.replace<Option<std.sys.IoChild>>(mut child, .None)
+        match move current {
+            .Some(c) => {
+                match try c.try_wait() {
+                    .Ok(.Some(status)) => {
+                        let code = if status is .Code { code } { code.to_i64() } else { -1i64 }
+                        std.sys.IoChild.abort(move c)
+                        std.sys.Stdio.eprintln("{\"event\":\"dev.child_exited\",\"code\":$code,\"status\":\"waiting_for_changes\"}")
+                    },
+                    .Ok(.None) => {
+                        stop_dev_child(std.mem.replace<Option<std.sys.IoChild>>(mut child, .Some(move c)))
+                    },
+                    .Err(_) => {
+                        std.sys.IoChild.abort(move c)
+                    },
+                }
+            },
+            .None => {},
+        }
+        if action == .Ignore { continue }
+        let reason = if action == .RebuildViewsAndCode { "views" } else { "code" }
+        std.sys.Stdio.eprintln("{\"event\":\"dev.reload\",\"reason\":\"$reason\"}")
+        if action == .RebuildViewsAndCode {
+            let view_rc = views(false, true) catch {
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("{\"event\":\"dev.rebuild_failed\",\"stage\":\"views\",\"error\":${std.json.encode(std.text.show(std.sys.io(kind, path)))},\"status\":\"waiting_for_changes\"}")
+                    1u8
+                },
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("{\"event\":\"dev.rebuild_failed\",\"stage\":\"views\",\"error\":\"Invalid UTF-8 in view file\",\"status\":\"waiting_for_changes\"}")
+                    1u8
+                },
+            }
+            if view_rc != 0u8 {
+                std.sys.Stdio.eprintln("{\"event\":\"dev.rebuild_failed\",\"stage\":\"views\",\"code\":$view_rc,\"status\":\"waiting_for_changes\"}")
+                continue
+            }
+        }
+        let built_err = ""
+        let built = ensure_dev_binary() catch {
+            std.sys.IoError { kind, path } => {
+                built_err = std.text.show(std.sys.io(kind, path))
+                DevBinState.Unavailable
+            },
+            std.Malformed { .. } => {
+                built_err = "Invalid UTF-8 in source file"
+                DevBinState.Unavailable
+            },
+        }
+        if !built_err.is_empty() {
+            std.sys.Stdio.eprintln("{\"event\":\"dev.rebuild_failed\",\"stage\":\"build\",\"error\":${std.json.encode(built_err)},\"status\":\"waiting_for_changes\"}")
+            continue
+        }
+        match built {
+            .Ready(path) => {
+                let prev = std.mem.replace<Option<std.sys.IoChild>>(mut child, .None)
+                stop_dev_child(move prev)
+                match try spawn_dev_child(path) {
+                    .Ok(c) => {
+                        let pid = c.pid()
+                        stop_dev_child(std.mem.replace<Option<std.sys.IoChild>>(mut child, .Some(move c)))
+                        std.sys.Stdio.eprintln("{\"event\":\"dev.restarted\",\"pid\":$pid}")
+                    },
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("{\"event\":\"dev.spawn_failed\",\"error\":${std.json.encode(std.text.show(err))},\"status\":\"waiting_for_changes\"}")
+                    },
+                }
+            },
+            .BuildFailed(code) => {
+                std.sys.Stdio.eprintln("{\"event\":\"dev.rebuild_failed\",\"stage\":\"build\",\"code\":$code,\"status\":\"waiting_for_changes\"}")
+            },
+            .Unavailable => {
+                std.sys.Stdio.eprintln(r#"{"event":"dev.rebuild_failed","stage":"compiler","status":"waiting_for_changes"}"#)
+            },
+        }
+    }
+}
+
 test "dev binary digest check detects missing and mismatched digests" {
     provide { std.sys.MemFs } {
         assert !dev_binary_matches("abc123")?
@@ -94,4 +290,29 @@ test "dev binary digest check detects missing and mismatched digests" {
         std.sys.write_text(DEV_DIGEST_PATH, "abc123")?
         assert dev_binary_matches("abc123")?
     }
+}
+
+test "dev watcher classifies user sources, views, and ignored generated files" {
+    assert classify_dev_change("views/home.rain") == .RebuildViewsAndCode
+    assert classify_dev_change("/tmp/app/web.json") == .RebuildViewsAndCode
+    assert classify_dev_change("/tmp/app/web_app.blood") == .RebuildCode
+    assert classify_dev_change("slice_list_tasks.blood") == .RebuildCode
+    assert classify_dev_change("slices/createTicket.blood") == .RebuildCode
+    assert classify_dev_change("/tmp/app/slices/createTicket.blood") == .RebuildCode
+    assert classify_dev_change("tests/app_tests.blood") == .RebuildCode
+    assert classify_dev_change("gen/rain_views.blood") == .Ignore
+    assert classify_dev_change("gen/rain_contract.blood") == .Ignore
+    assert classify_dev_change("/tmp/app/gen/rain_web.blood") == .Ignore
+    assert classify_dev_change("/tmp/app/gen/custom.blood") == .Ignore
+    assert classify_dev_change("/tmp/app/rain_views.blood") == .Ignore
+    assert classify_dev_change("/tmp/app/rain_contract.blood") == .Ignore
+    assert classify_dev_change("/tmp/app/rain_web.blood") == .Ignore
+    assert classify_dev_change("assets/app.css") == .Ignore
+    assert classify_dev_change("/tmp/app/assets/js/app.js") == .Ignore
+    assert classify_dev_change("assets/nested/logo.svg") == .Ignore
+    assert classify_dev_change("/tmp/app/.blood/rain-dev") == .Ignore
+    assert classify_dev_change("/tmp/app/.git/HEAD") == .Ignore
+    assert classify_dev_change("/tmp/app/rain.db-wal") == .Ignore
+    assert merge_dev_action(.Ignore, .RebuildCode) == .RebuildCode
+    assert merge_dev_action(.RebuildCode, .RebuildViewsAndCode) == .RebuildViewsAndCode
 }

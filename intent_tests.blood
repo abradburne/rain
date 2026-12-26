@@ -83,10 +83,37 @@ test "typed add_slice creates co-located slice file, typed schemas, collection a
         assert list_slice.contains("TaskQuery {}")
         assert list_slice.contains("q.collection(req, collection_op_listTasks())?")
 
-        // Verify rain_views.blood wired slice_allowed and slice_action automatically.
+        // Verify rain_contract.blood wired slice_allowed and slice_action automatically.
+        let contract_src = std.sys.Fs.read_text("rain_contract.blood")?
+        assert contract_src.contains("priv fn slice_allowed(user: Principal, req: http.Request)")
+        assert contract_src.contains(".Some(.Op_createTask) => .Some(allow_createTask(user, req)?)")
+        assert contract_src.contains(".Some(.Op_listTasks) => .Some(handle_listTasks(user, req)?)")
         let views_src = std.sys.Fs.read_text("rain_views.blood")?
-        assert views_src.contains("priv fn slice_allowed(user: Principal, req: http.Request)")
-        assert views_src.contains(".Some(.Op_createTask) => .Some(allow_createTask(user, req)?)")
-        assert views_src.contains(".Some(.Op_listTasks) => .Some(handle_listTasks(user, req)?)")
+        assert views_src.contains("view_home") && !views_src.contains("slice_allowed")
+    }
+}
+
+test "standard gen/ layout writes slices under slices/ and generated outputs under gen/" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
+        std.sys.Fs.make_dir_all("gen")?
+        std.sys.Fs.make_dir_all("views")?
+        std.sys.write_text("gen/rain_generated.blood",generate([]))?
+        std.sys.write_text("web.json",WEB_SPEC)?
+        std.sys.write_text("gen/rain_web.blood",WEB_RUNTIME_TEXT)?
+        std.sys.write_text("web_app.blood",WEB_POLICY_TEXT)?
+        std.sys.write_text("jobs.blood",WORKERS_TEXT)?
+        std.sys.write_text("views/home.rain","<h1>Home</h1>")?
+
+        let payload = r#"[{"op":"add_model","name":"Milestone","fields":["title:string"]},{"op":"add_slice","method":"post","path":"/milestones","id":"createMilestone","req":["title:string"],"res_model":"Milestone","policy":"authenticated"}]"#
+        assert cli(["intent","apply",payload])? == 0
+        assert std.sys.Fs.exists("slices/createMilestone.blood")?
+        assert !std.sys.Fs.exists("slice_createMilestone.blood")?
+        assert std.sys.Fs.exists("gen/rain_views.blood")?
+        assert std.sys.Fs.exists("gen/rain_contract.blood")?
+        assert std.sys.Fs.exists("gen/rain_client.ts")?
+        let contract_src = std.sys.Fs.read_text("gen/rain_contract.blood")?
+        assert contract_src.contains(".Some(.Op_createMilestone) => .Some(handle_createMilestone(user, req)?)")
+        let views_src = std.sys.Fs.read_text("gen/rain_views.blood")?
+        assert views_src.contains("view_home") && !views_src.contains("slice_action")
     }
 }

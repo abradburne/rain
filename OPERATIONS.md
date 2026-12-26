@@ -1,4 +1,4 @@
-# Operating Rain 0.0.2
+# Operating Rain 0.0.3
 
 ## Development
 
@@ -10,7 +10,11 @@ rain test --json
 rain dev
 ```
 
-`rain dev` applies migrations, serves http://127.0.0.1:3000 and processes up to eight jobs per tick on the web loop. Both schedules and retries use the same database tables as release workers. Restart after changing Blood code. For deliberate stepping, run `rain migrate` and `rain serve` instead. In another terminal use `rain jobs schedules`, `rain jobs tick`, `rain jobs list` and `rain jobs run`. The last command claims at most one due job. Check the returned ID (zero means idle) and completed flag.
+`rain dev` applies migrations, serves http://127.0.0.1:3000, processes up to eight jobs per tick on the web loop, and watches `.rain`, `web.json` and user `.blood` files via Blood's first-party `pkg/watch` (ignoring `.blood/`, `.git/`, `rain.db*` and generated `rain_*.blood` files). When a view or contract file changes, it recompiles views, rebuilds `.blood/rain-dev`, and restarts the child server cleanly; build errors are reported to stderr without stopping the watcher so the next save retries automatically. Pass `rain dev --no-watch` for single-process execution without file watching (useful in CI or supervisors). Both schedules and retries use the same database tables as release workers. For deliberate stepping, run `rain migrate` and `rain serve` instead. In another terminal use `rain jobs schedules`, `rain jobs tick`, `rain jobs list` and `rain jobs run`. The last command claims at most one due job. Check the returned ID (zero means idle) and completed flag.
+
+## Rate limiting
+
+Generated web apps include Blood's first-party `pkg/ratelimit` (pure GCRA, zero capabilities) behind the `RateLimit` service. `serve_loop` provides `LiveRateLimit` with a default keyed budget of 60 requests/minute and burst 20 (capped at 10,000 tracked keys; failing closed on key-cap exhaustion) protecting `/auth/login`, `/auth/register`, and `/auth/recover` per route and client bucket before touching the database. Throttled requests receive HTTP `429 Too Many Requests` with a `Retry-After` header (rounded up to whole seconds, minimum `1`) and JSON `{"error":"rate_limited","message":"Too many requests"}`, complementing the durable per-minute database counters in `rain_attempts`. `WebTests` and `FrameworkTests` provide `NoRateLimit` so deterministic tests under `std.sys.Clock.Fixed` never exhaust buckets; tests that exercise throttling can provide `std.sys.Clock.Test` and `LiveRateLimit(...)` directly.
 
 ## Account controls and upgrades
 
@@ -160,7 +164,7 @@ All roles must target the same database. Each process opens its own lazy pool. B
 
 Readiness checks database access and migration history. It cannot detect every manual schema edit or guarantee worker progress. The metrics command stays off the public web interface. Use it from a restricted supervisor account. Alert on rising lag, expired claims and discarded jobs.
 
-Collect stderr from the web service. Each handled HTTP request emits an http.request JSON event with Unix time, request ID, numeric route ID, status and through_journal_us. That duration includes the journal write. The duration_us in the recorded request ends before that write. Both exclude socket delivery. Match the X-Request-ID response header to request_id. A 101 event measures the socket handshake only. Job runs include the ID, attempt, time, duration and completion flag. Inline jobs log to stderr and standalone workers use stdout. The runtime omits URLs, headers, SQL parameters, job arguments and message content from those events. Keep proxy logs equally restrictive.
+Collect stderr from the web service. Each handled HTTP request emits an http.request JSON event with Unix time, request ID, HTTP method, static route pattern, numeric route ID, status and through_journal_us. Unmatched requests emit null for both route and pattern. That duration includes the journal write. The duration_us in the recorded request ends before that write. Both exclude socket delivery. Match the X-Request-ID response header to request_id. A 101 event measures the socket handshake only. Job runs include the ID, attempt, time, duration and completion flag. Inline jobs log to stderr and standalone workers use stdout. The runtime omits raw URLs, paths, query strings, headers, SQL parameters, job arguments and message content from those events. Keep proxy logs equally restrictive.
 
 ## Linux deployment files
 

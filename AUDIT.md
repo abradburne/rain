@@ -1,4 +1,4 @@
-# Rain 0.0.2 verification notes
+# Rain 0.0.3 verification notes
 
 Rain remains in preview. These checks cover local single-process and multi-process deployments. Use test credentials and disposable data. See [operations](OPERATIONS.md) before upgrading.
 

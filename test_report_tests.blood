@@ -111,7 +111,11 @@ test "compact test failure keeps a location and argv without assertion values" {
     assert report.body.contains("rerun_argv") && !report.body.contains("secret")
     assert test_location("line one\nexample.blood:9") == ""
     assert test_location("at /private/dir/sample.blood:31:4") == "sample.blood:31"
+    assert test_location("at slices/foo.blood:42") == "slices/foo.blood:42"
+    assert test_location("assert failed (tests/app_tests.blood:10)") == "tests/app_tests.blood:10"
     assert test_location("at .blood:1").is_empty()
+    assert test_location("at /.blood:1").is_empty()
+    assert test_location("at slices/.blood:1").is_empty()
 }
 
 test "compact test output distinguishes a compiler refusal from an empty filter result" {
