@@ -1216,9 +1216,9 @@ priv fn generate_slice_dispatch(shapes: Vec<ClientShape>, added: Vec<str> = []) 
         }
     }
     if count == 0 {
-        return "\npriv fn slice_allowed(_user: Principal, _req: http.Request) -> Option<bool> needs { sql.Db } fails { sql.Error } { .None }\n\npriv fn slice_action(_user: Principal, _req: http.Request) -> Option<http.Response> needs { Authorized, Cookies, Trace, sql.Db, Live, std.sys.Clock } fails { sql.Error } { .None }\n"
+        return "\npriv fn slice_allowed(_user: Principal, _req: http.Request) -> Option<bool> needs { sql.Db } fails { sql.Error } { .None }\n\npriv fn slice_action(_user: Principal, _req: http.Request) -> Option<http.Response> needs { Authorized, Cookies, Trace, sql.Db, Live, std.sys.Clock, std.sys.Random } fails { sql.Error } { .None }\n"
     }
-    "\npriv fn slice_allowed(user: Principal, req: http.Request) -> Option<bool> needs { sql.Db } fails { sql.Error } {\n    match typed_route(req) {\n$allow_arms        _ => .None,\n    }\n}\n\npriv fn slice_action(user: Principal, req: http.Request) -> Option<http.Response> needs { Authorized, Cookies, Trace, sql.Db, Live, std.sys.Clock } fails { sql.Error } {\n    match typed_route(req) {\n$action_arms        _ => .None,\n    }\n}\n"
+    "\npriv fn slice_allowed(user: Principal, req: http.Request) -> Option<bool> needs { sql.Db } fails { sql.Error } {\n    match typed_route(req) {\n$allow_arms        _ => .None,\n    }\n}\n\npriv fn slice_action(user: Principal, req: http.Request) -> Option<http.Response> needs { Authorized, Cookies, Trace, sql.Db, Live, std.sys.Clock, std.sys.Random } fails { sql.Error } {\n    match typed_route(req) {\n$action_arms        _ => .None,\n    }\n}\n"
 }
 
 // Compile against the intended runtime before changing files. Use the same
