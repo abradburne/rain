@@ -2,6 +2,32 @@
 
 All notable changes to Rain are documented in this file.
 
+## v0.0.4 — 2026-12-27
+
+A performance, reliability, and agent-experience release introducing selectable lean runtimes, crash-safe transactional intent recovery, horizontal scaling templates, release rehearsal, and sustained load/failover verification (for Blood 0.0.22).
+
+### Added
+- **Selectable Lean Runtimes (`rain features`, `rain.features`)**:
+  - New apps default to `[]` in `rain.features` (SQLite-only lean runtime), with opt-in `--postgres`, `--storage`, `--s3`, and `--images` flags (`rain new NAME [--postgres] [--storage] [--s3] [--images]`, `rain features set ...`, `rain context features`). Missing `rain.features` selects the full runtime for backwards compatibility.
+  - Measured on [Board](https://github.com/abradburne/board-rain) ([RUNTIME-MEMORY.md](RUNTIME-MEMORY.md)): release binary shrunk **41%** (`12.05 MB` → **`7.13 MB`**) and idle RSS dropped **20%** (`15.09 MiB` → **`12.1 MiB`**).
+- **Asset & Browser Verification (`assets.blood`, `rain verify`)**:
+  - `rain verify` syntax-checks `assets/*.js`/`.mjs` via Node `SourceTextModule`, verifies every `/assets/...` reference in `views/*.rain`, strips TypeScript types from `gen/rain_client.ts` into `assets/rain.js` when opted in (`--fix`), runs the route security `audit` (verifying `planned == passed`), and runs `node tests/browser.mjs .blood/rain-dev` when configured.
+- **Single-Build Release Rehearsal & Verification (`rain release [--check]`)**:
+  - Builds the candidate release binary once, passes it through `audit`, configured browser tests, and two SQLite migration rehearsals against a disposable database, and verifies `rain-app` + `assets/*` SHA-256 digests via `rain release --check`.
+- **Crash-Safe Intent Journaling & Recovery (`rain intent recover [--rollback]`)**:
+  - Stages both `before.json` and `after.json` preimages with a concurrent-edit fence (`concurrent_edit`), refusing to overwrite newer edits during rollback and allowing safe recovery after interrupted writes.
+- **Structured MCP Tools & `map_hashes` Capability**:
+  - Added `rain_plan` and `rain_verify` MCP tools, `structuredContent` on MCP tool responses, structured `ops` input on `rain_try`, and `rain_context route --implementation [--tests]`.
+  - Added `map_hashes` capability probing and batched `blood --json map --all` prefetch (`rain-callees-v6`).
+- **Horizontal Scaling & Load/Failover Verification ([SCALING.md](SCALING.md), [RELEASE-COST.md](RELEASE-COST.md))**:
+  - Multi-listener PostgreSQL deployment templates (`rain-web@.service`, `Caddyfile.replicas`, `rain-worker@.service`), `std.tasks.PoolTasks` compute guidance (`scaling_tests.blood`), and sustained soak/slow-client/failover drills in `board-rain` (measured **5,666 req/s** across two local PostgreSQL listeners with **9.4 ms** write p99 and **355–368 ms** controlled standby promotion).
+
+### Improved & Fixed
+- **Strict `rain probe` privacy**: Redacts non-empty response body previews to `"[redacted]"` across all routes so request/response data never leaks into diagnostics.
+- **Backwards-compatible `rain_generated.blood` header**: Parses `// rain 0.0.1 ` through `// rain 0.0.4 ` so existing apps upgrade cleanly via `rain upgrade`.
+
+---
+
 ## v0.0.3 — 2026-12-26
 
 A major template, architecture, and Blood 0.0.22 ecosystem release focused on fast SSR views, clean agent-first directory boundaries, live-reloading `rain dev`, built-in rate limiting, and readable PII-safe logs.
