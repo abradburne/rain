@@ -1537,7 +1537,16 @@ priv fn authenticate(req: http.Request, register: bool, registration: str) -> ht
         id = candidate.id
     }
     if id == 0 { return http.Response.error_json(403,"invitation","A valid invitation is required") }
-    let .Some(raw) = Sessions.issue(id,verified_salt)? else { return http.Response.error_json(401,"credentials","Incorrect name or password") }
+    let issued = match try Sessions.issue(id,verified_salt) {
+        .Ok(v) => v,
+        .Err(err) => {
+            if register {
+                return http.Response.error_json(503,"session_unavailable","Account created. Sign in with your name and password")
+            }
+            fail err
+        },
+    }
+    let .Some(raw) = issued else { return http.Response.error_json(401,"credentials","Incorrect name or password") }
     let previous = session_key(req)
     if !previous.is_empty() { Sessions.revoke(previous)?; Live.revoke(previous) }
     let rain_form = req.header("x-rain-form") ?? ""
@@ -2553,6 +2562,21 @@ test "a flash failure cannot hide successful recovery or a fresh session" {
         assert signed.status == 200
         assert signed.has_header("Set-Cookie")
         assert Trace.snapshot().stages.contains("FlashSkipped")
+    }
+}
+
+test "registration reports account creation if session storage fails" {
+    provide { FrameworkTests } {
+        install_runtime()?
+        let seed = fingerprint("reg-seed")
+        sql.exec_script("CREATE TRIGGER block_reg_session BEFORE INSERT ON rain_access BEGIN SELECT RAISE(ABORT,'blocked'); END")?
+        let req = http.TestReq.new(.Post,"/auth/register").header("Cookie","rain_csrf=$seed").header("Content-Type","application/json").header("X-CSRF-Token",csrf_token("",seed))
+        let res = http.call_req(req.body_text(std.json.encode(Credentials { name:"Ada",password:"Correct horse battery" })))
+        assert res.status == 503
+        let body = res.body_text()?
+        assert body.contains("session_unavailable")
+        assert body.contains("Account created. Sign in with your name and password")
+        assert sql"SELECT count(*) FROM rain_accounts WHERE lower(name)='ada'".scalar<i64>()? == 1
     }
 }
 
@@ -3791,6 +3815,16 @@ priv fn web_main(storage: bool = true) -> str {
         .replace("} else if before != total {","} else if before != total || !(runtime_ready() ?? false) {")
 }
 
+priv fn install_file_ok(path: str, expected: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(path)? { return true }
+    std.sys.Fs.read_text(path)? == expected
+}
+
+priv fn install_generated_ok(path: str, prefix: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(path)? { return true }
+    std.sys.Fs.read_text(path)?.starts_with(prefix)
+}
+
 priv fn install_web() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let web_file = gen_path("rain_web.blood")?
     let jobs_file = gen_path("rain_jobs.blood")?
@@ -3800,13 +3834,43 @@ priv fn install_web() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.
     let views_file = gen_path("rain_views.blood")?
     let contract_file = gen_path("rain_contract.blood")?
     let client_file = gen_path("rain_client.ts")?
-    if std.sys.Fs.exists(web_file)? { return reject("Web runtime already present. See rain inspect")? }
     let f = features()?
-    if std.sys.Fs.read_text("main.blood")? != entry_source(false,f) { return reject("Custom main.blood. Install in a new app first and merge your changes")? }
-    if std.sys.Fs.read_text(jobs_file)? != JOBS_TEXT { return reject("Generated jobs runtime changed")? }
-    for path in [debug_file.clone(),"debug.blood","storage.blood",storage_file.clone(),content_file.clone(),"web.json","views/layout.rain","views/logout.rain","views/home.rain","views/signin.rain","web_app.blood",views_file,contract_file,client_file] {
-        if std.sys.Fs.exists(path)? { return reject("Refusing to overwrite $path")? }
+    let main_text = std.sys.Fs.read_text("main.blood")?
+    if main_text == entry_source(true,f) && std.sys.Fs.exists(web_file)? {
+        return reject("Web runtime already present. See rain inspect")?
     }
+    if main_text != entry_source(false,f) { return reject("Custom main.blood. Install in a new app first and merge your changes")? }
+    let jobs_text = std.sys.Fs.read_text(jobs_file)?
+    let web_jobs = jobs_source(true,f)
+    if jobs_text != JOBS_TEXT && jobs_text != web_jobs { return reject("Generated jobs runtime changed")? }
+    let expected_web = web_source(f)
+    let expected_debug = debug_source(f)
+    let checks: Vec<(str, str)> = [
+        (debug_file.clone(), expected_debug.clone()),
+        ("debug.blood", FIXTURE_TEXT),
+        ("web.json", WEB_SPEC),
+        ("views/layout.rain", LAYOUT_TEXT),
+        ("views/logout.rain", LOGOUT_TEXT),
+        ("views/home.rain", HOME_TEXT),
+        ("views/signin.rain", SIGNIN_TEXT),
+        ("web_app.blood", WEB_POLICY_TEXT),
+        (web_file.clone(), expected_web.clone()),
+    ]
+    if f.storage {
+        checks.push(("storage.blood", registry_source(f)))
+        checks.push((storage_file.clone(), storage_source(f)))
+        checks.push((content_file.clone(), CONTENT_TEXT))
+    } else {
+        for unused in ["storage.blood",storage_file.clone(),content_file.clone()] {
+            if std.sys.Fs.exists(unused)? { return reject("Refusing to overwrite $unused")? }
+        }
+    }
+    for (path, expected) in checks {
+        if !install_file_ok(path, expected)? { return reject("Refusing to overwrite $path")? }
+    }
+    if !install_generated_ok(views_file, "// Generated by rain views\n")? { return reject("Refusing to overwrite $views_file")? }
+    if !install_generated_ok(contract_file, "// Generated by rain contract\n")? { return reject("Refusing to overwrite $contract_file")? }
+    if !install_generated_ok(client_file, "// Generated by rain client\n")? { return reject("Refusing to overwrite $client_file")? }
     if std.sys.Fs.exists("views")? {
         for entry in std.sys.Fs.list("views")? {
             if entry.name.ends_with(".rain") {
@@ -3826,15 +3890,15 @@ priv fn install_web() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.
     std.sys.write_text("web.json",WEB_SPEC)?
     if views(false,true)? != 0 { return 1 }
     std.sys.write_text("web_app.blood",WEB_POLICY_TEXT)?
-    std.sys.write_text(jobs_file,jobs_source(true,f))?
-    std.sys.write_text(debug_file,debug_source(f))?
+    std.sys.write_text(jobs_file,web_jobs)?
+    std.sys.write_text(debug_file,expected_debug)?
     std.sys.write_text("debug.blood",FIXTURE_TEXT)?
     if f.storage {
         std.sys.write_text("storage.blood",registry_source(f))?
         std.sys.write_text(storage_file,storage_source(f))?
         std.sys.write_text(content_file,CONTENT_TEXT)?
     }
-    std.sys.write_text(web_file,web_source(f))?
+    std.sys.write_text(web_file,expected_web)?
     ensure_ratelimit_manifest()?
     std.sys.Fs.write_atomic("main.blood",std.bytes.of_str(entry_source(true,f)))?
     emit(WEB_INFO_TEXT)?

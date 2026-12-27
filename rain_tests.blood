@@ -316,3 +316,30 @@ test "web upgrades validate first and report only the planned changes" {
         assert views(true,true)? == 0
     }
 }
+
+test "interrupted rain web can be repeated safely while refusing custom files" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, std.sys.Clock.Fixed, CachedCompiler } {
+        let f = Features {}
+        std.sys.write_text("rain.features","[]\n")?
+        std.sys.Fs.make_dir_all("gen")?
+        std.sys.write_text("gen/rain_generated.blood",generate([]))?
+        std.sys.write_text("gen/rain_jobs.blood",JOBS_TEXT)?
+        std.sys.write_text("main.blood",entry_source(false,f))?
+        std.sys.write_text("package.blood",feature_manifest("portal",f))?
+        // Simulate an interrupted rain web after views, web.json, jobs, and rain_web.blood (before main.blood).
+        std.sys.Fs.make_dir_all("views")?
+        std.sys.write_text("views/layout.rain",LAYOUT_TEXT)?
+        std.sys.write_text("web.json",WEB_SPEC)?
+        std.sys.write_text("gen/rain_jobs.blood",jobs_source(true,f))?
+        std.sys.write_text("gen/rain_web.blood",web_source(f))?
+        // Custom file must still be refused.
+        std.sys.write_text("views/home.rain","<p>Custom</p>")?
+        assert cli(["web"])? == 1
+        // Restoring the exact default allows rain web to resume and complete.
+        std.sys.write_text("views/home.rain",HOME_TEXT)?
+        assert cli(["web"])? == 0
+        assert std.sys.Fs.read_text("main.blood")? == entry_source(true,f)
+        // Once completed (main.blood updated), a repeat rain web refuses cleanly.
+        assert cli(["web"])? == 1
+    }
+}
