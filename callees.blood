@@ -130,7 +130,7 @@ priv fn collect_workspace_files(dir: str, prefix: str, mut files: Vec<str>) need
             }
             continue
         }
-        if entry.name.ends_with(".blood") || (prefix.is_empty() && (entry.name == "web.json" || entry.name == "package.lock")) {
+        if entry.name.ends_with(".blood") || (prefix.is_empty() && (entry.name == "web.json" || entry.name == "rain.features" || entry.name == "package.lock")) {
             if !files.contains(rel) { files.push(move rel) }
         }
     }
@@ -142,7 +142,7 @@ priv fn workspace_digest(compiler_hash: str) -> str needs { std.sys.Fs } fails {
     let files: Vec<str> = []
     collect_workspace_files(".", "", mut files)?
     files.sort()
-    let manifest = "rain-callees-v5\n$compiler_hash\n"
+    let manifest = "rain-callees-v6\n$compiler_hash\n"
     for name in files {
         let h = digest(name)?
         manifest.push("$name:$h\n")
@@ -704,6 +704,16 @@ priv fn assemble_evidence(
     ev
 }
 
+// Use the compiler's definition inventory for both change detection and graph
+// prefetch. Never pass an untrusted filename as a Blood option.
+priv fn definition_inventory(files: Vec<str>) -> Vec<SymbolHash> needs { std.sys.Process } {
+    let argv: Vec<str> = ["blood","--json","map","--all"]
+    for file in files { if app_source(file) { argv.push(file.clone()) } }
+    if argv.len() == 4 { return [] }
+    let listing = captured_stdout(argv) ?? return []
+    std.json.decode<Vec<SymbolHash>>(listing) ?? []
+}
+
 priv fn collect_compiler_evidence(op_ids: Vec<str>, models: Vec<Model>) -> CompilerEvidence
     needs { std.sys.Fs, std.sys.Process, CompilerEnv } fails { std.sys.IoError, std.Malformed }
 {
@@ -737,7 +747,22 @@ priv fn collect_compiler_evidence(op_ids: Vec<str>, models: Vec<Model>) -> Compi
     let roots: Vec<str> = ["app.web_allowed","app.web_action","app.perform_job","app.schedules","app.web_page","app.web_subscribe"]
     for _attempt in 0..2 {
         let start_digest = workspace_digest("${info.compiler}/${info.capabilities.map_hashes}")?
-        let .Some(items) = invoke_callees(roots) else {
+        let files: Vec<str> = []
+        collect_workspace_files(".", "", mut files)?
+        files.sort()
+        let rows: Vec<SymbolHash> = if info.capabilities.map_hashes == 1 { definition_inventory(files) } else { [] }
+        let batch = roots.clone()
+        for row in rows {
+            if batch.len() >= MAX_HELPER_NODES { break }
+            if row.kind == "fn" && row.name.starts_with("app.") && !batch.contains(row.name) { batch.push(row.name.clone()) }
+        }
+        if !rows.is_empty() && std.sys.Fs.exists(gen_path("rain_contract.blood")?)? {
+            batch.push("app.slice_action")
+            batch.push("app.slice_allowed")
+        }
+        let prefetched = invoke_callees(batch)
+        let result = if prefetched.is_none() && batch.len() > roots.len() { invoke_callees(roots) } else { move prefetched }
+        let .Some(items) = result else {
             return CompilerEvidence {
                 status:"unavailable",
                 error_code:"compiler_callees_failed",
@@ -747,16 +772,7 @@ priv fn collect_compiler_evidence(op_ids: Vec<str>, models: Vec<Model>) -> Compi
         let empty_fixtures: Map<str, CalleeItem> = Map.new()
         let ev = assemble_evidence(items, op_ids, models, true, empty_fixtures)
         if info.capabilities.map_hashes == 1 && ev.status == "complete" {
-            let argv: Vec<str> = ["blood","--json","map","--all"]
-            let files: Vec<str> = []
-            collect_workspace_files(".", "", mut files)?
-            files.sort()
-            for file in files {
-                if app_source(file) { argv.push(file.clone()) }
-            }
-            if argv.len() > 4 {
-                let listing = captured_stdout(argv) ?? "[]"
-                let rows = std.json.decode<Vec<SymbolHash>>(listing) ?? []
+            if !files.is_empty() {
                 if rows.is_empty() {
                     ev.status = "incomplete"
                     ev.error_code = "definition_inventory_failed"

@@ -1,7 +1,7 @@
 namespace rain
 
 test "intent plan and apply batch schema and route ops with optimistic rev check" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
         std.sys.write_text(FILE,generate([]))?
         std.sys.write_text("web.json",WEB_SPEC)?
         std.sys.write_text("rain_web.blood",WEB_RUNTIME_TEXT)?
@@ -43,7 +43,7 @@ test "intent plan and apply batch schema and route ops with optimistic rev check
 }
 
 test "typed add_slice creates co-located slice file, typed schemas, collection and dispatcher" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
         std.sys.write_text(FILE,generate([]))?
         std.sys.write_text("web.json",WEB_SPEC)?
         std.sys.write_text("rain_web.blood",WEB_RUNTIME_TEXT)?
@@ -52,7 +52,7 @@ test "typed add_slice creates co-located slice file, typed schemas, collection a
         std.sys.Fs.make_dir_all("views")?
         std.sys.write_text("views/home.rain","<h1>Home</h1>")?
 
-        let payload = r#"[{"op":"add_model","name":"Task","fields":["title:string","done:boolean"]},{"op":"add_slice","method":"post","path":"/tasks","id":"createTask","req":["title:string","note?:string"],"res_model":"Task","idempotent":true,"policy":"authenticated"},{"op":"add_slice","method":"get","path":"/tasks","id":"listTasks","res_model":"Task","collection":true,"sort":["-id","title"],"filters":["contains_title:string","eq_done:boolean"],"policy":"authenticated"}]"#
+        let payload = r#"[{"op":"add_model","name":"Task","fields":["title:string","done:boolean"]},{"op":"add_slice","method":"post","path":"/tasks","id":"createTask","fixture_tests":true,"req":["title:string","note?:string"],"res_model":"Task","idempotent":true,"policy":"authenticated"},{"op":"add_slice","method":"get","path":"/tasks","id":"listTasks","res_model":"Task","collection":true,"sort":["-id","title"],"filters":["contains_title:string","eq_done:boolean"],"policy":"authenticated"}]"#
 
         assert cli(["intent","plan",payload.clone()])? == 0
         let planned = std.sys.Stdio.Capture.stdout_text()?
@@ -73,6 +73,9 @@ test "typed add_slice creates co-located slice file, typed schemas, collection a
 
         // Verify generated vertical slice files.
         let create_slice = std.sys.Fs.read_text("slice_createTask.blood")?
+        assert create_slice.contains("createTask fixture succeeds")
+        assert create_slice.contains("createTask denies anonymous access")
+        assert create_slice.contains("probe_once(spec,\"primary\",201)")
         assert create_slice.contains("priv struct Req_createTask")
         assert create_slice.contains("note: str = \"\"")
         assert create_slice.contains("priv fn allow_createTask(user: Principal")
@@ -94,7 +97,7 @@ test "typed add_slice creates co-located slice file, typed schemas, collection a
 }
 
 test "standard gen/ layout writes slices under slices/ and generated outputs under gen/" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
         std.sys.Fs.make_dir_all("gen")?
         std.sys.Fs.make_dir_all("views")?
         std.sys.write_text("gen/rain_generated.blood",generate([]))?

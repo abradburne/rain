@@ -25,7 +25,7 @@ priv fn context_reply(kind: str, data: str, fallback: str) -> AgentReport {
 }
 
 priv fn context_usage() -> AgentReport {
-    agent_error("context_usage","Expected context [--snapshot|--since REV|find TEXT [OFFSET]|models [OFFSET]|model NAME|routes [OFFSET]|route OPERATION_ID|collection OPERATION_ID|views [OFFSET]]","rain context")
+    agent_error("context_usage","Expected context [features|--snapshot|--since REV|find TEXT [OFFSET]|models [OFFSET]|model NAME|routes [OFFSET]|route OPERATION_ID [--implementation [--tests]]|collection OPERATION_ID|views [OFFSET]]","rain context")
 }
 
 priv fn bad_contract() -> AgentReport {
@@ -147,6 +147,11 @@ priv fn route_context(spec: str, shape: ClientShape, item: RouteItem, web: bool,
     let source = if web { "web.json" } else { gen_file.clone() }
     let next = if web { "rain views --check" } else { "rain client --check" }
     let data = "\"route\":${std.json.encode(item)},\"source\":\"$source\",\"flags\":${std.json.encode(flags)},\"security_schemes\":${std.json.encode(security)},\"parameters\":${std.json.encode(params)}"
+    if op.get("requestBody") is .Some(request) && request.get("content") is .Some(content) &&
+        content.get("application/json") is .Some(json) && json.get("schema") is .Some(schema) &&
+        schema.get("properties") is .Some(props) {
+        data.push(",\"request_fields\":${std.json.encode(field_names(props))}")
+    }
     if flags.contains("x-rain-idempotency") {
         data.push(r#","idempotency":{"scope":["account","operationId"],"seconds":86400,"key":"newWriteKey()","binding":"first_session","replay":"Idempotency-Replayed","conflict":409}"#)
     }
@@ -197,17 +202,101 @@ priv fn public_context(spec: str, web: bool, args: Vec<str>, models: Vec<Model>,
     agent_error("unknown_operation","Choose an exact, case-sensitive public operationId.","rain context routes")
 }
 
+@derive(std.Json)
+priv struct ConsumerSite { file: str, line: u64 }
+
+// Text matches are navigation hints. Aliases and dynamic calls can escape them.
+priv fn browser_sites(operation: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let files: Vec<str> = []
+    asset_files("assets",mut files)?
+    files.sort()
+    let sites: Vec<ConsumerSite> = []
+    let api = "api.$operation("
+    let paths = "paths.$operation("
+    let omitted = 0u64
+    for file in files {
+        if file == "assets/rain.js" || !(file.ends_with(".js") || file.ends_with(".mjs")) { continue }
+        let src = std.sys.Fs.read_text(file)?
+        if !src.contains(api) && !src.contains(paths) { continue }
+        let number = 0u64
+        for line in src.split("\n") {
+            number += 1
+            if !line.contains(api) && !line.contains(paths) { continue }
+            if sites.len() < 8 { sites.push(ConsumerSite { file:file.clone(),line:number }) }
+            else { omitted += 1 }
+        }
+    }
+    let status = if sites.is_empty() { "unknown" } else { "inferred" }
+    "{\"status\":\"$status\",\"sites\":${std.json.encode(sites)},\"omitted\":$omitted}"
+}
+
+// Only search the editable controls for declared request fields. Matches
+// are text evidence and must never narrow verification or authorization.
+priv fn control_candidates(contract: str) -> Vec<ConsumerSite> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let sites: Vec<ConsumerSite> = []
+    let doc = std.json.Doc.parse(contract) ?? return sites
+    let .Some(fields) = doc.root().get("request_fields") else { return sites }
+    let needles: Vec<str> = []
+    for i in 0..fields.len() {
+        let .Some(item) = fields.at(i) else { continue }
+        let .Some(field) = item.as_str() else { continue }
+        if field.is_empty() { continue }
+        needles.push("-$field\"")
+        needles.push("data-$field=")
+        needles.push("name=\"$field\"")
+    }
+    if needles.is_empty() { return sites }
+    let files: Vec<str> = []
+    asset_files("views",mut files)?
+    files.sort()
+    for file in files {
+        if !file.ends_with(".rain") { continue }
+        let line = 0u64
+        for text in std.sys.Fs.read_text(file)?.split("\n") {
+            line += 1
+            let tags = text.split("<")
+            for i in 1..tags.len() {
+                let tag = tags[i]
+                if !tag.starts_with("input ") && !tag.starts_with("select ") && !tag.starts_with("textarea ") && !tag.starts_with("button ") { continue }
+                let attrs = tag.split(">")[0].clone()
+                if (for needle in needles { if attrs.contains(needle) { break true } } else { false }) {
+                    sites.push(ConsumerSite { file:file.clone(),line })
+                    if sites.len() == 8 { return sites }
+                    break
+                }
+            }
+        }
+    }
+    sites
+}
+
 priv fn context(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -> AgentReport needs { std.sys.Fs, std.sys.Process, CompilerEnv } fails { std.sys.IoError, std.Malformed } {
+    if args == ["context","features"] { return feature_report(features()?) }
     let contract = std.sys.Fs.exists("web.json")?
     let runtime = std.sys.Fs.exists(gen_path("rain_web.blood")?)?
     let web = contract || runtime
-    if args.len() == 4 && args[1] == "route" && args[3] == "--implementation" {
+    if args.len() >= 4 && args[1] == "route" && args[3] == "--implementation" {
+        if args.len() > 5 || (args.len() == 5 && args[4] != "--tests") { return context_usage() }
+        let with_tests = args.len() == 5
+        let before = if with_tests { std.json.encode(source_manifest()?) } else { "" }
         let public_route = context(["context","route",args[2].clone()],models,history)?
         if public_route.status != 0 { return public_route }
         let evidence = graph_command(["graph",args[2].clone()],models,history)?
         if evidence.status != 0 { return evidence }
-        let argv: Vec<str> = ["rain","test","--affected","--brief","app.handle_${args[2]}"]
-        return context_reply("route_implementation","\"contract\":${public_route.body},\"graph\":${evidence.body},\"next_argv\":${std.json.encode(argv)}","rain verify")
+        let consumers = browser_sites(args[2])?
+        let controls = control_candidates(public_route.body)?
+        let handler = "app.handle_${args[2]}"
+        let argv: Vec<str> = ["rain","test","--affected","--brief",handler.clone()]
+        let extra = ""
+        if with_tests {
+            let info = compiler_info()
+            if !info.available || !has_test_affected(info) { return agent_error("compiler_capability_missing","Affected selection unavailable","blood --json --version") }
+            let listing = compiler_affected([handler],"",true,false)
+            if listing.status != 0 { return listing }
+            if before != std.json.encode(source_manifest()?) { return agent_error("checkout_changed","Source changed during route inspection.","rain context routes") }
+            extra = ",\"test_evidence\":${listing.body}"
+        }
+        return context_reply("route_implementation","\"contract\":${public_route.body},\"graph\":${evidence.body},\"control_candidates\":${std.json.encode(controls)},\"browser_consumers\":$consumers,\"next_argv\":${std.json.encode(argv)}$extra","rain verify")
     }
     if args.len() > 1 {
         if args[1] == "--snapshot" && args.len() == 2 {

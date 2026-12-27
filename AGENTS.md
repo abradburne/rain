@@ -27,3 +27,13 @@ Rain is a standalone Blood 0.0.22 application. Work from this checkout, outside 
 - Check rain runtime --check and review entrypoint drift. Record live_change(topics,accounts) inside the database transaction. Test two listeners on separate RAIN_PORT values with the same database, including denied subscriptions and membership removal. Check rain storage verify on an isolated restore.
 - Keep context.blood and test_report.blood projections bounded. Exercise `rain context find`, exact selectors, pagination, stale generated files, test listing, `--affected`, `--brief --detail`, filtered passes, failures, compiler refusals and zero matches. Use separate project guide and on-demand skill text. Confirm previews are read-only and full reports remain available. See AGENT_WORKFLOWS.md.
 - Keep `devbin.blood` (`.blood/rain-dev` cache), `intent.blood` (typed schemas, collections, `add_slice`), `views.blood` (`slice_allowed`/`slice_action`), `callees.blood` (slice traversal), `debug.blood` (`probe`, `audit`), `web.blood` (`Authorized` service), and `mcp.blood` (`rain try`, `rain mcp`) in sync with `HELP_TEXT`, `SKILL_TEXT`, `README.md`, `AGENT_WORKFLOWS.md`, and `DEBUGGING.md`.
+
+## Runtime features
+
+Run `rain features` first. New apps store `[]` in `rain.features` for SQLite only. A missing file selects the full runtime. Imports and environment variables never enable code.
+
+`rain new studio --postgres --images` records `["--postgres","--images"]`. SQLite stays available. `--storage` adds uploads and search. Both `--s3` and `--images` imply storage.
+
+`rain features set --postgres --images` replaces **all** flags. Bare `rain features set` resets to SQLite only. Preserve deployed providers and workers. Use the command on a clean scaffold. Commit the config, manifest, lock and regenerated sources together. Review deployment settings, migrate the intended database with approval, then run `rain verify`.
+
+See [Scaling](SCALING.md) for CPU threads, bounded admission, PostgreSQL replicas and multi-host rollout. Keep replica templates out of SQLite-only scaffolds. Follow board-rain/LOAD.md for slow clients, two-host checks and database failover. Use disposable fixtures only.

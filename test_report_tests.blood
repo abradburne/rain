@@ -171,7 +171,7 @@ test "test listing pages names and rejects reports that executed code" {
 }
 
 test "listing tests validates syntax and never generates a missing lock" {
-    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, CachedCompiler } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, CachedCompiler } {
         std.sys.write_text(FILE,generate([]))?
         let invalid: Vec<Vec<str>> = [["test","--list","-k"],["test","--list","--json"],["test","--list","-k","--all"],["test","--list","0","extra"]]
         for bad in invalid {

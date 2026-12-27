@@ -61,7 +61,7 @@ test "context bounds oversized responses and validates page offsets" {
 }
 
 test "focused command help and compact errors work outside an app" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
         assert cli(["help","test"])? == 0
         let help = std.sys.Stdio.Capture.stdout_text()?
         assert help.contains("--brief") && !help.contains("migrate")
@@ -113,7 +113,7 @@ test "long projections split at the byte budget without a partial item" {
 }
 
 test "generate dry run summarizes CRUD deltas and never exposes internal web endpoints" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
         let original = generate([])
         std.sys.write_text(FILE,original)?
         let preview: Vec<str> = ["generate","model","Book","title:string","--dry-run","--brief"]
@@ -138,10 +138,12 @@ test "generate dry run summarizes CRUD deltas and never exposes internal web end
 }
 
 test "scoped verification fails on generated drift with a small recovery command" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
         std.sys.write_text(FILE,generate([]))?
         std.sys.write_text("rain_jobs.blood","modified")?
         assert cli(["verify","--plan","rain_client.ts"])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"skipped\":[")
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"browser\":\"not_applicable\"")
         assert std.sys.Stdio.Capture.stdout_text()?.contains("\"ran\":[]")
         std.sys.Stdio.Capture.clear_stdout()
         assert cli(["verify","rain_client.ts"])? == 1
@@ -154,7 +156,7 @@ test "scoped verification fails on generated drift with a small recovery command
 }
 
 test "unique indexes leave the CRUD OpenAPI contract unchanged" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
         let models: Vec<Model> = [Model { name:"Book",fields:["title:string"] }]
         let source = generate(models)
         std.sys.write_text(FILE,source)?
@@ -166,7 +168,7 @@ test "unique indexes leave the CRUD OpenAPI contract unchanged" {
 }
 
 test "a regular index preview leaves the contract and migration history alone" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
         let models: Vec<Model> = [Model { name:"Book",fields:["title:string"] }]
         let source = generate(models)
         std.sys.write_text(FILE,source)?
@@ -220,5 +222,27 @@ test "web client recovery refreshes both files and view validation leaves the cl
         assert std.sys.Fs.read_text("rain_client.ts")? == original
         std.sys.write_text("web.json",spec)?
         assert views(false,true)? == 0 && views(true,true)? == 0
+    }
+}
+
+test "browser consumer evidence skips generated bindings and bounds inferred sites" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("assets")?
+        std.sys.write_text("assets/rain.js","api.save()")?
+        std.sys.write_text("assets/board.js","api.saveOther()\napi.save(secret)")?
+        assert browser_sites("save")? == r#"{"status":"inferred","sites":[{"file":"assets/board.js","line":2}],"omitted":0}"#
+        assert browser_sites("other")?.contains("unknown")
+        std.sys.write_text("assets/extra.mjs","paths.save()\n".repeat(9))?
+        assert browser_sites("save")?.contains("\"omitted\":2")
+    }
+}
+
+test "request field navigation locates candidate form controls without exposing markup" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("views")?
+        std.sys.write_text("views/edit.rain","<h2 id=\"edit-status\">status</h2><button>close</button>\n<select id=\"edit-status\"></select>")?
+        let sites = control_candidates(r#"{"request_fields":["status"]}"#)?
+        assert sites.len() == 1 && sites[0].line == 2
+        assert control_candidates("{}")?.is_empty()
     }
 }

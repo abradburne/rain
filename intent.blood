@@ -23,6 +23,7 @@ priv struct IntentOp {
     sort: Vec<str> = [],
     filters: Vec<str> = [],
     policy: str = "deny",
+    fixture_tests: bool = false,
 }
 
 @derive(std.Json)
@@ -373,6 +374,16 @@ priv fn generate_slice_source(op: IntentOp, models: Vec<Model>) -> Option<str> {
         out.push("    http.Response.error_json(501, \"not_implemented\", \"Implement handle_${op.id}\")\n")
     }
     out.push("}\n")
+    if op.fixture_tests {
+        let method = std.text.upper(op.method)
+        let status = if op.status > 0 { op.status } else if method == "POST" { 201 } else if method == "DELETE" { 204 } else { 200 }
+        let pattern = std.json.encode(op.path)
+        if pattern.contains("$") { return .None }
+        out.push("\ntest \"${op.id} fixture succeeds\" {\n    provide { WebTests } {\n        let spec = ProbeSpec { method:\"$method\",path:$pattern,as_role:\"owner\" }\n        assert probe_once(spec,\"primary\",$status)?.ok\n    }\n}\n")
+        if !op.public {
+            out.push("\ntest \"${op.id} denies anonymous access\" {\n    provide { WebTests } {\n        let spec = ProbeSpec { method:\"$method\",path:$pattern,as_role:\"anonymous\" }\n        assert probe_once(spec,\"anonymous\")?.ok\n    }\n}\n")
+        }
+    }
     .Some(move out)
 }
 
@@ -513,26 +524,13 @@ priv fn intent_command(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) 
 
     let backups: Vec<FileBackup> = []
     for file in files { backups.push(snapshot_file(file)?) }
-    if !begin_publish(backups)? { return reject("Review .blood/rain-intent/before.json before continuing.","pending_intent","rain verify")? }
-    if std.json.encode(before_snap.inputs) != std.json.encode(source_manifest()?) {
-        std.sys.Fs.remove_tree(JOURNAL)?
-        return reject("Source changed during planning. Re-run the plan.","rev_mismatch","rain graph")?
+    let written: Vec<FileBackup> = []
+    if publish_intent(std.json.encode(before_snap.inputs),backups,schema_changed,next_history,web,contract_changed,next_spec,pending_slices,mut written)? is .Some(failure) {
+        return write_agent(failure)?
     }
-    if schema_changed {
-        ensure_parent_dir(gen_file)?
-        std.sys.Fs.write_atomic(gen_file, std.bytes.of_str(generate(next_history)))?
-    }
-    if contract_changed {
-        std.sys.Fs.write_atomic("web.json", std.bytes.of_str(next_spec))?
-    }
-    for (sfile, ssrc) in pending_slices {
-        ensure_parent_dir(sfile)?
-        std.sys.Fs.write_atomic(sfile, std.bytes.of_str(ssrc))?
-    }
-    if web && (contract_changed || schema_changed || !pending_slices.is_empty()) && std.sys.Fs.exists("views")? {
-        if views(false,true)? != 0 { return 1 }
-    } else if !web && schema_changed && std.sys.Fs.exists(client_file)? {
-        if write_client(after_bound.client,false,true,after_bound.count)? != 0 { return 1 }
+    files = []
+    for i in 0..written.len() {
+        if written[i].content != backups[i].content || written[i].existed != backups[i].existed { files.push(written[i].path.clone()) }
     }
     std.sys.Fs.remove_tree(JOURNAL)?
     let after_rev = match build_graph(after_models,next_history)? {

@@ -24,6 +24,8 @@ The directory comparison used a release build, in-memory SQLite, 60 alternating 
 
 ## Concurrency and recovery checks
 
+Board now exercises listener loss under sustained reads and keyed writes, worker expiry, missing scheduler ticks, restart and backup restoration. See the sibling board-rain LOAD.md for commands and limits. PostgreSQL kills a claimant after commit of its lease. SQLite seeds the abandoned lease.
+
 - Four worker processes handled 2,400 jobs per database on SQLite and PostgreSQL. All 4,800 attempts appeared in the journal. This test covers database work. Receivers of external effects still need idempotency.
 - With both session stores on both databases, two web processes delivered updates, coalesced changes and enforced revocation across processes. Check reconnect behavior after restarting a process.
 - Eight slow uploads occupied the two transfer processes behind Caddy. The next transfer received 503 while a chat write returned 201. With an 800 ms delay on a local S3 fixture, a shared listener blocked a chat read for 801 ms. Isolated chat reads had a p95 of 2.09 ms over 40 requests with tracing on while an upload and image job ran.
@@ -35,3 +37,7 @@ The directory comparison used a release build, in-memory SQLite, 60 alternating 
 - Arrange independent review of authentication, account recovery and transport. Rehearse recovery with the actual storage provider.
 - Measure sustained multi-host load, memory under slow readers and queue delays. Downloads still buffer data. Exercise network partitions and duplicate external effects.
 - Add a contract test for every published operation. Check data loading separately for HTML navigation and typed clients.
+
+## Board fault rehearsals
+
+Use board-rain/LOAD.md for slow HTTP readers, idle headers, two-node replay checks and PostgreSQL promotion during writes. The local promotion test uses a stopped primary and a synchronous standby. The local driver cannot establish cross-machine latency, survival of a live network partition or safety of asynchronous failover. Keep separate evidence for those cases.

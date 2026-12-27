@@ -1,7 +1,10 @@
 namespace rain
 
+@derive(std.Json)
+priv struct CheckTiming { check: str, elapsed_ms: u64 }
+
 // Paths only select static checks. Never execute a path or interpolate it into argv.
-priv fn verification_steps(paths: Vec<str>, web: bool, deployed: bool, client: bool) -> Vec<str> {
+priv fn verification_steps(paths: Vec<str>, web: bool, deployed: bool, client: bool, releasing: bool = false) -> Vec<str> {
     let full = paths.is_empty()
     let contract = false
     let deployment = false
@@ -26,6 +29,10 @@ priv fn verification_steps(paths: Vec<str>, web: bool, deployed: bool, client: b
     if code || full { checks.push("check") }
     if web && (full || contract) { checks.push("graph") }
     if code || full { checks.push("test") }
+    if releasing && full {
+        checks.push("lint_app_and_models")
+        checks.push("build")
+    }
     if web && full { checks.push("audit") }
     checks
 }
@@ -34,16 +41,11 @@ priv fn auto_fix_local(history: Vec<Model>, models: Vec<Model>, web: bool) -> Op
     needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed }
 {
     let applied: Vec<str> = []
-    let views_file = gen_path("rain_views.blood")?
-    let contract_file = gen_path("rain_contract.blood")?
     let client_file = gen_path("rain_client.ts")?
-    let targets: Vec<(str, str)> = [(gen_path(FILE)?, generate(history)), (gen_path("rain_jobs.blood")?, if web { web_jobs() } else { JOBS_TEXT.clone() })]
-    if web {
-        targets.push((gen_path("rain_web.blood")?, WEB_RUNTIME_TEXT.clone()))
-        targets.push((gen_path("rain_storage.blood")?, STORAGE_TEXT.clone()))
-        targets.push((gen_path("rain_content.blood")?, CONTENT_TEXT.clone()))
-        targets.push((gen_path("rain_debug.blood")?, DEBUG_TEXT.clone()))
-    }
+    let staged: Vec<FileBackup> = []
+    let f = features()?
+    if web && std.sys.Fs.exists("views")? && stage_refresh(f,mut staged)? != 0 { return .None }
+    let targets = runtime_targets(generate(history),web,f)?
     for (path, expected) in targets {
         let current = if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { "" }
         if current != expected {
@@ -52,14 +54,13 @@ priv fn auto_fix_local(history: Vec<Model>, models: Vec<Model>, web: bool) -> Op
             applied.push("runtime_drift:$path")
         }
     }
-    if web && std.sys.Fs.exists("views")? {
-        if views(true,true)? != 0 {
-            if views(false,true)? != 0 { return .None }
-            applied.push("stale_views:$views_file")
-            applied.push("stale_views:$contract_file")
-            applied.push("stale_client:$client_file")
+    if web {
+        for item in staged {
+            let kind = if item.path == client_file { "stale_client" } else { "stale_views" }
+            applied.push("$kind:${item.path}")
         }
-    } else if !web && std.sys.Fs.exists(client_file)? {
+        write_refresh(staged)?
+    } else if std.sys.Fs.exists(client_file)? {
         if bindings(openapi(render(models)),false) is .Some(routes) {
             let old_client = std.sys.Fs.read_text(client_file)?
             if old_client != routes.client {
@@ -71,8 +72,14 @@ priv fn auto_fix_local(history: Vec<Model>, models: Vec<Model>, web: bool) -> Op
     .Some(move applied)
 }
 
-priv fn verify_app(args: Vec<str>, history: Vec<Model>, models: Vec<Model>) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, CompilerEnv } fails { std.sys.IoError, std.Malformed }
+priv fn interrupted_edit() -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(JOURNAL)? { return false }
+    let _ = reject("Unfinished edit. Inspect the journal before changing or verifying files.","pending_intent","rain intent recover")?
+    true
+}
+
+priv fn verify_app(args: Vec<str>, history: Vec<Model>, models: Vec<Model>, candidate: str = "") -> u8
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process, CompilerEnv } fails { std.sys.IoError, std.Malformed }
 {
     let dry = false
     let auto_fix = false
@@ -90,20 +97,44 @@ priv fn verify_app(args: Vec<str>, history: Vec<Model>, models: Vec<Model>) -> u
     let has_web = std.sys.Fs.exists(gen_path("rain_web.blood")?)?
     let client_file = gen_path("rain_client.ts")?
     let web = has_spec || has_web
-    let checks = verification_steps(paths,web,std.sys.Fs.exists("deploy")?,std.sys.Fs.exists(client_file)?)
+    let releasing = !candidate.is_empty()
+    let checks = verification_steps(paths,web,std.sys.Fs.exists("deploy")?,std.sys.Fs.exists(client_file)?,releasing)
     let scoped = !paths.is_empty()
     let has_browser = web && std.sys.Fs.exists("tests/browser.mjs")?
     if has_browser && !scoped { checks.push("browser") }
-    if dry {
-        return emit("{\"schema_version\":1,\"ok\":true,\"scoped\":$scoped,\"planned\":${std.json.encode(checks)},\"ran\":[]}")?
+    let skipped: Vec<str> = []
+    if scoped {
+        let full_checks = verification_steps([],web,std.sys.Fs.exists("deploy")?,std.sys.Fs.exists(client_file)?)
+        if has_browser { full_checks.push("browser") }
+        for c in full_checks { if !checks.contains(c) { skipped.push(c.clone()) } }
     }
+    let browser_status = if !web { "not_applicable" } else if !has_browser { "not_configured" } else if scoped { "skipped" } else if dry { "planned" } else { "passed" }
+    if dry {
+        return emit("{\"schema_version\":1,\"ok\":true,\"scoped\":$scoped,\"planned\":${std.json.encode(checks)},\"skipped\":${std.json.encode(skipped)},\"browser\":\"$browser_status\",\"ran\":[]}")?
+    }
+    if interrupted_edit()? { return 1 }
     let auto_fixed: Vec<str> = []
     if auto_fix && has_spec == has_web {
         let .Some(fixed) = auto_fix_local(history,models,web)? else { return 1 }
         auto_fixed = move fixed
+        // Publish generated assets before hashing the checkout. The normal
+        // read-only pass still checks the exact files covered by the receipt.
+        if checks.contains("assets") {
+            let before = read_optional("assets/rain.js")?
+            let assets = verify_assets(true)?
+            if assets.status != 0 { return write_agent(assets)? }
+            if read_optional("assets/rain.js")? != before { auto_fixed.push("browser_client_stale:assets/rain.js") }
+        }
     }
+    let sources = source_manifest()?
+    let inputs = std.json.encode(sources)
+    let binary = ""
+    let revision = std.enc.hex_32(std.crypto.sha256(inputs))
+    let timings: Vec<CheckTiming> = []
     let audited = 0u64
+    let tests = "null"
     for check in checks {
+        let started = std.sys.Clock.now()
         if check == "runtime" {
             if check_runtime(generate(history),true,true)? != 0 { return 1 }
         } else if check == "views+client" {
@@ -112,10 +143,20 @@ priv fn verify_app(args: Vec<str>, history: Vec<Model>, models: Vec<Model>) -> u
             let .Some(routes) = bindings(openapi(render(models)),false) else { return reject("Invalid CRUD contract","invalid_contract","rain routes")? }
             if write_client(routes.client,true,true,routes.count)? != 0 { return 1 }
         } else if check == "assets" {
-            let asset_report = verify_assets(auto_fix)?
+            let asset_report = verify_assets(false)?
             if asset_report.status != 0 { return write_agent(asset_report)? }
+        } else if check == "lint_app_and_models" {
+            let lint: Vec<str> = ["lint"]
+            for input in sources {
+                let file = input.file
+                if file.ends_with(".blood") && file != "package.blood" && (!is_framework_file(file) || file == gen_path(FILE)?) { lint.push("./$file") }
+            }
+            if run_blood(lint,true)? != 0 { return reject("Blood lint failed","lint_failed","blood lint")? }
+        } else if check == "build" {
+            if build_app(candidate)? != 0 { return reject("Release build failed","build_failed","rain build")? }
+            binary = digest(candidate)?
         } else if check == "audit" {
-            let audit = capture_dev_app(["audit"])?
+            let audit = if releasing { capture_app([candidate.clone(),"audit"]) } else { capture_dev_app(["audit"])? }
             if audit.status != 0 { return write_agent(audit)? }
             let .Ok(doc) = try std.json.Doc.parse(audit.body) else { return reject("Invalid audit receipt","invalid_audit","rain audit")? }
             let r = doc.root()
@@ -125,8 +166,9 @@ priv fn verify_app(args: Vec<str>, history: Vec<Model>, models: Vec<Model>) -> u
             }
             if r.get("passed") is .Some(total) { audited = total.as_u64() ?? 0 }
         } else if check == "browser" {
-            if captured_stdout(["node","tests/browser.mjs",DEV_BIN_PATH]).is_none() {
-                return reject("Browser checks failed or the runner is unavailable. Run the suite directly for details.","browser_failed","node tests/browser.mjs .blood/rain-dev")?
+            let executable = if releasing { candidate.clone() } else { DEV_BIN_PATH.clone() }
+            if captured_stdout(["node","tests/browser.mjs",executable]).is_none() {
+                return reject("Browser checks failed or the runner is unavailable. Run the suite directly for details.","browser_failed",if releasing { "rain release" } else { "node tests/browser.mjs .blood/rain-dev" })?
             }
         } else if check == "deploy" {
             if deploy(true,true)? != 0 { return 1 }
@@ -140,28 +182,31 @@ priv fn verify_app(args: Vec<str>, history: Vec<Model>, models: Vec<Model>) -> u
                 if report.status != 0 { return write_agent(report)? }
             } else {
                 let report = brief_tests(["blood","--json","test"],detail)
+                tests = report.body.clone()
                 if report.status != 0 {
                     let _ = emit("{\"schema_version\":1,\"ok\":false,\"code\":\"test_failed\",\"failed\":\"test\",\"next\":\"rain test --json\",\"report\":${report.body}}")?
                     return 1
                 }
             }
         } else { return reject("Unknown verification step","unknown_check","rain verify --plan")? }
+        timings.push(CheckTiming { check:check.clone(), elapsed_ms:(std.sys.Clock.now() - started) / 1000000u64 })
     }
-    let full_checks = verification_steps([],web,std.sys.Fs.exists("deploy")?,std.sys.Fs.exists(client_file)?)
-    if has_browser { full_checks.push("browser") }
-    let skipped: Vec<str> = []
-    for c in full_checks { if !checks.contains(c) { skipped.push(c.clone()) } }
-    let browser_status = if !web { "not_applicable" } else if !has_browser { "not_configured" } else if scoped { "skipped" } else { "passed" }
+    if interrupted_edit()? { return 1 }
+    if inputs != std.json.encode(source_manifest()?) {
+        return reject("Inputs changed during verification","checkout_changed","rain verify")?
+    }
     let identity = compiler_info()
-    let receipt = ",\"audit_passed\":$audited,\"browser\":\"$browser_status\",\"compiler\":${std.json.encode(identity.compiler)}"
+    let artifact = if releasing { ",\"binary_sha256\":\"$binary\"" } else { "" }
+    let receipt = "$artifact,\"source_sha256\":\"$revision\",\"timings\":${std.json.encode(timings)},\"tests\":$tests,\"audit_passed\":$audited,\"browser\":\"$browser_status\",\"compiler\":${std.json.encode(identity.compiler)}"
     let fixed_field = if auto_fix { ",\"auto_fixed\":${std.json.encode(auto_fixed)}" } else { "" }
     if scoped {
         return emit("{\"schema_version\":1,\"ok\":true,\"scoped\":true,\"ran\":${std.json.encode(checks)},\"skipped\":${std.json.encode(skipped)}$receipt$fixed_field,\"note\":\"Scoped verification checked only the supplied paths. Run rain verify before handoff.\"}")?
     }
-    emit("{\"schema_version\":1,\"ok\":true,\"scoped\":false,\"ran\":${std.json.encode(checks)}$receipt$fixed_field}")?
+    emit("{\"schema_version\":1,\"ok\":true,\"scoped\":false,\"skipped\":[],\"ran\":${std.json.encode(checks)}$receipt$fixed_field}")?
 }
 
 test "verification narrows only known paths and deduplicates checks" {
+    assert verification_steps([],true,true,true,true) == ["runtime","views+client","assets","deploy","check","graph","test","lint_app_and_models","build","audit"]
     assert verification_steps([],true,true,true) == ["runtime","views+client","assets","deploy","check","graph","test","audit"]
     assert verification_steps(["deploy/app.env.example"],true,true,true) == ["runtime","deploy"]
     assert verification_steps(["rain_client.ts"],false,false,true) == ["runtime","client"]
@@ -372,4 +417,21 @@ test "check output parses structured faults, redacts detail by default, and reje
     let detailed = type_result(failure,1,true)
     assert detailed.status == 1 && detailed.body.contains("convert to i64") && detailed.body.contains("secret note")
     assert !detailed.body.contains("secret source")
+}
+
+test "an interrupted edit blocks repair and handoff before any writes" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
+        std.sys.write_text(FILE,"interrupted")?
+        assert begin_publish([snapshot_file(FILE)?])?
+        assert cli(["fix","--apply"])? == 1
+        assert cli(["upgrade"])? == 1
+        assert cli(["release"])? == 1
+        assert cli(["features","set","--storage"])? == 1
+        assert verify_app(["verify","--fix"],[],[])? == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("pending_intent")
+        assert std.sys.Fs.read_text(FILE)? == "interrupted"
+        assert verify_app(["verify"],[],[],"candidate")? == 1
+        assert verify_app(["verify","--plan"],[],[])? == 0
+        assert std.sys.Fs.exists(JOURNAL)?
+    }
 }

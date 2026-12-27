@@ -18,16 +18,19 @@ priv fn ensure_dev_binary() -> DevBinState needs { std.sys.Fs, std.sys.Process, 
     let info = compiler_info()
     if !info.available { return .Unavailable }
     let can_cache = !info.compiler.is_empty()
-    let digest_val = workspace_digest(info.compiler)?
+    let digest_val = workspace_digest("release-z/${info.compiler}")?
     if can_cache && dev_binary_matches(digest_val)? {
         return .Ready(DEV_BIN_PATH.clone())
     }
     std.sys.Fs.make_dir_all(".blood")?
-    let code = run_blood(["build","-o",DEV_BIN_PATH.clone()],true)?
+    // Invalidate the old receipt before replacing its executable.
+    std.sys.Fs.write_atomic(DEV_DIGEST_PATH, std.bytes.of_str(""))?
+    let code = build_app(DEV_BIN_PATH)?
     if code != 0 {
         return .BuildFailed(code)
     }
     if can_cache {
+        if workspace_digest("release-z/${info.compiler}")? != digest_val { return .BuildFailed(1) }
         std.sys.Fs.write_atomic(DEV_DIGEST_PATH, std.bytes.of_str(digest_val))?
     }
     .Ready(DEV_BIN_PATH.clone())
@@ -71,6 +74,10 @@ priv fn capture_dev_app(args: Vec<str>) -> AgentReport needs { std.sys.Fs, std.s
             v
         },
     }
+    capture_app(move argv)
+}
+
+priv fn capture_app(move argv: Vec<str>) -> AgentReport needs { std.sys.Process } {
     let cmd = std.sys.argv_command(argv)
     cmd.stdout = .Capture
     cmd.stderr = .Capture
@@ -78,7 +85,7 @@ priv fn capture_dev_app(args: Vec<str>) -> AgentReport needs { std.sys.Fs, std.s
     let status_code = if out.status is .Code { code } { code } else { 1u8 }
     let body = out.stdout.trim().clone()
     if body.is_empty() {
-        return agent_error("empty_output",bounded_detail(out.stderr, 400),"rain doctor")
+        return agent_error("empty_output","App returned no receipt. Inspect local logs.","rain doctor")
     }
     AgentReport { status:status_code, body }
 }
@@ -289,6 +296,8 @@ test "dev binary digest check detects missing and mismatched digests" {
         assert !dev_binary_matches("abc123")?
         std.sys.write_text(DEV_DIGEST_PATH, "abc123")?
         assert dev_binary_matches("abc123")?
+        std.sys.write_text(DEV_DIGEST_PATH, "")?
+        assert !dev_binary_matches("abc123")?
     }
 }
 

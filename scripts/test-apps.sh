@@ -68,7 +68,7 @@ crud() {
 
 web() {
     cd "$work"
-    step "$rain" new portal
+    step "$rain" new portal --postgres --s3 --images
     cd portal
     step "$rain" web
     step "$rain" generate model Note body:string

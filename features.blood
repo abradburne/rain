@@ -1,0 +1,223 @@
+namespace rain
+
+@derive(std.Json, Copy)
+priv struct Features {
+    postgres: bool = false
+    storage: bool = false
+    s3: bool = false
+    images: bool = false
+}
+
+priv fn full_features() -> Features {
+    Features { postgres:true, storage:true, s3:true, images:true }
+}
+
+priv fn parse_features(flags: Vec<str>) -> Option<Features> {
+    let f = Features {}
+    for flag in flags {
+        if flag == "--postgres" { f.postgres = true }
+        else if flag == "--storage" { f.storage = true }
+        else if flag == "--s3" { f.s3 = true }
+        else if flag == "--images" { f.images = true }
+        else { return .None }
+    }
+    if f.images || f.s3 { f.storage = true }
+    .Some(f)
+}
+
+// Existing apps have the original complete runtime until explicitly reconfigured.
+priv fn features() -> Features needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists("rain.features")? { return full_features() }
+    let raw = std.sys.Fs.read_text("rain.features") ?? fail std.sys.io(std.sys.IoKind.Invalid,"rain.features")
+    let flags = std.json.decode<Vec<str>>(raw) ?? fail std.sys.io(std.sys.IoKind.Invalid,"rain.features")
+    parse_features(flags) ?? fail std.sys.io(std.sys.IoKind.Invalid,"rain.features")
+}
+
+priv fn feature_manifest(name: str, f: Features) -> str {
+    let output = ""
+    for line in MANIFEST_TEXT.split("\n") {
+        if !f.postgres && line.contains("\"sql.pg\"") { continue }
+        if !f.images && line.contains("\"image\"") { continue }
+        if !line.is_empty() { output.push("$line\n") }
+    }
+    output.replace("APPNAME",name)
+}
+
+// Anchors refer only to embedded templates, never user-supplied source.
+priv fn omit_section(source: str, start: str, end: str) -> str {
+    let pair = std.text.split_once(source,start) ?? return source.clone()
+    let rest = std.text.split_once(pair.after,end) ?? return source.clone()
+    "${pair.before}$end${rest.after}"
+}
+
+priv fn entry_source(web: bool, f: Features) -> str {
+    let src = if web { web_main(f.storage) } else { MAIN_TEXT.clone() }
+    if web && !f.storage {
+        src = src.replace("        let checkpoint =",r#"        if std.sys.Env.var("RAIN_STORAGE").is_some() {
+            std.sys.Stdio.eprintln("Storage is not enabled in this build")
+            return 1u8
+        }
+        let checkpoint ="#)
+    }
+    if f.postgres { return src }
+    src = src.replace("PostgreSQL or an absolute RAIN_DB","an absolute RAIN_DB")
+    src = omit_section(src,"        if url is .Some(value) {\n            let pg_tls_ok","        if (env !=")
+    src = src.replace("        if (env !=",r#"        if url.is_some() {
+            std.sys.Stdio.eprintln("PostgreSQL is not enabled in this build. Unset RAIN_DATABASE_URL or enable --postgres.")
+            return 1u8
+        }
+        if (env !="#)
+    if web {
+        src = omit_section(src,"                    if url is .Some(value) {","                        provide { sql.sqlite.Open(path, .{}) } { find_trace")
+        src = src.replace("find_trace(args[1])? }\n                    }","find_trace(args[1])? }")
+    }
+    src = omit_section(src,"            if url is .Some(value) {","                provide { sql.sqlite.Open(path, .{}) } {")
+    src.replace("                }\n            }\n        } catch {\n            err =>", "                }\n        } catch {\n            err =>")
+}
+
+priv fn web_source(f: Features) -> str {
+    if f.storage { return WEB_RUNTIME_TEXT.clone() }
+    WEB_RUNTIME_TEXT.replace("DatabaseStorage, ","").replace("Storage, ","")
+        .replace("content_ready()? && ","").replace("    content_schema()?\n","")
+        .replace("max_body: UPLOAD_LIMIT","max_body: 65536")
+}
+
+priv fn debug_source(f: Features) -> str {
+    if f.storage { return DEBUG_TEXT.clone() }
+    DEBUG_TEXT.replace("Storage, ","").replace("Storage.driver()","\"disabled\"")
+        .replace("let cleanup = sql\"SELECT count(*) FROM rain_gc WHERE due<=$$now\".scalar<i64>() ?? -1","let cleanup = 0i64")
+}
+
+priv fn jobs_source(web: bool, f: Features) -> str {
+    if !web { return JOBS_TEXT.clone() }
+    let src = web_jobs()
+    if !f.images {
+        src = omit_section(src,"priv fn run_claimed(","priv fn run_one(")
+            .replace("run_claimed(job,now)","execute_job(job,now)").replace("Storage, ","")
+    }
+    src
+}
+
+priv fn registry_source(f: Features) -> str {
+    if f.s3 { return STORAGE_REGISTRY.clone() }
+    omit_section(STORAGE_REGISTRY,"    if driver == \"s3\"","    if args.len()")
+        .replace("Invalid RAIN_STORAGE or S3 configuration. Check rain content.","Only database storage is enabled. Check rain features.")
+}
+
+priv fn content_info(f: Features) -> str {
+    let info = CONTENT_INFO.clone()
+    if !f.postgres { info = info.replace(r#","postgres":"GIN simple""#,"") }
+    if !f.s3 {
+        info = info.replace(r#"["database","s3"]"#,r#"["database"]"#)
+        info = omit_section(info,r#","RAIN_S3_ENDPOINT""#,r#"],"commands""#)
+        info = info.replace(r#","direct_put_seconds":300"#,"")
+    }
+    if !f.images {
+        info = info.replace(r#","image_queue":"images""#,"")
+        info = omit_section(info,r#","variants":{"thumbnail""#,r#"},"transport""#)
+    }
+    info
+}
+
+priv fn storage_source(f: Features) -> str {
+    let src = STORAGE_TEXT.clone()
+    if !f.s3 {
+        src = omit_section(src,"pub struct S3Config","priv fn storage_schema()")
+        src = omit_section(src,"test \"presigned PUT","pub const PART_BYTES")
+    }
+    if !f.images {
+        src = omit_section(src,"@derive(Copy)\npub enum Variant","priv fn image_key(")
+        src = omit_section(src,"priv fn queue_variants(","// The adapter contract")
+        src = omit_section(src,"test \"image derivatives","test \"presigned PUT")
+        src = omit_section(src,"test \"image derivatives","pub const PART_BYTES")
+        src = src.replace("if image_name(file.filename) { queue_variants(space,id,file.checksum,now)? } else { 0i64 }","0i64")
+        src = src.replace("No image job found. Check the file type and attachment policy","Image processing is disabled")
+        if (try std.text.split_once(src,"test \"image worker tolerates")) is .Ok(pair) { src = pair.before.clone() }
+    }
+    src
+}
+
+priv fn runtime_targets(models: str, web: bool, f: Features) -> Vec<(str,str)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let targets: Vec<(str,str)> = [(gen_path(FILE)?,models.clone()),(gen_path("rain_jobs.blood")?,jobs_source(web,f))]
+    if web {
+        targets.push((gen_path("rain_web.blood")?,web_source(f)))
+        if f.storage {
+            targets.push((gen_path("rain_storage.blood")?,storage_source(f)))
+            targets.push((gen_path("rain_content.blood")?,CONTENT_TEXT.clone()))
+        }
+        targets.push((gen_path("rain_debug.blood")?,debug_source(f)))
+    }
+    targets
+}
+
+priv fn set_features(history: Vec<Model>, flags: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed }
+{
+    let .Some(next) = parse_features(flags) else { return reject("Unknown feature flag","invalid_features","rain help features")? }
+    let old = features()?
+    let web = std.sys.Fs.exists("web.json")?
+    if check_runtime(generate(history),true)? != 0 { return 1 }
+    let manifest = std.sys.Fs.read_text("package.blood")?
+    let name = manifest.split("name: \"")
+    if name.len() < 2 { return reject("Custom package.blood","custom_manifest","rain features")? }
+    let pkg = name[1].split("\"")[0]
+    if !valid_dir_name(pkg) || manifest != feature_manifest(pkg,old) || std.sys.Fs.read_text("main.blood")? != entry_source(web,old) {
+        return reject("Review customized package.blood or main.blood before changing features","custom_entrypoint","rain entrypoint --source")?
+    }
+    if web && (old.storage || next.storage) {
+        let registry = if old.storage { registry_source(old) } else { "" }
+        if std.sys.Fs.exists("storage.blood")? != old.storage || read_optional("storage.blood")? != registry {
+            return reject("Review customized storage.blood before changing features","custom_storage","rain features")?
+        }
+        if !old.storage && (std.sys.Fs.exists(gen_path("rain_storage.blood")?)? || std.sys.Fs.exists(gen_path("rain_content.blood")?)?) {
+            return reject("Review existing storage runtime files before enabling storage","custom_storage","rain features")?
+        }
+    }
+    let staged: Vec<FileBackup> = []
+    if web && stage_refresh(next,mut staged)? != 0 { return 1 }
+    let package = feature_manifest(pkg,next)
+    let targets = runtime_targets(generate(history),web,next)?
+    for (path, source) in targets {
+        if read_optional(path)? != source { std.sys.Fs.write_atomic(path,std.bytes.of_str(source))? }
+    }
+    if web && next.storage {
+        std.sys.Fs.write_atomic("storage.blood",std.bytes.of_str(registry_source(next)))?
+    } else if web && old.storage {
+        for path in ["storage.blood",gen_path("rain_storage.blood")?,gen_path("rain_content.blood")?] {
+            std.sys.Fs.remove(path)?
+        }
+    }
+    std.sys.Fs.write_atomic("main.blood",std.bytes.of_str(entry_source(web,next)))?
+    std.sys.Fs.write_atomic("package.blood",std.bytes.of_str(package))?
+    std.sys.Fs.write_atomic("rain.features",std.bytes.of_str(std.json.encode(flags)))?
+    write_refresh(staged)?
+    if package != manifest && std.sys.Fs.exists("package.lock")? && run_blood(["pkg","lock"])? != 0 {
+        return reject("Features changed. Refresh the dependency lock before verifying.","lock_failed","blood pkg lock")?
+    }
+    emit("{\"schema_version\":1,\"ok\":true,\"features\":${std.json.encode(next)},\"next\":\"rain verify\"}")?
+}
+
+test "runtime features select independent closures and fail closed on unsupported settings" {
+    let lean = Features {}
+    assert !web_source(lean).contains("Storage")
+    assert !entry_source(true,lean).contains("sql.pg.")
+    assert entry_source(true,lean).contains("PostgreSQL is not enabled")
+    assert !feature_manifest("tiny",lean).contains("\"image\"")
+    assert !jobs_source(true,lean).contains("process_variants")
+    let basic = content_info(Features { storage:true })
+    assert (try std.json.Doc.parse(basic)).is_ok()
+    assert !basic.contains("RAIN_S3") && !basic.contains("image_queue") && !basic.contains("postgres")
+    assert parse_features(["--imgaes"]).is_none()
+    let s3 = parse_features(["--s3"]) ?? fail std.sys.io(std.sys.IoKind.Invalid,"s3")
+    assert s3.storage && s3.s3 && !s3.images
+    assert storage_source(s3).contains("S3Storage") && !storage_source(s3).contains("image.Image")
+    let photos = parse_features(["--images"]) ?? fail std.sys.io(std.sys.IoKind.Invalid,"images")
+    assert photos.storage && !photos.s3 && photos.images
+    assert storage_source(photos).contains("image.Image") && !storage_source(photos).contains("S3Storage")
+    assert entry_source(true,full_features()) == web_main()
+    assert storage_source(full_features()) == STORAGE_TEXT
+}
+
+priv fn feature_report(f: Features) -> AgentReport {
+    AgentReport { status:0,body:"{\"schema_version\":1,\"ok\":true,\"features\":${std.json.encode(f)}}" }
+}

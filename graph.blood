@@ -1,6 +1,9 @@
 namespace rain
 
 @derive(std.Json)
+priv struct RouteSymbol { name: str, file: str, line: u64 }
+
+@derive(std.Json)
 priv struct GraphModel {
     id: str,
     name: str,
@@ -85,7 +88,16 @@ priv fn source_manifest() -> Vec<SymbolHash> needs { std.sys.Fs } fails { std.sy
     collect_workspace_files(".", "", mut files)?
     asset_files("assets",mut files)?
     asset_files("views",mut files)?
-    for input in ["tests/browser.mjs","package.json","package-lock.json","blood-lint.json"] {
+    let auxiliary: Vec<str> = []
+    asset_files("deploy",mut auxiliary)?
+    asset_files("tests",mut auxiliary)?
+    for path in auxiliary {
+        let template = path.starts_with("deploy/") && (path.ends_with(".service") || path.ends_with(".timer") || path.ends_with(".example") || path.starts_with("deploy/Caddyfile."))
+        if template || (path.starts_with("tests/") && (path.ends_with(".mjs") || path.ends_with(".js") || path.ends_with(".json"))) {
+            if !files.contains(path) { files.push(path.clone()) }
+        }
+    }
+    for input in ["package.json","package-lock.json","blood-lint.json"] {
         if std.sys.Fs.exists(input)? { files.push(input.clone()) }
     }
     let client = gen_path("rain_client.ts")?
@@ -593,6 +605,15 @@ priv fn graph_reply(args: Vec<str>, snap: SemanticSnapshot) -> AgentReport
         }
         for r in snap.routes {
             if r.op_id == target || r.id == target {
+                let related: Vec<str> = []
+                if r.client_args.contains("body: {") {
+                    for peer in snap.routes {
+                        if peer.op_id == r.op_id || !peer.client_args.contains("body: {") { continue }
+                        if peer.client_result == r.client_result && r.client_result.starts_with("{") && related.len() < 8 {
+                            related.push(peer.op_id.clone())
+                        }
+                    }
+                }
                 let route_diags: Vec<GraphDiagnostic> = []
                 for d in snap.diagnostics { if d.target == r.op_id { route_diags.push(d.clone()) } }
                 let consumers: Vec<str> = []
@@ -601,11 +622,17 @@ priv fn graph_reply(args: Vec<str>, snap: SemanticSnapshot) -> AgentReport
                     if input.file.ends_with("_tests.blood") && tests.len() < 10 && read_optional(input.file)?.contains(r.path.split("{")[0]) { tests.push(input.file.clone()) }
                     if consumers.len() < 10 && input.file.ends_with(".js") && input.file != "assets/rain.js" && read_optional(input.file)?.contains("api.${r.op_id}") { consumers.push(input.file.clone()) }
                 }
-                let symbols: Vec<SymbolHash> = []
+                let symbols: Vec<RouteSymbol> = []
+                let validators: Vec<RouteSymbol> = []
+                let validation = read_optional("models.blood")?
                 for h in snap.symbol_hashes {
-                    if h.name == "app.allow_${r.op_id}" || h.name == "app.handle_${r.op_id}" || r.dispatch_helpers.contains(h.name) || h.name == "app.validate_model" || h.name == "app.replay_fixture" { symbols.push(h.clone()) }
+                    if h.name == "app.allow_${r.op_id}" || h.name == "app.handle_${r.op_id}" || r.dispatch_helpers.contains(h.name) || h.name == "app.validate_model" || h.name == "app.replay_fixture" || r.auth_helpers.contains(h.name) {
+                        symbols.push(RouteSymbol { name:h.name.clone(),file:h.file.clone(),line:h.line })
+                    } else if h.name.starts_with("app.valid_") && validators.len() < 8 && validation.contains("${h.name.replace("app.","")}(") {
+                        validators.push(RouteSymbol { name:h.name.clone(),file:h.file.clone(),line:h.line })
+                    }
                 }
-                let data = "\"test_file_candidates\":${std.json.encode(tests)},\"implementation\":${std.json.encode(symbols)},\"browser_candidates\":${std.json.encode(consumers)},\"rev\":${std.json.encode(snap.rev)},\"evidence_status\":${std.json.encode(snap.evidence_status)},\"node\":${std.json.encode(r)},\"diagnostics\":${std.json.encode(route_diags)}"
+                let data = "\"same_result_writes\":${std.json.encode(related)},\"validator_candidates\":${std.json.encode(validators)},\"test_file_candidates\":${std.json.encode(tests)},\"implementation\":${std.json.encode(symbols)},\"browser_candidates\":${std.json.encode(consumers)},\"rev\":${std.json.encode(snap.rev)},\"evidence_status\":${std.json.encode(snap.evidence_status)},\"node\":${std.json.encode(r)},\"diagnostics\":${std.json.encode(route_diags)}"
                 return context_reply("graph_route",data,"rain context route ${r.op_id}")
             }
         }
@@ -623,4 +650,19 @@ priv fn graph_reply(args: Vec<str>, snap: SemanticSnapshot) -> AgentReport
         return agent_error("unknown_target","Choose an exact model name, route operationId, view name, or graph ID (M1, R1, V1).","rain graph")
     }
     agent_error("graph_usage","Expected rain graph [--check | TARGET [--impact [remove:FIELD]]]","rain help graph")
+}
+
+test "source revisions cover deployment and nested browser fixtures" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("deploy")?
+        std.sys.Fs.make_dir_all("tests/fixtures")?
+        std.sys.write_text("deploy/Caddyfile.example","first")?
+        std.sys.write_text("tests/fixtures/session.mjs","first")?
+        let first = std.json.encode(source_manifest()?)
+        std.sys.write_text("deploy/Caddyfile.example","second")?
+        let second = std.json.encode(source_manifest()?)
+        assert first != second
+        std.sys.write_text("tests/fixtures/session.mjs","second")?
+        assert std.json.encode(source_manifest()?) != second
+    }
 }

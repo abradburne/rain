@@ -5,7 +5,7 @@ test "mcp handles initialize, notifications, ping, tools/list and parse errors" 
         available:true, version:"0.0.22", compiler:"hash1234",
         capabilities:CompilerCaps { show_callees:1, check_faults:1, test_affected:1 },
     }
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, FixedCompiler(stub) } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, FixedCompiler(stub) } {
         let init = mcp_handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)? ?? ""
         assert init.contains("\"protocolVersion\":\"2024-11-05\"")
         assert init.contains("\"name\":\"rain\"")
@@ -18,6 +18,15 @@ test "mcp handles initialize, notifications, ping, tools/list and parse errors" 
         assert tools.contains("rain_context") && tools.contains("rain_try") && tools.contains("rain_probe") && tools.contains("rain_audit")
         let bad = mcp_handle_line("not json")? ?? ""
         assert bad.contains("-32700")
+        let frame = std.bytes.Bytes.new()
+        frame.push_byte(255u8)
+        let bad_utf8 = mcp_frame(frame,false)? ?? ""
+        assert bad_utf8.contains("-32700")
+        let overflow = mcp_frame(frame,true)? ?? ""
+        assert overflow.contains("-32600")
+        frame.clear()
+        frame.push_bytes(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":"p1","method":"ping"}"#))
+        assert mcp_frame(frame,false)? == .Some(pong)
         let unknown = mcp_handle_line(r#"{"jsonrpc":"2.0","id":3,"method":"nope"}"#)? ?? ""
         assert unknown.contains("-32601")
     }
@@ -28,7 +37,7 @@ test "mcp tools/call dispatches rain_context, rain_try rollback, missing lock te
         available:true, version:"0.0.22", compiler:"hash1234",
         capabilities:CompilerCaps { show_callees:1, check_faults:0, test_affected:0 },
     }
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, FixedCompiler(stub) } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, FixedCompiler(stub) } {
         std.sys.write_text(FILE,generate([]))?
         std.sys.write_text("web.json",WEB_SPEC)?
         std.sys.write_text("rain_web.blood",WEB_RUNTIME_TEXT)?
@@ -40,6 +49,35 @@ test "mcp tools/call dispatches rain_context, rain_try rollback, missing lock te
         let ctx_res = mcp_handle_line(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"rain_context","arguments":{"action":"overview"}}}"#)? ?? ""
         assert ctx_res.contains("\"isError\":false")
         assert ctx_res.contains("overview") && ctx_res.contains("show_callees")
+
+        let runtime = mcp_handle_line(r#"{"jsonrpc":"2.0","id":45,"method":"tools/call","params":{"name":"rain_context","arguments":{"action":"features"}}}"#)? ?? ""
+        assert runtime.contains("postgres")
+        let first = mcp_handle_line(r#"{"jsonrpc":"2.0","id":45,"method":"tools/call","params":{"name":"rain_context","arguments":{"action":"routes","offset":0}}}"#)? ?? ""
+        assert first.contains("next_offset")
+        let preview = mcp_handle_line(r#"{"jsonrpc":"2.0","id":45,"method":"tools/call","params":{"name":"rain_verify","arguments":{"plan":true,"paths":["views/home.rain"]}}}"#)? ?? ""
+        assert preview.contains("planned")
+        let bad_plan = mcp_handle_line(r#"{"jsonrpc":"2.0","id":45,"method":"tools/call","params":{"name":"rain_verify","arguments":{"plan":"true"}}}"#)? ?? ""
+        assert bad_plan.contains("invalid_arguments")
+        let bad_path = mcp_handle_line(r#"{"jsonrpc":"2.0","id":45,"method":"tools/call","params":{"name":"rain_verify","arguments":{"paths":["--fix"]}}}"#)? ?? ""
+        assert bad_path.contains("invalid_arguments")
+        let bad_mode = mcp_handle_line(r#"{"jsonrpc":"2.0","id":45,"method":"tools/call","params":{"name":"rain_test","arguments":{"mode":"wat"}}}"#)? ?? ""
+        assert bad_mode.contains("invalid_arguments")
+        let bad_context = mcp_handle_line(r#"{"jsonrpc":"2.0","id":45,"method":"tools/call","params":{"name":"rain_context","arguments":{"action":"--snapshot"}}}"#)? ?? ""
+        assert bad_context.contains("invalid_arguments")
+
+        for request in [
+            r#"{"jsonrpc":"2.0","id":46,"method":"tools/call","params":{"name":"rain_verify","arguments":{"plan":true,"fix":true}}}"#,
+            r#"{"jsonrpc":"2.0","id":46,"method":"tools/call","params":{"name":"rain_probe","arguments":{"method":"GET","path":"/","assert_status":"200"}}}"#,
+            r#"{"jsonrpc":"2.0","id":46,"method":"tools/call","params":{"name":"rain_probe","arguments":{"method":"GET"}}}"#,
+            r#"{"jsonrpc":"2.0","id":46,"method":"tools/call","params":{"name":"rain_audit","arguments":{"max_sql":-1}}}"#,
+            r#"{"jsonrpc":"2.0","id":46,"method":"tools/call","params":{"name":"rain_test","arguments":{"mode":"affected_list","rev":"abc","defs":["app.example"]}}}"#,
+            r#"{"jsonrpc":"2.0","id":46,"method":"tools/call","params":{"name":"rain_graph","arguments":{"mode":"target"}}}"#,
+            r#"{"jsonrpc":"2.0","id":46,"method":"tools/call","params":{"name":"rain_try","arguments":{"ops":[1]}}}"#,
+        ] {
+            let refused = mcp_handle_line(request)? ?? ""
+            assert refused.contains("invalid_arguments")
+        }
+        assert !std.sys.Fs.exists("package.lock")?
 
         // Missing check_faults capability must be reported honestly.
         let chk_res = mcp_handle_line(r#"{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"rain_check","arguments":{}}}"#)? ?? ""

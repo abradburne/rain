@@ -1199,13 +1199,13 @@ priv fn emit_view_error(err: ViewError) -> u8 needs { std.sys.Stdio } fails { st
     1u8
 }
 
-priv fn generate_slice_dispatch(shapes: Vec<ClientShape>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn generate_slice_dispatch(shapes: Vec<ClientShape>, added: Vec<str> = []) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let allow_arms = ""
     let action_arms = ""
     let count = 0u64
     for shape in shapes {
         if builtin_web_path(shape.path) { continue }
-        if !std.sys.Fs.exists(slice_path(shape.name)?)? { continue }
+        if !added.contains(slice_path(shape.name)?) && !std.sys.Fs.exists(slice_path(shape.name)?)? { continue }
         count += 1
         if shape.path.contains("{id}") {
             allow_arms.push("        .Some(.Op_${shape.name}(id)) => .Some(allow_${shape.name}(user, req, id)?),\n")
@@ -1221,7 +1221,26 @@ priv fn generate_slice_dispatch(shapes: Vec<ClientShape>) -> str needs { std.sys
     "\npriv fn slice_allowed(user: Principal, req: http.Request) -> Option<bool> needs { sql.Db } fails { sql.Error } {\n    match typed_route(req) {\n$allow_arms        _ => .None,\n    }\n}\n\npriv fn slice_action(user: Principal, req: http.Request) -> Option<http.Response> needs { Authorized, Cookies, Trace, sql.Db, Live, std.sys.Clock } fails { sql.Error } {\n    match typed_route(req) {\n$action_arms        _ => .None,\n    }\n}\n"
 }
 
+// Compile against the intended runtime before changing files. Use the same
+// staged outputs for previews, repairs, feature changes and upgrades.
+priv fn stage_refresh(f: Features, mut staged: Vec<FileBackup>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    render_views(false,true,.Some(std.sys.Fs.read_text("web.json")?),[],mut staged,.Some(web_source(f)))?
+}
+
+priv fn write_refresh(staged: Vec<FileBackup>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for item in staged {
+        ensure_parent_dir(item.path)?
+        std.sys.Fs.write_atomic(item.path,std.bytes.of_str(item.content))?
+    }
+}
+
 priv fn views(check: bool, quiet: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if !check && interrupted_edit()? { return 1 }
+    let staged: Vec<FileBackup> = []
+    render_views(check,quiet,.None,[],mut staged)?
+}
+
+priv fn render_views(check: bool, quiet: bool, spec_override: Option<str>, added: Vec<str>, mut staged: Vec<FileBackup>, runtime_override: Option<str> = .None) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let files: Vec<str> = []
     for entry in std.sys.Fs.list("views")? {
         if entry.name.ends_with(".rain") { files.push(entry.name.clone()) }
@@ -1250,17 +1269,17 @@ priv fn views(check: bool, quiet: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio 
     let contract_output = ""
     let has_contract = std.sys.Fs.exists("web.json")?
     if has_contract {
-        let spec = std.sys.Fs.read_text("web.json")?
+        let spec = spec_override ?? std.sys.Fs.read_text("web.json")?
         let .Some(routes) = bindings(spec,true,true) else { return reject("Invalid web.json. Check paths, methods and unique operationIds","invalid_contract","rain routes")? }
         if spec.contains("\"#####") { return reject("Invalid template delimiter in web.json","invalid_contract","rain routes")? }
         contract_output = CONTRACT_HEADER.clone()
         contract_output.push(routes.server)
-        contract_output.push(generate_slice_dispatch(routes.shapes)?)
+        contract_output.push(generate_slice_dispatch(routes.shapes,added)?)
         contract_output.push("\npriv fn web_contract() -> str { r#####\"${spec.trim()}\"##### }\n")
         pending = .Some(move routes)
     }
     let web_file = gen_path("rain_web.blood")?
-    let runtime = if std.sys.Fs.exists(web_file)? { std.sys.Fs.read_text(web_file)? } else { WEB_RUNTIME_TEXT.clone() }
+    let runtime = if runtime_override is .Some(src) { src.clone() } else if std.sys.Fs.exists(web_file)? { std.sys.Fs.read_text(web_file)? } else { web_source(features()?) }
     let hashes = std.text.join(scripts," ")
     let style_hashes = std.text.join(styles," ")
     if hashes.len() + style_hashes.len() > 4096 {
@@ -1286,11 +1305,20 @@ priv fn views(check: bool, quiet: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio 
     }
 
     // Validate templates, the public contract, script policy and file ownership before writing any output.
-    if pending is .Some(routes) && write_client(routes.client,check,true,routes.count)? != 0 { return 1 }
+    if pending is .Some(routes) {
+        if spec_override.is_some() {
+            if !stage_client(routes.client,mut staged)? { return reject("Refusing to replace a custom client","custom_client","rain client --check")? }
+        } else if write_client(routes.client,check,true,routes.count)? != 0 { return 1 }
+    }
     let views_changed = output != old
     let contract_changed = has_contract && contract_output != old_contract
     let changed = views_changed || contract_changed
     if check && changed { return reject("Views are stale. Run rain views","stale_views","rain views")? }
+    if spec_override.is_some() {
+        if views_changed { staged.push(FileBackup { path, existed:true, content:output }) }
+        if contract_changed { staged.push(FileBackup { path:contract_path, existed:true, content:contract_output }) }
+        return 0
+    }
     if views_changed {
         ensure_parent_dir(path)?
         std.sys.Fs.write_atomic(path, std.bytes.of_str(output))?

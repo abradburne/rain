@@ -395,6 +395,49 @@ priv fn summarize_affected_tests(
     }
 }
 
+// Selection only needs current definitions from changed files. The previous
+// navigation graph is never saved or returned as evidence about edited code.
+priv fn changed_definition_plan(before: SemanticSnapshot, inputs: Vec<SymbolHash>) -> AffectedPlan needs { std.sys.Process } {
+    let after = before.clone()
+    after.inputs = inputs.clone()
+    let paths = changed_inputs(before,after)
+    for path in paths {
+        if !app_source(path) {
+            return AffectedPlan { fallback:"unmapped_input", fallback_reason:"$path requires full checks. Run rain verify for assets and contracts." }
+        }
+        if !(for row in inputs { if row.file == path { break true } } else { false }) {
+            return AffectedPlan { fallback:"removed_definition",fallback_reason:"$path removed. Running the full suite." }
+        }
+    }
+    if !paths.is_empty() {
+        let rows = definition_inventory(paths)
+        let kept: Vec<SymbolHash> = []
+        for row in before.symbol_hashes { if !paths.contains(row.file) { kept.push(row.clone()) } }
+        for row in rows {
+            if !paths.contains(row.file) || row.hash.len() != 64 {
+                return AffectedPlan { fallback:"invalid_inventory", fallback_reason:"Incomplete compiler definition inventory." }
+            }
+            kept.push(row.clone())
+        }
+        after.symbol_hashes = move kept
+    }
+    derive_affected_defs(before,after)
+}
+
+priv fn compiler_affected(defs: Vec<str>, rev: str, listing: bool, detail: bool) -> AgentReport needs { std.sys.Process } {
+    let argv: Vec<str> = ["blood","--json","test","--affected"]
+    if listing { argv.push("--list") }
+    for d in defs { argv.push(d.clone()) }
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run_status(cmd) ?? return agent_error("test_runner_failed","Could not execute blood --json test --affected.","rain test --json")
+    if out.status is .Code { code } {
+        return summarize_affected_tests(out.stdout, code, defs, rev, listing, detail)
+    }
+    return agent_error("test_interrupted","Blood exited abnormally.","rain test --json")
+}
+
 priv fn affected_tests_report(
     base_rev_in: str,
     explicit_defs: Vec<str>,
@@ -444,23 +487,21 @@ priv fn affected_tests_report(
                 return agent_error("unknown_revision","Snapshot $rev not found. Run rain context --snapshot first.","rain context --snapshot")
             }
             let before = std.json.decode<SemanticSnapshot>(std.sys.Fs.read_text(path)?) ?? return agent_error("invalid_snapshot","Corrupted snapshot $rev","rain context --snapshot")
-            let .Some(after) = build_graph(models,history)? else { return bad_contract() }
-            plan = derive_affected_defs(before,after)
+            if info.capabilities.map_hashes == 1 && before.mode == "web" && before.evidence_status == "complete" && !before.inputs.is_empty() {
+                let inputs = source_manifest()?
+                plan = changed_definition_plan(before,inputs)
+                if std.json.encode(inputs) != std.json.encode(source_manifest()?) {
+                    return agent_error("checkout_changed","Source changed while selecting tests.","rain test --affected --brief")
+                }
+            } else {
+                let .Some(after) = build_graph(models,history)? else { return bad_contract() }
+                plan = derive_affected_defs(before,after)
+            }
         }
     }
 
     if plan.fallback.is_empty() && !plan.defs.is_empty() {
-        let argv: Vec<str> = ["blood","--json","test","--affected"]
-        if listing { argv.push("--list") }
-        for d in plan.defs { argv.push(d.clone()) }
-        let cmd = std.sys.argv_command(argv)
-        cmd.stdout = .Capture
-        cmd.stderr = .Capture
-        let out = std.sys.Process.run_status(cmd) ?? return agent_error("test_runner_failed","Could not execute blood --json test --affected.","rain test --json")
-        if out.status is .Code { code } {
-            return summarize_affected_tests(out.stdout, code, plan.defs, rev, listing, detail)
-        }
-        return agent_error("test_interrupted","Blood exited abnormally.","rain test --json")
+        return compiler_affected(plan.defs,rev,listing,detail)
     }
 
     if listing {

@@ -96,13 +96,19 @@ Supervise two independent foreground commands with restart on failure, the same 
 
 The worker handles all queues by default. Alternatively start one process per queue with `jobs worker QUEUE`. Cover every scheduled queue. SQLite serializes writers. Each web process keeps local connections and reads committed invalidations from a shared database.
 
-Terminate TLS at a local proxy. Preserve Host, Origin and WebSocket upgrades and expose only the HTTPS endpoint. Set `RAIN_ORIGIN` to the exact HTTPS origin with a lowercase host. Omit the path, trailing slash and default port 443. Use canonical decimal ports and listener limits without leading zeroes. `rain doctor` and the listener use the same checks. The doctor reports `session_store` as database, cookie or invalid without echoing arbitrary settings. A minimal Caddyfile for the example is
+Terminate TLS at a local proxy. Preserve Host, Origin and WebSocket upgrades and expose only the HTTPS endpoint. Set `RAIN_ORIGIN` to the exact HTTPS origin with a lowercase host. Omit the path, trailing slash and default port 443. Use canonical decimal ports and listener limits without leading zeroes. `rain doctor` and the listener use the same checks. The doctor reports `session_store` as database, cookie or invalid without echoing arbitrary settings. Run `rain deploy` and review `deploy/Caddyfile.example`. Validate the edited copy with `caddy validate --adapter caddyfile --config PATH` before enabling it.
 
-```caddyfile
-chat.example.org {
-    reverse_proxy 127.0.0.1:3000
-}
-```
+### Burst handling and CPU use
+
+See [Scaling](SCALING.md) for thread boundaries, systemd instances and multi-host rollout.
+
+One web process multiplexes sockets but runs synchronous handlers on one event loop. The default 256 listener slots include long-lived connections. More sockets do not make a slow query faster. Keep expensive work in jobs and run independent workers on other cores. With SQLite keep write transactions short and benchmark before adding processes against one file. For sustained shared writes, benchmark the PostgreSQL feature with multiple web processes and a total connection budget.
+
+The generated Caddy examples limit ordinary upstream HTTP connections to 16. Excess requests wait in Caddy's transport. The proxy considers the upstream busy around 1,024 active requests and responds with HTTP 503 and `Retry-After: 1`. Admission is approximate under races. Upgrades on `/live/*` use a separate transport with a lower busy threshold of 192. Counts can include other traffic to the same upstream. Keep headroom for live sessions and health checks when tuning listener limits.
+
+The 30-second response header timeout applies after sending upstream. Set client deadlines and edge limits for slow clients, connections and body sizes. The queue is in memory. Disconnects, sustained overload and restarts can still lose pending requests. Never acknowledge durable work before committing a job or receipt.
+
+Generated clients retry once after a 503 with Retry-After of 1–3 seconds plus up to 500 ms jitter, for GET or a keyed operation only. Keep the same write handle after an uncertain outcome. Monitor 503s, p95/p99 latency, memory, database waits and queue age. Reduce admission if wait time exceeds the caller deadline. Review existing proxy files manually when upgrading.
 
 Production rejects dev mode and relative database paths. The web server requires an HTTPS origin and marks cookies Secure. Database sessions are the default. For cookie sessions inject RAIN_SESSION_STORE=cookie and a persistent RAIN_SESSION_KEY through a secret manager as described in the README. Do not log keys or cookies. Blood and Rain are pre-alpha and unaudited. Test behind restricted access before considering public traffic.
 
@@ -176,7 +182,7 @@ rain deploy --check
 rain release
 ```
 
-Generation creates missing files in deploy/ and refuses modified templates. Customize installed copies outside the repository. Release checks the templates, model source, view and client signatures, runtime and lockfile presence. It runs tests, Blood checks and a native build. On success rain-release.json contains SHA-256 hashes of rain-app, package.lock and web.json plus the migration count. Check the command exit code and compare the binary hash after transfer. A manifest is not a signature. Run the release command on a Linux builder matching the target architecture. It never connects to the deployment host.
+Generation creates missing files in deploy/ and refuses modified templates. Customize installed copies outside the repository. Release checks the templates, model source, view and client signatures, runtime and lockfile presence. It builds one optimized candidate in a private directory after tests, Blood checks and lint. The audit, configured browser suite and migration rehearsal all run against that candidate. Rain checks the executable digest again before moving it to rain-app. On success rain-release.json contains SHA-256 hashes of rain-app, package.lock and web.json plus the migration count. Check the command exit code and compare the binary hash after transfer. A manifest is not a signature. Run the release command on a Linux builder matching the target architecture. It never connects to the deployment host.
 
 1. Provision a dedicated rain account. Put each verified release in a separate directory under /opt/rain and point /opt/rain/current to the selected version. Keep binaries and service files read-only to that account.
 2. Install deploy/rain-*.service in /etc/systemd/system. Copy app.env.example to /etc/rain/app.env, mode 0600, owned by root. Replace the example origin and choose one database. Leave RAIN_ENV to the units. Copy and customize Caddyfile.example with the same domain.
@@ -221,4 +227,12 @@ Run `./rain-app doctor` with the service environment. Follow [the debugging guid
 
 Claims last 60 seconds. A cancelled, superseded or expired attempt cannot renew, complete or report a retry. Keep perform_job short and database-only. For work outside a transaction use the image processor as the example. Call renew_job(job,now) before the lease expires and stop if it returns false. Scope job_effect_key(job) to your deployment and operation at an idempotent receiver. The key survives retries of that job ID. A newly enqueued job receives a different ID. Cancellation cannot undo an external effect. Check queue, worker, attempt and claim_delay_s in each worker report. The delay measures time since the scheduled run time, including time awaiting lease recovery.
 
-Release lint covers authored Blood and generated models. Generated optional runtimes are checked for drift and compilation. The release binary runs two migrations on a private SQLite database with an isolated environment. Copy rain-app, rain-release.json and assets/ together. In that directory run `rain release --check` to compare binary and asset bytes with the trusted receipt. Keep production credentials separate.
+Release lint covers authored Blood and generated models. Generated optional runtimes are checked for drift and compilation. The release binary migrates a private SQLite database twice in an isolated environment and must pass `ready` against that database. Regenerate older receipts with `rain release` so their checks include `sqlite_ready`. Copy rain-app, rain-release.json and assets/ together. In that directory run `rain release --check` to compare binary and asset bytes with the trusted receipt and confirm that full verification references the packaged binary, source digest and compiler. Regenerate receipts from earlier versions before packaging. Keep production credentials separate.
+
+Release checking also validates the ordered verification steps, empty skipped list, test success, audit count, browser disposition and migration check. The source digest includes deployment templates and JavaScript and JSON test fixtures. Keep the original receipt in trusted storage. The digest alone cannot authenticate a replaced receipt.
+
+## Slow clients and proxy deadlines
+
+Generated Caddy examples use a global servers block. Merge its timeouts once into an existing Caddyfile and check every site sharing those listeners. Headers have 5 seconds, request bodies and response writes have 2 minutes each, and idle connections have 1 minute. Validate upload sizes and long-running responses on a staging proxy before rollout. The deadlines do not bound aggregate response memory. Isolate large transfers and keep admission limits in place.
+
+For older deployments, generate fresh examples in a disposable checkout and review differences against installed configuration. Preserve local edits. `rain deploy` refuses drift. Run `caddy validate --adapter caddyfile --config PATH` on the merged configuration and `rain deploy --check` on the tracked templates.

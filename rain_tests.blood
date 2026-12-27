@@ -32,7 +32,9 @@ test "generation is stable and keeps values out of SQL text" {
 test "new apps include local instructions and a contract before the first model" {
     provide { std.sys.MemFs, std.sys.SystemStdio } {
         assert create("demo")? == 0
-        assert std.sys.Fs.exists("demo/.agents/skills/rain/SKILL.md")?
+        assert std.sys.Fs.read_text("demo/.agents/skills/rain/SKILL.md")?.contains(FEATURE_GUIDE)
+        assert std.sys.Fs.read_text("demo/AGENTS.md")?.contains(FEATURE_GUIDE)
+        assert std.sys.Fs.read_text("demo/rain.features")? == "[]"
         assert std.sys.Fs.read_text("demo/gen/rain_generated.blood")? == generate([])
         assert !std.sys.Fs.exists("demo/rain_generated.blood")?
         assert create("demo")? == 1
@@ -40,7 +42,7 @@ test "new apps include local instructions and a contract before the first model"
 }
 
 test "preview, replay, conflicting schema and hand edits" {
-    provide { std.sys.MemFs, std.sys.SystemStdio, std.sys.SystemProcess, CachedCompiler } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.SystemStdio, std.sys.SystemProcess, CachedCompiler } {
         let empty = generate([])
         std.sys.write_text(FILE, empty)?
         assert cli(["generate", "model", "Shop", "name:string", "--dry-run"])? == 0
@@ -237,7 +239,7 @@ test "binary response preserves request body in generated client" {
 }
 
 test "new apps accept hyphenated directory names and reject reserved model names explicitly" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
         assert create("board-rain")? == 0
         assert std.sys.Fs.read_text("board-rain/package.blood")?.contains("name: \"board_rain\"")
         assert create("-bad")? == 1 && create("bad-")? == 1
@@ -254,7 +256,7 @@ test "new apps accept hyphenated directory names and reject reserved model names
 }
 
 test "upgrade refreshes drifted generated files while preserving migration history" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
         let models: Vec<Model> = [Model { name:"Milestone", fields:["title:string"] }]
         let expected = generate(models)
         let drifted = expected.replace("// Domain operations have no HTTP dependency.", "// drifted")
@@ -274,9 +276,42 @@ test "test and generator flags accept order-independent placement" {
     let .Some(a) = test_argv(["test","-k","auth","--brief"]) else { assert false; return }
     let .Some(b) = test_argv(["test","--brief","-k","auth"]) else { assert false; return }
     assert a == b
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
         std.sys.write_text(FILE,generate([]))?
         assert cli(["generate","model","Milestone","title:string","--brief","--dry-run"])? == 0
         assert std.sys.Stdio.Capture.stdout_text()?.contains("\"dry_run\":true")
+    }
+}
+
+test "web upgrades validate first and report only the planned changes" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
+        std.sys.write_text(FILE,generate([]))?
+        std.sys.write_text("rain_jobs.blood","old jobs")?
+        std.sys.write_text("rain_web.blood","old web")?
+        std.sys.write_text("web.json",WEB_SPEC)?
+        std.sys.Fs.make_dir_all("views")?
+        std.sys.write_text("views/home.rain",r#"<button onclick="{@name}">"#)?
+        assert cli(["upgrade"])? == 1
+        assert cli(["fix","--apply"])? == 1
+        assert std.sys.Fs.read_text("rain_jobs.blood")? == "old jobs"
+        assert std.sys.Fs.read_text("rain_web.blood")? == "old web"
+        std.sys.write_text("views/home.rain","<p>Home</p>")?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert cli(["upgrade","--dry-run"])? == 0
+        let preview = std.json.Doc.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert !std.sys.Fs.exists("rain_views.blood")?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert cli(["upgrade"])? == 0
+        let applied = std.json.Doc.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        let .Some(planned) = preview.root().get("updated") else { assert false; return }
+        let .Some(written) = applied.root().get("updated") else { assert false; return }
+        assert written.encode() == planned.encode() && written.len() > 0
+        assert views(true,true)? == 0
+        std.sys.write_text("views/home.rain","<p>Changed</p>")?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert cli(["fix","--preview"])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("stale_views")
+        assert cli(["fix","--apply"])? == 0
+        assert views(true,true)? == 0
     }
 }

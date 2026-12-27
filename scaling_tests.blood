@@ -1,0 +1,17 @@
+namespace rain
+
+priv fn batch_digests(chunks: Vec<str>) -> Vec<str> needs { std.tasks.Tasks } {
+    std.tasks.par_map(chunks.view_of(), |chunk: str| -> str {
+        std.enc.hex_32(std.crypto.sha256(chunk))
+    })
+}
+
+test "parallel worker preserves result order and handles empty batches" {
+    let chunks: Vec<str> = ["first","second","third","fourth","first"]
+    let digests = provide { std.tasks.PoolTasks } { batch_digests(chunks) }
+    assert digests.len() == chunks.len()
+    for i in 0..chunks.len() {
+        assert digests[i] == std.enc.hex_32(std.crypto.sha256(chunks[i]))
+    }
+    provide { std.tasks.PoolTasks } { assert batch_digests([]).is_empty() }
+}

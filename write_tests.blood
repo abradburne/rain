@@ -6,6 +6,8 @@ test "idempotent JSON writes expose one optional key, operation scope and confli
     assert out.client.contains("createNote: (body: string, idempotencyKey?: WriteKey)")
     assert out.client.contains("headers['Idempotency-Key'] = scope.value")
     assert out.client.contains("export function newWriteKey()")
+    assert out.client.contains("result.status === 503 && (method === 'GET' || headers['Idempotency-Key'])")
+    assert out.client.contains("result.headers.get('Retry-After')")
     assert out.client.contains("scope.csrf ??=") && out.client.contains("writeScopes.get(idempotencyKey)")
     assert out.server.contains(r#"if path == "/notes" { return .Some("createNote") }"#)
     let report = public_context(spec,true,["context","route","createNote"],[],0)

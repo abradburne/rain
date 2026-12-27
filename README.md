@@ -6,6 +6,30 @@ An **AI-first** web framework for [Blood](https://github.com/anomalyco/blood). R
 
 [Benchmark SQLite writes](https://github.com/abradburne/ember-rain/blob/main/BENCHMARKS.md) and review [checkpoint latency](OPERATIONS.md#sqlite-checkpoint-latency) before changing `RAIN_SQLITE_CHECKPOINT_PAGES`. See `rain inspect` for the accepted range.
 
+## Choose the runtime
+
+New apps use SQLite. Run `rain features` to inspect the selection. The JSON array in `rain.features` records the explicit flags. Commit it alongside the manifest, lockfile and generated sources. Existing projects without that file keep their original full runtime.
+
+| Flag | Included in the build |
+|---|---|
+| `--postgres` | PostgreSQL adapter in addition to SQLite |
+| `--storage` | File uploads, database storage, search and cleanup |
+| `--s3` | S3 provider and storage |
+| `--images` | Image codecs, preview jobs and storage |
+
+```sh
+rain new studio --postgres
+cd studio
+rain web
+rain features set --postgres --images
+rain features
+rain verify
+```
+
+Use `rain features set` to replace the entire selection. With no flags it restores SQLite only. Use the command instead of editing the array alone. It updates the standard entry point, package, generated runtime, storage registry and existing lock. It refuses customized scaffolds and never deletes stored data. Commit your work first. Review deployment templates separately and regenerate them in a clean directory if the selection changes. Before removing a provider, migrate any dependent data and drain its workers. Use `rain migrate` to provision newly enabled tables.
+
+`RAIN_DATABASE_URL` and `RAIN_STORAGE` configure compiled providers. They cannot activate missing code. `rain build`, preview and release use optimized builds with `--opt z`. See [Board measurements](RUNTIME-MEMORY.md).
+
 ## Probe, audit and debug a web request
 
 Test any route in isolated in-memory SQLite **without booting a server or creating a database**:
@@ -347,13 +371,13 @@ Use Unix seconds for now. Keep application code in models.blood and jobs.blood. 
 
 ## Databases and releases
 
-Leave both database variables unset for SQLite at rain.db. Set RAIN_DB for another SQLite file or inject RAIN_DATABASE_URL for PostgreSQL. Supplying both fails. This chooses a database for the entire process, including sessions, migrations and jobs. It does not move existing data. Use `rain plan` for SQLite SQL and `rain plan --postgres` for PostgreSQL SQL.
+Leave both database variables unset for SQLite at rain.db. Set RAIN_DB for another SQLite file or, with `--postgres`, inject RAIN_DATABASE_URL for PostgreSQL. Supplying both fails. This chooses a database for the entire process, including sessions, migrations and jobs. It does not move existing data. Use `rain plan` for SQLite SQL and `rain plan --postgres` for PostgreSQL SQL.
 
 Use `rain runtime --check` for an inventory of generated runtime hashes and app-owned files, or `rain upgrade [--dry-run]` to atomically refresh generated runtime files while preserving migration history. Review main.blood separately with `rain entrypoint --source`, as custom entrypoints are allowed. Run `rain deploy` in a web app to generate Linux service units and example settings. Run `rain release` on the target platform to check those files, verify generated code, test and build. It prints a JSON manifest. Use `rain ready` and `rain metrics` to inspect a running installation's database. See [operations](OPERATIONS.md) for setup, request events and limits.
 
 ## Files and full-text search
 
-Install `rain web` and run `rain migrate`. The web layer creates file storage, recent searches and an index in the selected database. Use `rain content` for the JSON limits and `rain content --source` to compare the runtime with rain_content.blood. These helpers do not publish routes or authorize access automatically.
+Enable `--storage`, install `rain web` and run `rain migrate`. The web layer creates file storage, recent searches and an index in the selected database. Use `rain content` for the JSON limits and `rain content --source` to compare the runtime with rain_content.blood. These helpers do not publish routes or authorize access automatically.
 
 ### Attach a file
 
