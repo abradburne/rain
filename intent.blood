@@ -468,6 +468,14 @@ priv fn intent_command(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) 
             }
             let .Some(cur_models) = project(next_history) else { return reject("Invalid schema","invalid_schema","rain inspect")? }
             let .Some(updated) = insert_web_route(next_spec, item, cur_models) else {
+                if item.collection {
+                    for raw_f in item.filters {
+                        let ok_prefix = raw_f.starts_with("eq_") || raw_f.starts_with("contains_") || raw_f.starts_with("gt_") || raw_f.starts_with("gte_") || raw_f.starts_with("lt_") || raw_f.starts_with("lte_")
+                        if !ok_prefix {
+                            return reject("Invalid filter '$raw_f' on ${item.id}: collection filters must start with eq_, contains_, gt_, gte_, lt_, or lte_ (for custom query params like q, omit filters and read req.query() in the slice).","invalid_filter_name","rain help intent")?
+                        }
+                    }
+                }
                 return reject("Invalid ${item.op} intent for ${item.id} (${item.method} ${item.path}). Check method, path, fields, flags and duplicate operationIds.","invalid_route_intent","rain context routes")?
             }
             if item.op == "add_slice" {

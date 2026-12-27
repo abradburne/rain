@@ -456,7 +456,7 @@ priv fn replay_http(row: ReplayCase, method: http.Method, cookie: str, body: str
 }
 
 // main closes the source database before providing the isolated WebTests layers.
-priv fn replay_request(row: ReplayCase) -> ReplayResult needs { http.App, Trace, sql.Db, Sessions, std.sys.Random } fails { sql.Error } {
+priv fn replay_request(row: ReplayCase) -> ReplayResult needs { http.App, Trace, sql.Db, Sessions, std.sys.Random, std.sys.Clock } fails { sql.Error } {
     install_runtime()?
     let method: http.Method = match row.method {
         "GET" => .Get, "POST" => .Post, "DELETE" => .Delete, "PUT" => .Put, "HEAD" => .Head,
@@ -529,7 +529,7 @@ priv fn find_trace(id: str) -> Option<Event> needs { sql.Db } fails { sql.Error 
     sql"SELECT seq,at,event,request_id,method,pattern,route,status,duration_us,stages,job_id,attempt FROM rain_events WHERE request_id=$id AND event='http.request' ORDER BY seq DESC LIMIT 1".query_opt<Event>()?
 }
 
-priv fn replay_result(row: Event, as_role: str, duplicate: bool, emit_test: bool, output: str) -> u8 needs { std.sys.Fs, http.App, Trace, sql.Db, Sessions, std.sys.Random, std.sys.Stdio } {
+priv fn replay_result(row: Event, as_role: str, duplicate: bool, emit_test: bool, output: str) -> u8 needs { std.sys.Fs, http.App, Trace, sql.Db, Sessions, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
     let blocked = replay_block(row)
     if !blocked.is_empty() { return debug_error(blocked) }
     let input = replay_case(row,as_role,duplicate)
@@ -1155,7 +1155,9 @@ test "replay detects a different decision path even with the same status" {
 priv const FIXTURE_TEXT: str = r######"namespace app
 
 // Supply synthetic JSON and seed disposable rows for app-specific replay.
-priv fn replay_fixture(method: str, _pattern: str, _cookie: str, _status: i64) -> str needs { http.App } fails { sql.Error } {
+priv fn replay_fixture(method: str, _pattern: str, _cookie: str, _status: i64) -> str
+    needs { http.App, sql.Db, Sessions, std.sys.Clock, std.sys.Random } fails { sql.Error }
+{
     if method == "GET" || method == "HEAD" { "" } else { "{}" }
 }
 "######
