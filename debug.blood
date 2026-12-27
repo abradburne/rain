@@ -755,6 +755,14 @@ priv fn probe_preview(path: str, res: http.TestRes) -> str {
     "[redacted]"
 }
 
+priv fn idempotency_secret(method: str, pattern: str) -> bool {
+    let doc = std.json.Doc.parse(web_contract()) ?? return false
+    let .Some(paths) = doc.root().get("paths") else { return false }
+    let .Some(path) = paths.get(pattern) else { return false }
+    let .Some(op) = path.get(std.text.lower(method)) else { return false }
+    op.get("x-rain-idempotency-secret") is .Some(flag) && (flag.as_bool() ?? false)
+}
+
 priv fn probe_postcondition(method: str, pattern: str, role: str, res: http.TestRes, notifications: u64) -> bool {
     let doc = std.json.Doc.parse(web_contract()) ?? return false
     let .Some(paths) = doc.root().get("paths") else { return false }
@@ -858,7 +866,8 @@ priv fn probe_once(spec: ProbeSpec, variation: str, expect_status: i64 = -1, max
         let live_rows = sql"SELECT topics FROM rain_live WHERE seq>$live_before ORDER BY seq LIMIT 32".query_as<LiveTopicsRow>()?
         let live_topics: Vec<str> = []
         for l in live_rows { live_topics.push(l.topics.clone()) }
-        let ok = probe_postcondition(spec.method,fixture_pattern,"duplicate",second,live_rows.len()) && replayed && first.status == second.status && first.body == second.body &&
+        let body_match = first.body == second.body || idempotency_secret(spec.method, fixture_pattern)
+        let ok = probe_postcondition(spec.method,fixture_pattern,"duplicate",second,live_rows.len()) && replayed && first.status == second.status && body_match &&
             actual >= 200 && actual < 300 && (expect_status < 0 || actual == expect_status) &&
             (max_sql < 0 || (second_queries <= max_sql && original_sql <= max_sql)) &&
             live_after_first == live_sequence()? && jobs_after_first == sql"SELECT coalesce(max(id),0) FROM rain_jobs".scalar<i64>()? &&

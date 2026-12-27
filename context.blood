@@ -71,6 +71,11 @@ priv struct InventoryLink {
     from: str, field: str, to: str, query: str, lookup: str, preload_parent: str, preload_children: str,
 }
 
+@derive(std.Json)
+priv struct ModelHelpers {
+    list: str, find: str, save: str, delete: str, query: str, page: str,
+}
+
 priv fn model_context(name: str, models: Vec<Model>, history: Vec<Model>, web: bool) -> AgentReport {
     for model in models {
         if model.name != name { continue }
@@ -88,7 +93,14 @@ priv fn model_context(name: str, models: Vec<Model>, history: Vec<Model>, web: b
         }
         let table = table_for(name)
         let scope = if web { "internal_model" } else { "public_api" }
-        let helpers: Vec<str> = ["list_$table","find_$table","save_$table","delete_$table"]
+        let helpers = ModelHelpers {
+            list: "list_$table() -> Vec<$name>",
+            find: "find_$table(id: i64) -> Option<$name>",
+            save: "save_$table(id: Option<i64>, input: Draft$name) -> Option<$name>",
+            delete: "delete_$table(id: i64) -> bool",
+            query: "${name}Query",
+            page: "${name}Page { items, meta: PageInfo }",
+        }
         let data = "\"name\":${std.json.encode(name)},\"table\":${std.json.encode(table)},\"scope\":\"$scope\",\"fields\":${std.json.encode(model.fields)},\"unique\":${std.json.encode(unique)},\"helpers\":${std.json.encode(helpers)},\"relationships\":${std.json.encode(links)},\"validation\":\"models.blood\",\"next\":\"rain context routes\""
         if !indexes.is_empty() { data.push(",\"indexes\":${std.json.encode(indexes)}") }
         return context_reply("model",data,"rain inspect")
@@ -141,7 +153,7 @@ priv fn route_context(spec: str, shape: ClientShape, item: RouteItem, web: bool,
     let sends: Vec<str> = []
     if responses.get(shape.status) is .Some(response) && response.get("content") is .Some(content) { sends = field_names(content) }
     let flags: Vec<str> = []
-    for key in ["x-rain-route","x-rain-collection","x-rain-window","x-rain-transfer","x-rain-part","x-rain-idempotency"] {
+    for key in ["x-rain-route","x-rain-collection","x-rain-window","x-rain-transfer","x-rain-part","x-rain-idempotency","x-rain-idempotency-secret"] {
         if op.get(key) is .Some(flag) && (flag.as_bool() ?? false) { flags.push(key.clone()) }
     }
     let source = if web { "web.json" } else { gen_file.clone() }

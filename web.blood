@@ -1100,6 +1100,14 @@ priv fn form_request(req: http.Request) -> bool {
     value == mime || value.split(";")[0].trim() == mime
 }
 
+/// Return the URL-decoded value of query parameter `name`, or `""` if absent or invalid UTF-8.
+pub fn query_param(req: http.Request, name: str) -> str {
+    let text = std.text.from_utf8_slice(req.query()) ?? return ""
+    if text.is_empty() { return "" }
+    let params = http.Form.parse(text)
+    http.Form.get_cloned(params, name) ?? ""
+}
+
 /// Positive keyset cursor. Scope both the anchor and result rows to the authorized collection.
 @derive(Copy, Eq)
 pub enum Window { Latest, Before(i64), After(i64), Around(i64) }
@@ -1251,7 +1259,15 @@ priv fn write_location(path: str) -> bool {
 pub fn write_response<T: std.Json>(req: http.Request, outcome: WriteOutcome<T>, location: str = "", message: str = "")
     -> http.Response needs { Cookies, Trace, sql.Db, std.sys.Clock }
 {
-    write_response_with(req, outcome, |value: T| -> http.Response { http.Response.json(201,value) }, location, message)
+    write_response_status(req, outcome, 201u16, location, message)
+}
+
+/// Like `write_response`, with an explicit HTTP status code (e.g. `200u16` for
+/// idempotent state transitions like archive or cancel).
+pub fn write_response_status<T: std.Json>(req: http.Request, outcome: WriteOutcome<T>, status: u16, location: str = "", message: str = "")
+    -> http.Response needs { Cookies, Trace, sql.Db, std.sys.Clock }
+{
+    write_response_with(req, outcome, |value: T| -> http.Response { http.Response.json(status, value) }, location, message)
 }
 
 /// Render a typed application result after commit, sharing the same denial,
@@ -2335,6 +2351,21 @@ priv fn as_user(cookie: str, method: http.Method, path: str, body: str = "") -> 
     http.call_req(req)
 }
 
+pub fn test_get(path: str, cookie: str = "") -> http.TestReq {
+    let req = http.TestReq.new(.Get, path)
+    if !cookie.is_empty() { req = req.header("Cookie", cookie) }
+    req
+}
+
+pub fn test_post_json(path: str, cookie: str, body: str, key: str = "") -> http.TestReq {
+    let req = http.TestReq.new(.Post, path).header("Content-Type", "application/json")
+    if !cookie.is_empty() {
+        req = req.header("Cookie", cookie).header("X-CSRF-Token", csrf_token(cookie_value(cookie, "rain_session"), ""))
+    }
+    if !key.is_empty() { req = req.header("Idempotency-Key", key) }
+    req.body_text(body)
+}
+
 priv fn exercise_access() needs { sql.Db, Sessions, std.sys.Clock } fails { sql.Error } {
     assert Sessions.issue(1,"stale")?.is_none()
     let .Some(first) = Sessions.issue(1,"sample")? else { fail sql.Error.Internal }
@@ -3136,6 +3167,60 @@ test "sealed Markup escapes text, composes slots, and feeds HttpResponse without
     assert resp.status == 200
     assert resp.content_type == "text/html; charset=utf-8"
     if resp.body is .Text(body) { assert body.contains("&lt;script&gt;") } else { assert false }
+}
+
+priv layer DxHelperTestApp: http.App needs { Cookies, Trace, sql.Db, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_endpoint(http.get_route("/search"), 1u32)?
+        b.add_endpoint(http.post_route("/archive"), 2u32)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.route_id() == 1u32 {
+            return http.Response.text(200, query_param(req, "q"))
+        }
+        let replay = query_param(req, "replay") == "1"
+        let key = req.header("idempotency-key") ?? ""
+        let outcome: WriteOutcome<str> = if replay { .Replayed(key) } else { .Created(key) }
+        write_response_status(req, outcome, 200u16)
+    }
+}
+
+test "query_param decodes query strings and handles missing keys" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Recorder, LocalCookies, DxHelperTestApp } {
+        assert http.call_req(http.TestReq.new(.Get, "/search?q=hello")).body_text()? == "hello"
+        assert http.call_req(http.TestReq.new(.Get, "/search?other=1")).body_text()? == ""
+        assert http.call_req(http.TestReq.new(.Get, "/search")).body_text()? == ""
+        assert http.call_req(http.TestReq.new(.Get, "/search?q=hello+world")).body_text()? == "hello world"
+        assert http.call_req(http.TestReq.new(.Get, "/search?q=a%20b%2Fc")).body_text()? == "a b/c"
+        assert http.call_req(http.TestReq.new(.Get, "/search?a=1&q=two&b=3")).body_text()? == "two"
+    }
+}
+
+test "write_response_status returns explicit status on Created and Replayed" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Recorder, LocalCookies, DxHelperTestApp } {
+        let created = http.call_req(test_post_json("/archive", "", "{}", "idem-key-12345678"))
+        assert created.status == 200
+        assert created.header("Idempotency-Replayed").is_none()
+        assert created.body_text()? == "\"idem-key-12345678\""
+        let replayed = http.call_req(test_post_json("/archive?replay=1", "", "{}", "idem-key-12345678"))
+        assert replayed.status == 200
+        assert replayed.header("Idempotency-Replayed") == .Some("true")
+        assert replayed.body_text()? == "\"idem-key-12345678\""
+    }
+}
+
+test "test_get and test_post_json attach session cookie, CSRF token and idempotency key" {
+    provide { FrameworkTests } {
+        migrate()?
+        web_schema()?
+        let cookie = test_session("HelperAda")?
+        assert http.call_req(test_get("/auth/me", "")).status == 401
+        assert http.call_req(test_get("/auth/me", cookie)).status == 200
+        assert http.call_req(test_post_json("/auth/logout", cookie, "{}", "logout-key-123456")).status == 400
+        let logout = http.call_req(test_post_json("/auth/logout", cookie, "{}"))
+        assert logout.status == 204
+        assert http.call_req(test_get("/auth/me", cookie)).status == 401
+    }
 }
 "######
 

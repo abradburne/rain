@@ -14,6 +14,11 @@ test "compact CRUD inventory, exact lookup and relationship projections" {
         let posts = context(["context","model","Post"],models,history)?
         assert posts.status == 0 && posts.body.contains("stars:integer")
         assert posts.body.contains("\"unique\":[[\"author_id\",\"title\"]]")
+        assert posts.body.contains("\"save\":\"save_posts(id: Option<i64>, input: DraftPost) -> Option<Post>\"")
+        assert posts.body.contains("\"find\":\"find_posts(id: i64) -> Option<Post>\"")
+        assert posts.body.contains("\"delete\":\"delete_posts(id: i64) -> bool\"")
+        assert posts.body.contains("\"query\":\"PostQuery\"")
+        assert posts.body.contains("\"page\":\"PostPage { items, meta: PageInfo }\"")
         assert posts.body.contains("preload_posts_author_id")
         assert context(["context","model","Author"],models,history)?.body.contains("posts_by_author_id")
         let route = context(["context","route","listPost"],models,history)?

@@ -192,7 +192,7 @@ test "protected resource" {
 }
 ```
 
-WebTests uses in-memory SQLite and the same cookie lookup, routes and application policy as the listening server. Use `as_user(cookie, method, path, body)` for JSON writes. The adapter skips the network, host/origin validation and WebSocket framing. Test those with browser sessions. `rain web --source` prints the current runtime to stdout so agents can diff it against an installed rain_web.blood without changing files.
+WebTests uses in-memory SQLite, `Clock.Fixed` (`web_now() == 0` unless you provide `Clock.Test`), and the same cookie lookup, routes and application policy as the listening server. Use `as_user(cookie, method, path, body)` for quick calls, or `test_get(path, cookie)` and `test_post_json(path, cookie, body, key)` to build `http.TestReq` values with session cookies, derived CSRF tokens, JSON `Content-Type`, and optional `Idempotency-Key`. Inside handlers, read decoded URL query parameters with `query_param(req, "name")`. The adapter skips the network, host/origin validation and WebSocket framing. Test those with browser sessions. `rain web --source` prints the current runtime to stdout so agents can diff it against an installed rain_web.blood without changing files.
 
 ## Views
 
@@ -320,7 +320,7 @@ The supported OpenAPI subset covers GET, POST, PUT, DELETE, literal path segment
 
 ### Retry writes safely
 
-For JSON POSTs and their native forms, [write receipts](WRITES.md) let you retry a lost response for 24 hours. Inspect `rain context route OPERATION_ID` for `x-rain-idempotency`. A client generates one `newWriteKey()` per intent. The server calls `write_once` inside the authorized transaction. Ember uses this for messages so a retry cannot duplicate search entries, alerts or queued work.
+For JSON POSTs and their native forms, [write receipts](WRITES.md) let you retry a lost response for 24 hours. Inspect `rain context route OPERATION_ID` for `x-rain-idempotency`. A client generates one `newWriteKey()` per intent. The server calls `write_once` inside the authorized transaction and responds with `write_response(req, outcome)` (201) or `write_response_status(req, outcome, 200u16)` for non-201 state transitions. For one-time secret creation routes that redact the secret on replay, declare `"x-rain-idempotency-secret": true` (or `secret_response: true` in `add_slice`) so `rain audit` verifies `Idempotency-Replayed: true` and matching status without requiring identical secret bytes. Ember uses this for messages so a retry cannot duplicate search entries, alerts or queued work.
 
 ## Queries, validation and transactional jobs
 

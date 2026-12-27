@@ -81,6 +81,9 @@ test "typed add_slice creates co-located slice file, typed schemas, collection a
         assert create_slice.contains("priv fn allow_createTask(user: Principal")
         assert create_slice.contains("user.id > 0")
         assert create_slice.contains("priv fn handle_createTask(")
+        assert create_slice.contains("save_tasks(.None, DraftTask { ... })")
+        assert create_slice.contains("find_tasks(rec_id)")
+        assert create_slice.contains("write_response(req, outcome)")
 
         let list_slice = std.sys.Fs.read_text("slice_listTasks.blood")?
         assert list_slice.contains("TaskQuery {}")
@@ -118,5 +121,29 @@ test "standard gen/ layout writes slices under slices/ and generated outputs und
         assert contract_src.contains(".Some(.Op_createMilestone) => .Some(handle_createMilestone(user, req)?)")
         let views_src = std.sys.Fs.read_text("gen/rain_views.blood")?
         assert views_src.contains("view_home") && !views_src.contains("slice_action")
+    }
+}
+
+test "add_slice emits write_response_status for non-201 idempotent routes and x-rain-idempotency-secret for secret_response" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
+        std.sys.write_text(FILE,generate([]))?
+        std.sys.write_text("web.json",WEB_SPEC)?
+        std.sys.write_text("rain_web.blood",WEB_RUNTIME_TEXT)?
+        std.sys.write_text("web_app.blood",WEB_POLICY_TEXT)?
+        std.sys.write_text("jobs.blood",WORKERS_TEXT)?
+        std.sys.Fs.make_dir_all("views")?
+        std.sys.write_text("views/home.rain","<h1>Home</h1>")?
+
+        let payload = r#"[{"op":"add_model","name":"Task","fields":["title:string"]},{"op":"add_slice","method":"post","path":"/tasks/{id}/archive","id":"archiveTask","req":["reason:string"],"res_model":"Task","status":200,"idempotent":true,"policy":"authenticated"},{"op":"add_slice","method":"post","path":"/invites","id":"createInvite","req":["email:string"],"res":["token:string"],"idempotent":true,"secret_response":true,"policy":"authenticated"}]"#
+        assert cli(["intent","apply",payload])? == 0
+        let spec = std.sys.Fs.read_text("web.json")?
+        assert spec.contains("\"x-rain-idempotency-secret\":true")
+        let archive_slice = std.sys.Fs.read_text("slice_archiveTask.blood")?
+        assert archive_slice.contains("write_response_status(req, outcome, 200u16)")
+        assert archive_slice.contains("save_tasks(.None, DraftTask { ... })")
+        assert archive_slice.contains("find_tasks(rec_id)")
+        let models = project([Model { name:"Task", fields:["title:string"] }]) ?? []
+        let route = context(["context","route","createInvite"],models,models)?
+        assert route.status == 0 && route.body.contains("x-rain-idempotency-secret")
     }
 }
