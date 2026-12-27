@@ -2,6 +2,29 @@
 
 All notable changes to Rain are documented in this file.
 
+## v0.0.5 — 2026-12-27
+
+An agent-productivity and fault-resilience release driven by a 5-task automated agent evaluation suite and `crip` fault-injection findings (for Blood 0.0.22).
+
+### Added
+- **5-Task Automated Agent Eval Harness (`evals/setup.sh`, `evals/baseline-v0.0.4.md`)**: Reproducible evaluation suite covering multi-tenant comments/permissions, tenant-scoped FTS5 search, single-use SHA-256 invitations, N+1 SQL diagnosis & fix (17 → 2 SQL statements), and non-breaking schema/API evolution (5/5 passing, 55/55 audit checks, 0 findings).
+- **Exact Model Helper Signatures in `rain context model NAME` & `add_slice` Stubs**: Returns typed `helpers` (`list`, `find`, `save`, `delete`, `query`, `page`) with exact generated signatures (`save_<plural>(id: Option<i64>, input: Draft<Model>) -> Option<Model>`, `find_<plural>(id: i64) -> Option<Model>`, `<Model>Query`, `<Model>Page { items, meta: PageInfo }`) and includes them in idempotent slice stubs.
+- **First-Class `query_param(req, name) -> str` Helper**: UTF-8 + URL-decoded query parameter lookup in `rain_web.blood` returning owned `str`.
+- **Status-Aware `write_response_status(req, outcome, status)`**: Supports explicit status codes (e.g. `200` on idempotent `POST` actions) while keeping `write_response` backwards-compatible (`201`).
+- **Ergonomic Test Helpers (`test_get`, `test_post_json`)**: Auto-attach `Cookie`, derived `X-CSRF-Token`, `Content-Type: application/json`, and optional `Idempotency-Key` in `WebTests`.
+- **One-Time Secret Idempotent Replay (`x-rain-idempotency-secret` / `secret_response`)**: Allows `rain audit`'s `duplicate` check to verify redacted secret replays while still enforcing `Idempotency-Replayed: true`, matching status, and receipt/live/job counts.
+
+### Fixed
+- **Fixed `add_slice` `moved_read_param` ownership bug**: Generated slice stubs now use `_user`/`_req`/`_input`/`_actor` instead of moving `read` parameters into tuples, so `rain try '[{"op":"add_slice",...}]'` compiles cleanly on the first shot.
+- **Wired `std.sys.Random` into `web_action`, `slice_action`, and `handle_<op>`**: Slice handlers can call `nonce()` cleanly under deterministic `WebTests`.
+- **Upgraded `replay_fixture` capabilities**: `debug.blood` fixtures now receive `sql.Db`, `Sessions`, `std.sys.Clock`, and `std.sys.Random` for direct multi-user/multi-row seeding.
+- **Actionable `invalid_filter_name` errors**: `rain intent` explains required `eq_`/`contains_`/`gt_`/`gte_`/`lt_`/`lte_` prefixes instead of opaque `invalid_route_intent`.
+- **Resumable `rain web` installs (#1)**: `install_web` now resumes cleanly after partial/interrupted writes while `main.blood` is still the plain entrypoint, accepting matching default files while still refusing to overwrite customized files.
+- **Registration session-failure response (#3)**: `/auth/register` now responds `503` (`session_unavailable`: *"Account created. Sign in with your name and password"*) if `Sessions.issue` fails after committing the account.
+- **Backwards-compatible `rain_generated.blood` header**: Parses `// rain 0.0.1 ` through `// rain 0.0.5 `.
+
+---
+
 ## v0.0.4 — 2026-12-27
 
 A performance, reliability, and agent-experience release introducing selectable lean runtimes, crash-safe transactional intent recovery, horizontal scaling templates, release rehearsal, and sustained load/failover verification (for Blood 0.0.22).
