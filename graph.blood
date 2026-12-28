@@ -197,7 +197,7 @@ priv fn build_graph_with(models: Vec<Model>, history: Vec<Model>, evidence_opt: 
     let jobs_src = read_optional("jobs.blood")?
 
     let ev = match evidence_opt {
-        .Some(e) => e,
+        .Some(e) => e.clone(),
         .None => CompilerEvidence {
             status: if web { "unavailable" } else { "crud_only" },
             error_code: if web { "compiler_evidence_unavailable" } else { "" },

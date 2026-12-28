@@ -170,7 +170,7 @@ priv fn upgrade_runtime(history: Vec<Model>, dry: bool) -> u8 needs { std.sys.Fs
             updated.push(path.clone())
         }
     }
-    if web && staged_rate_manifest()? is .Some(package) {
+    if staged_manifest_deps(web)? is .Some(package) {
         updated.push("package.blood")
         if !dry { std.sys.Fs.write_atomic("package.blood",std.bytes.of_str(package))? }
     }

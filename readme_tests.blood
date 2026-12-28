@@ -1,0 +1,139 @@
+namespace rain
+
+// Executable README tests: keep key documented CLI commands and invariants in README.md
+// continuously verified against the real `cli(...)` dispatcher.
+
+priv fn readme_stub_compiler() -> CompilerInfo {
+    CompilerInfo {
+        available: true,
+        version: "0.0.25",
+        compiler: "readme0025",
+        capabilities: CompilerCaps { show_callees: 1, check_faults: 1, test_affected: 1 },
+    }
+}
+
+test "readme documented help topics and version contract stay in sync" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, FixedCompiler(readme_stub_compiler()) } {
+        assert cli(["help"])? == 0
+        let help_out = std.sys.Stdio.Capture.stdout_text()?
+        for cmd in ["new", "web", "generate", "plan", "views", "context", "graph", "intent", "try", "probe", "audit", "verify", "features", "mcp"] {
+            assert help_out.contains(cmd)
+        }
+
+        for topic in ["features", "web", "views", "intent", "try", "probe", "audit", "context", "graph", "verify", "mcp"] {
+            std.sys.Stdio.Capture.clear_stdout()
+            assert cli(["help", topic.clone()])? == 0
+            let topic_out = std.sys.Stdio.Capture.stdout_text()?
+            assert !topic_out.trim().is_empty()
+        }
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert cli(["version"])? == 0
+        let ver_out = std.sys.Stdio.Capture.stdout_text()?
+        let doc = std.json.Doc.parse(ver_out)?
+        assert doc.root().get("ok") is .Some(v) && v.as_bool() == .Some(true)
+        assert ver_out.contains("\"version\":\"$RAIN_VERSION\"")
+        assert ver_out.contains("\"0.0.25\"")
+    }
+}
+
+test "readme rain new scaffold includes pkg/html, features, and standard layout" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, FixedCompiler(readme_stub_compiler()) } {
+        assert cli(["new", "studio"])? == 0
+        assert std.sys.Fs.exists("studio/package.blood")?
+        assert std.sys.Fs.exists("studio/main.blood")?
+        assert std.sys.Fs.exists("studio/rain.features")?
+        assert std.sys.Fs.exists("studio/gen/rain_generated.blood")?
+        assert std.sys.Fs.exists("studio/AGENTS.md")?
+        let manifest = std.sys.Fs.read_text("studio/package.blood")?
+        assert manifest.contains("Dep { name: \"html\", source: .Blood }")
+        assert manifest.contains("Dep { name: \"ratelimit\", source: .Blood }")
+        assert !manifest.contains("\"sql.pg\"")
+        let main_src = std.sys.Fs.read_text("studio/main.blood")?
+        assert main_src.contains("html.Html.raw_trusted(index_page())")
+        let guide = std.sys.Fs.read_text("studio/AGENTS.md")?
+        assert guide.contains("Blood 0.0.25")
+        assert std.sys.Fs.read_text("studio/rain.features")? == "[]"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert cli(["new", "pgapp", "--postgres", "--images"])? == 0
+        let pg_manifest = std.sys.Fs.read_text("pgapp/package.blood")?
+        assert pg_manifest.contains("\"sql.pg\"")
+        assert pg_manifest.contains("\"image\"")
+        assert pg_manifest.contains("\"html\"")
+    }
+}
+
+test "readme API, web, views, intent plan, context, and graph workflow stays executable" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, FixedCompiler(readme_stub_compiler()) } {
+        // Initialize a standard gen/ app at the MemFs root matching `rain new studio`.
+        let f = Features {}
+        std.sys.Fs.make_dir_all("gen")?
+        std.sys.Fs.make_dir_all("slices")?
+        std.sys.Fs.make_dir_all("tests")?
+        std.sys.write_text("package.blood", feature_manifest("studio", f))?
+        std.sys.write_text("main.blood", entry_source(false, f))?
+        std.sys.write_text("rain.features", "[]")?
+        std.sys.write_text("gen/$FILE", generate([]))?
+        std.sys.write_text("gen/rain_jobs.blood", jobs_source(false, f))?
+
+        // README "Start with an API" sequence
+        assert cli(["generate", "model", "User", "name:string"])? == 0
+        assert cli(["generate", "model", "Project", "name:string", "creator_id:User"])? == 0
+        assert cli(["generate", "model", "Assignment", "project_id:Project", "user_id:User"])? == 0
+        assert cli(["generate", "unique", "Assignment", "project_id", "user_id"])? == 0
+        assert cli(["generate", "model", "Task", "project_id:Project", "creator_id:User", "body:string"])? == 0
+        assert cli(["generate", "add", "Task", "sent_at:integer", "--dry-run"])? == 0
+        assert cli(["generate", "add", "Task", "sent_at:integer"])? == 0
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert cli(["plan"])? == 0
+        let plan_out = std.sys.Stdio.Capture.stdout_text()?
+        assert plan_out.contains("CREATE TABLE [tasks]")
+        assert plan_out.contains("ALTER TABLE [tasks] ADD COLUMN [sent_at]")
+
+        // README "Accounts, authorization and WebSockets" + "Views"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert cli(["web"])? == 0
+        assert std.sys.Fs.exists("web.json")?
+        assert std.sys.Fs.exists("gen/rain_web.blood")?
+        assert std.sys.Fs.exists("gen/rain_views.blood")?
+        let views_src = std.sys.Fs.read_text("gen/rain_views.blood")?
+        assert views_src.contains("pub struct Markup { priv safe: html.Html }")
+        assert views_src.contains("html.Buffer.with_capacity")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert cli(["views", "--check"])? == 0
+
+        // README "Agent workflow" commands
+        std.sys.Stdio.Capture.clear_stdout()
+        assert cli(["context"])? == 0
+        let ctx_out = std.sys.Stdio.Capture.stdout_text()?
+        assert ctx_out.contains("\"mode\":\"web\"")
+        assert ctx_out.contains("\"model_count\":4")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert cli(["context", "find", "task"])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Task")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert cli(["context", "model", "Task"])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("sent_at")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert cli(["context", "views"])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("layout")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert cli(["intent", "plan", r#"[{"op":"add_model","name":"Milestone","fields":["title:string"]},{"op":"add_slice","method":"get","path":"/milestones","id":"listMilestones","res_model":"Milestone","collection":true,"policy":"authenticated"}]"#])? == 0
+        let intent_out = std.sys.Stdio.Capture.stdout_text()?
+        assert intent_out.contains("\"ok\":true")
+        assert intent_out.contains("Milestone")
+        assert intent_out.contains("listMilestones")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert cli(["features"])? == 0
+        let feat_out = std.sys.Stdio.Capture.stdout_text()?
+        assert feat_out.contains("\"postgres\":false")
+    }
+}
