@@ -252,6 +252,7 @@ test "new apps accept hyphenated directory names and reject reserved model names
         assert parse_generated_history("// rain 0.0.2 []\nnamespace app\n").is_some()
         assert parse_generated_history("// rain 0.0.3 []\nnamespace app\n").is_some()
         assert parse_generated_history("// rain 0.0.4 []\nnamespace app\n").is_some()
+        assert parse_generated_history("// rain 0.0.6 []\nnamespace app\n").is_some()
         assert parse_generated_history("// rain 0.0.5 []\nnamespace app\n").is_some()
         assert parse_generated_history("// rain 9.9.9 []\nnamespace app\n").is_none()
     }

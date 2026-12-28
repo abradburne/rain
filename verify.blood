@@ -84,12 +84,16 @@ priv fn verify_app(args: Vec<str>, history: Vec<Model>, models: Vec<Model>, cand
     let dry = false
     let auto_fix = false
     let detail = false
+    let frozen = !candidate.is_empty()
+    let read_only_store = false
     let paths: Vec<str> = []
     for i in 1..args.len() {
         if args[i] == "--plan" && paths.is_empty() && !dry { dry = true; continue }
         if args[i] == "--fix" && paths.is_empty() && !auto_fix { auto_fix = true; continue }
         if args[i] == "--detail" && paths.is_empty() && !detail { detail = true; continue }
-        if args[i].starts_with("-") || args[i].is_empty() { return reject("Usage: rain verify [--plan] [--fix] [--detail] [relative file paths]","verify_usage","rain help verify")? }
+        if args[i] == "--frozen" && paths.is_empty() && !frozen { frozen = true; continue }
+        if args[i] == "--read-only-store" && paths.is_empty() && !read_only_store { read_only_store = true; continue }
+        if args[i].starts_with("-") || args[i].is_empty() { return reject("Usage: rain verify [--plan] [--fix] [--detail] [--frozen] [--read-only-store] [relative file paths]","verify_usage","rain help verify")? }
         paths.push(args[i].clone())
     }
     if dry && auto_fix { return reject("Cannot combine --plan and --fix","verify_usage","rain help verify")? }
@@ -146,14 +150,17 @@ priv fn verify_app(args: Vec<str>, history: Vec<Model>, models: Vec<Model>, cand
             let asset_report = verify_assets(false)?
             if asset_report.status != 0 { return write_agent(asset_report)? }
         } else if check == "lint_app_and_models" {
-            let lint: Vec<str> = ["lint"]
+            let lint: Vec<str> = []
+            if frozen { lint.push("--frozen") }
+            if read_only_store { lint.push("--read-only-store") }
+            lint.push("lint")
             for input in sources {
                 let file = input.file
                 if file.ends_with(".blood") && file != "package.blood" && (!is_framework_file(file) || file == gen_path(FILE)?) { lint.push("./$file") }
             }
             if run_blood(lint,true)? != 0 { return reject("Blood lint failed","lint_failed","blood lint")? }
         } else if check == "build" {
-            if build_app(candidate)? != 0 { return reject("Release build failed","build_failed","rain build")? }
+            if build_app(candidate, "", frozen)? != 0 { return reject("Release build failed","build_failed","rain build")? }
             binary = digest(candidate)?
         } else if check == "audit" {
             let audit = if releasing { capture_app([candidate.clone(),"audit"]) } else { capture_dev_app(["audit"])? }
@@ -178,10 +185,15 @@ priv fn verify_app(args: Vec<str>, history: Vec<Model>, models: Vec<Model>, cand
         } else if check == "test" || check == "check" {
             if !std.sys.Fs.exists("package.lock")? { return reject("Missing package.lock. Run blood pkg lock","missing_lock","blood pkg lock")? }
             if check == "check" {
-                let report = verify_types(detail)
+                let report = verify_types(detail, "", frozen, read_only_store)
                 if report.status != 0 { return write_agent(report)? }
             } else {
-                let report = brief_tests(["blood","--json","test"],detail)
+                let test_cmd: Vec<str> = ["blood"]
+                if frozen { test_cmd.push("--frozen") }
+                if read_only_store { test_cmd.push("--read-only-store") }
+                test_cmd.push("--json")
+                test_cmd.push("test")
+                let report = brief_tests(test_cmd,detail)
                 tests = report.body.clone()
                 if report.status != 0 {
                     let _ = emit("{\"schema_version\":1,\"ok\":false,\"code\":\"test_failed\",\"failed\":\"test\",\"next\":\"rain test --json\",\"report\":${report.body}}")?
@@ -250,7 +262,7 @@ priv struct StructuredFault {
 
 // Structured compiler check using capabilities.check_faults == 1.
 // Default output allowlists structural fields and type names; --detail adds bounded fix hints, args and notes.
-priv fn verify_types(include_detail: bool = false, slot: str = "") -> AgentReport needs { std.sys.Process, CompilerEnv } {
+priv fn verify_types(include_detail: bool = false, slot: str = "", frozen: bool = false, read_only_store: bool = false) -> AgentReport needs { std.sys.Process, CompilerEnv } {
     let info = compiler_info()
     if !info.available {
         return agent_error(info.error_code,info.error_message,"blood --json --version")
@@ -259,6 +271,8 @@ priv fn verify_types(include_detail: bool = false, slot: str = "") -> AgentRepor
         return agent_error("compiler_capability_missing","Blood compiler does not advertise capabilities.check_faults == 1. Upgrade Blood to a compatible build.","blood check")
     }
     let argv: Vec<str> = ["blood"]
+    if frozen { argv.push("--frozen") }
+    if read_only_store { argv.push("--read-only-store") }
     if !slot.is_empty() { argv.push("--slot"); argv.push(slot.clone()) }
     argv.push("--json")
     argv.push("check")

@@ -107,12 +107,14 @@ priv fn render(models: Vec<Model>) -> Output {
     out
 }
 
-priv const RAIN_VERSION: str = "0.0.5"
+priv const RAIN_VERSION: str = "0.0.6"
 
 priv fn parse_generated_history(src: str) -> Option<Vec<Model>> {
     let header = std.text.split_once(src, "\n") ?? return .None
     let line = header.before.clone()
-    let payload = if line.starts_with("// rain 0.0.5 ") {
+    let payload = if line.starts_with("// rain 0.0.6 ") {
+        line[14..].clone()
+    } else if line.starts_with("// rain 0.0.5 ") {
         line[14..].clone()
     } else if line.starts_with("// rain 0.0.4 ") {
         line[14..].clone()

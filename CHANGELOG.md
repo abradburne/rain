@@ -2,6 +2,39 @@
 
 All notable changes to Rain are documented in this file.
 
+## v0.0.6 — 2026-12-28
+
+A Blood `0.0.25` ecosystem, verification, and diagnostics release adopting first-party `pkg/html`, `pkg/verify` finite-state model checking, native fuzzing, stock `blood show --callers` affected-test selection, dead-code/lint automation, and SQLite query-plan index hints.
+
+### Added
+- **Blood `0.0.25` First-Party `pkg/html` Integration**:
+  - `Markup` now seals Blood's first-party `html.Html` and templates compile to `html.Buffer`.
+  - Added typed `{@link:Url}` view bindings (`html.Url`, rejected on invalid/unsafe schemes at parse time, including in props structs and `{#each}` loops).
+  - Added `json_script<T: std.Json>(id, value)` backed by `html.Buffer.js_value` for safe `<script id="..." type="application/json">` hydration islands.
+  - Exposed `view_classes([(cls, on)])` (`html.classes`), `view_attrs()` (`html.Attrs`), `view_url(raw)`, and `view_local_url(raw)` in `gen/rain_views.blood`.
+- **Finite-State Model Checking (`pkg/verify`) & Native Fuzz Tests (`verify_tests.blood`)**:
+  - Added `verify` under `test_deps` (pure Blood, `caps: []`, zero runtime footprint) with exhaustive finite-state model checks + fail-first mutation gates for `write_once` idempotency, session rotation/revocation/CSRF binding, and durable job lease/reclaim/dead-letter transitions.
+  - Added native `(seed: u64, mut t: std.Tape)` fuzz tests for the view compiler and SQL identifier validator (`blood test --fuzz 50 -k fuzz:`).
+- **Executable README Tests (`readme_tests.blood`)**:
+  - Verifies quickstart invariants directly inside `blood test`.
+- **Stock Blood `0.0.25` Affected Tests (`blood show --callers`)**:
+  - When a compiler does not advertise `test_affected: 1`, `rain test --affected` runs bounded BFS (depth 4, max 64 symbols) over `blood --json show --callers` and reports `selection_source: "show_callers"`, falling back cleanly to the full suite when unmapped.
+- **Dead-Code & Auto-Fix Linting (`rain fix --preview` / `rain fix --lint`)**:
+  - `rain fix --preview` surfaces dead user definitions via `blood --json lint --dead`.
+  - `rain fix --lint` runs `blood lint --fix` on user `.blood` files.
+- **N+1 & Missing-Index Diagnostics in `rain probe` & `rain audit`**:
+  - Flags suspected N+1 `GET` routes (`sql_statements > 10`) and runs SQLite `EXPLAIN QUERY PLAN` on unindexed foreign-key / `*_id` columns, returning concrete `index_hints` with ready-to-run `rain intent apply` commands.
+- **Strict Verification, Fuzzing & Store Isolation**:
+  - Added `--frozen` and `--read-only-store` to `rain verify` (`rain release` enables `--frozen` automatically).
+  - Added validated `--fuzz N|Ns`, `--asan`/`--tsan`/`--ubsan`, `--frozen`, and `--read-only-store` pass-throughs to `rain test`.
+  - Adopted Blood `0.0.25` `--slot` store isolation (`--slot rain-dev`, `--slot rain-try`, and concurrent `--slot crud` / `--slot web` in `scripts/test-apps.sh`).
+  - Documented `test_deps` + `test_caps` + `std.test.skip` for zero-production-capability test libraries (`pkg/verify`, `blood-html`, `blood-testcontainers`).
+
+### Fixed
+- **Backwards-compatible `rain_generated.blood` header**: Parses `// rain 0.0.1 ` through `// rain 0.0.6 `.
+
+---
+
 ## v0.0.5 — 2026-12-27
 
 An agent-productivity and fault-resilience release driven by a 5-task automated agent evaluation suite and `crip` fault-injection findings (for Blood 0.0.22).

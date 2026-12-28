@@ -31,6 +31,26 @@ pub fn view_text(value: str) -> Markup {
     Markup { safe: buf.finish() }
 }
 
+/// Conditional class-list builder backed by `pkg/html`'s `html.classes` (splits whitespace & deduplicates).
+pub fn view_classes(items: [(str, bool)]) -> str {
+    html.classes(items)
+}
+
+/// Safe attribute bag backed by `pkg/html`'s `html.Attrs` (blocks `on*`/`style`/unsafe URLs).
+pub fn view_attrs() -> html.Attrs {
+    html.Attrs.new()
+}
+
+/// Parse an allowlisted URL (`http:`, `https:`, `mailto:`, `tel:`, or relative) for `{@link:Url}` bindings.
+pub fn view_url(raw: str) -> html.Url {
+    html.Url.parse(raw) ?? html.Url.invalid()
+}
+
+/// Parse a same-origin path starting with a single `/` for `{@link:Url}` bindings.
+pub fn view_local_url(raw: str) -> html.Url {
+    html.Url.parse_local(raw) ?? html.Url.invalid()
+}
+
 
 /// Query-only links preserve the current path and filters without JavaScript.
 pub fn pagination(meta: PageInfo, label: str = "Pagination") -> Markup {
@@ -1354,6 +1374,10 @@ test "views escape repeated text and reject unsafe contexts" {
 test "typed slots preserve compiled markup and reject unsafe contexts" {
     assert VIEW_HEADER.contains("pub struct Markup { priv safe: html.Html }")
     assert VIEW_HEADER.contains("pub fn view_text(value: str) -> Markup")
+    assert VIEW_HEADER.contains("pub fn view_classes(items: [(str, bool)]) -> str")
+    assert VIEW_HEADER.contains("pub fn view_attrs() -> html.Attrs")
+    assert VIEW_HEADER.contains("pub fn view_url(raw: str) -> html.Url")
+    assert VIEW_HEADER.contains("pub fn view_local_url(raw: str) -> html.Url")
     let code = compile_view("frame","<main>{+body}</main>{@title}") ?? ""
     assert code.contains("v_body: Markup")
     assert code.contains("with_capacity(13u64 + v_body.as_str().len() + v_title.len())")

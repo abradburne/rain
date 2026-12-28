@@ -15,6 +15,14 @@ test "test filters stay one Blood argument and never turn into flags" {
     assert test_argv(["test","--json","--detail"]).is_none()
     assert test_argv(["test","--brief","--json"]).is_none()
     assert test_argv(["test","-k","a","-k","b"]).is_none()
+    // Blood 0.0.25 fuzz, sanitizer, frozen, and read-only-store pass-throughs.
+    assert test_argv(["test","--brief","--fuzz","50","-k","fuzz:"]) == .Some(["blood","--json","test","--fuzz","50","-k","fuzz:"])
+    assert test_argv(["test","--brief","--fuzz","10s"]) == .Some(["blood","--json","test","--fuzz","10s"])
+    assert test_argv(["test","--json","--frozen","--read-only-store"]) == .Some(["blood","--frozen","--read-only-store","--json","test"])
+    assert test_argv(["test","--brief","--asan"]) == .Some(["blood","--json","test","--asan"])
+    assert test_argv(["test","--brief","--fuzz","bad"]).is_none()
+    assert test_argv(["test","--brief","--fuzz","s"]).is_none()
+    assert test_argv(["test","--brief","--asan","--tsan"]).is_none()
 }
 
 test "detail flag surfaces bounded failure details while default brief stays redacted" {

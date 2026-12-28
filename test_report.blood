@@ -12,9 +12,21 @@ priv fn has_arg(args: Vec<str>, flag: str) -> bool {
     false
 }
 
+priv fn valid_fuzz_budget(value: str) -> bool {
+    if value.is_empty() || value.len() > 16 { return false }
+    let end = if value.ends_with("s") { value.len() - 1 } else { value.len() }
+    if end == 0 { return false }
+    for i in 0..end { if !std.text.is_ascii_digit(value.byte(i)) { return false } }
+    true
+}
+
 priv fn test_argv(args: Vec<str>) -> Option<Vec<str>> {
     let mode = ""
     let detail = false
+    let frozen = false
+    let read_only_store = false
+    let sanitizer = ""
+    let fuzz = ""
     let filter = ""
     let i = 1u64
     while i < args.len() {
@@ -26,6 +38,22 @@ priv fn test_argv(args: Vec<str>) -> Option<Vec<str>> {
             if detail { return .None }
             detail = true
             i += 1
+        } else if args[i] == "--frozen" {
+            if frozen { return .None }
+            frozen = true
+            i += 1
+        } else if args[i] == "--read-only-store" {
+            if read_only_store { return .None }
+            read_only_store = true
+            i += 1
+        } else if args[i] == "--asan" || args[i] == "--tsan" || args[i] == "--ubsan" {
+            if !sanitizer.is_empty() { return .None }
+            sanitizer = args[i].clone()
+            i += 1
+        } else if args[i] == "--fuzz" {
+            if !fuzz.is_empty() || i + 1 >= args.len() || !valid_fuzz_budget(args[i+1]) { return .None }
+            fuzz = args[i+1].clone()
+            i += 2
         } else if args[i] == "-k" {
             if !filter.is_empty() || i + 1 >= args.len() || !test_filter(args[i+1]) { return .None }
             filter = args[i+1].clone()
@@ -34,8 +62,12 @@ priv fn test_argv(args: Vec<str>) -> Option<Vec<str>> {
     }
     if detail && mode != "--brief" { return .None }
     let words: Vec<str> = ["blood"]
+    if frozen { words.push("--frozen") }
+    if read_only_store { words.push("--read-only-store") }
     if !mode.is_empty() { words.push("--json") }
     words.push("test")
+    if !sanitizer.is_empty() { words.push(move sanitizer) }
+    if !fuzz.is_empty() { words.push("--fuzz"); words.push(move fuzz) }
     if !filter.is_empty() { words.push("-k"); words.push(move filter) }
     .Some(move words)
 }

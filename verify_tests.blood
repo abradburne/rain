@@ -1,0 +1,378 @@
+namespace rain
+
+// Finite-state model checks (via Blood 0.0.25's first-party `pkg/verify`)
+// and fuzzable property tests for Rain's core safety invariants.
+
+// ---------------------------------------------------------------------------
+// 1. Write-once idempotency state machine
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct WriteOnceState {
+    phase: u8,              // 0=Empty, 1=Pending, 2=Committed
+    digest: u8,             // 0=none, 1..=2 request digest
+    commits: u8,
+    conflict_accepted: bool,
+    replay_mismatch: bool,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum WriteOnceAct {
+    Begin { digest: u8 },
+    Commit { digest: u8 },
+    Rollback,
+    Replay { digest: u8 },
+}
+
+@derive(Copy)
+priv struct WriteOnceModel { bug: bool }
+
+impl verify.Named<WriteOnceAct> for WriteOnceModel {
+    fn action_name(_m: Self, a: WriteOnceAct) -> str {
+        match (a) {
+            WriteOnceAct.Begin { digest } => "begin:$digest",
+            WriteOnceAct.Commit { digest } => "commit:$digest",
+            WriteOnceAct.Rollback => "rollback",
+            WriteOnceAct.Replay { digest } => "replay:$digest",
+        }
+    }
+}
+
+impl verify.Model<WriteOnceState, WriteOnceAct> for WriteOnceModel {
+    fn init(_m: Self, mut out: Vec<WriteOnceState>) {
+        out.push(WriteOnceState {
+            phase: 0u8,
+            digest: 0u8,
+            commits: 0u8,
+            conflict_accepted: false,
+            replay_mismatch: false,
+        })
+    }
+
+    fn actions(_m: Self, s: WriteOnceState, mut out: Vec<WriteOnceAct>) {
+        if s.phase == 0u8 {
+            out.push(WriteOnceAct.Begin { digest: 1u8 })
+            out.push(WriteOnceAct.Begin { digest: 2u8 })
+        } else if s.phase == 1u8 {
+            out.push(WriteOnceAct.Commit { digest: 1u8 })
+            out.push(WriteOnceAct.Commit { digest: 2u8 })
+            out.push(WriteOnceAct.Rollback)
+            out.push(WriteOnceAct.Begin { digest: 1u8 })
+            out.push(WriteOnceAct.Begin { digest: 2u8 })
+        } else {
+            out.push(WriteOnceAct.Replay { digest: 1u8 })
+            out.push(WriteOnceAct.Replay { digest: 2u8 })
+            out.push(WriteOnceAct.Begin { digest: 1u8 })
+            out.push(WriteOnceAct.Begin { digest: 2u8 })
+        }
+    }
+
+    fn step(m: Self, s: WriteOnceState, a: WriteOnceAct) -> Option<WriteOnceState> {
+        match (a) {
+            WriteOnceAct.Begin { digest } => {
+                if s.phase == 0u8 {
+                    .Some(WriteOnceState { phase: 1u8, digest, commits: s.commits, conflict_accepted: false, replay_mismatch: false })
+                } else {
+                    // Concurrent or duplicate begin is refused (409 Conflict) — state unchanged.
+                    .Some(s)
+                }
+            },
+            WriteOnceAct.Commit { digest } => {
+                if s.phase != 1u8 { return .None }
+                if digest == s.digest {
+                    .Some(WriteOnceState { phase: 2u8, digest: s.digest, commits: s.commits + 1u8, conflict_accepted: false, replay_mismatch: false })
+                } else if m.bug {
+                    // Planted bug: committing with a mismatched digest succeeds.
+                    .Some(WriteOnceState { phase: 2u8, digest, commits: s.commits + 1u8, conflict_accepted: true, replay_mismatch: false })
+                } else {
+                    .Some(s)
+                }
+            },
+            WriteOnceAct.Rollback => {
+                if s.phase != 1u8 { return .None }
+                .Some(WriteOnceState { phase: 0u8, digest: 0u8, commits: s.commits, conflict_accepted: false, replay_mismatch: false })
+            },
+            WriteOnceAct.Replay { digest } => {
+                if s.phase != 2u8 { return .None }
+                if digest == s.digest {
+                    .Some(s)
+                } else if m.bug {
+                    .Some(WriteOnceState { phase: 2u8, digest, commits: s.commits, conflict_accepted: false, replay_mismatch: true })
+                } else {
+                    // Mismatched digest replay returns 409 without mutating stored response.
+                    .Some(s)
+                }
+            },
+        }
+    }
+
+    fn check(_m: Self, s: WriteOnceState, mut broken: Vec<verify.FailureId>) {
+        if s.commits > 1u8 {
+            broken.push(verify.FailureId.invariant("write_once", verify.FailureKind.Custom("double-commit")))
+        }
+        if s.conflict_accepted {
+            broken.push(verify.FailureId.invariant("write_once", verify.FailureKind.Custom("mismatched-commit")))
+        }
+        if s.replay_mismatch {
+            broken.push(verify.FailureId.invariant("write_once", verify.FailureKind.Custom("replay-mismatch")))
+        }
+    }
+}
+
+test "verify model: write_once idempotency state machine" {
+    let sp = verify.spec<WriteOnceModel, WriteOnceState, WriteOnceAct>(WriteOnceModel { bug: false })
+    let _ = sp.explore(.{ name: "write_once", deadlock: false })
+
+    let mutant = verify.spec<WriteOnceModel, WriteOnceState, WriteOnceAct>(WriteOnceModel { bug: true })
+        .try_explore(.{ name: "write_once_bug", deadlock: false }).verdict
+    verify.assert_all_break([
+        verify.breaks("mismatched_commit", mutant, op: .Some("write_once"), kind: .None),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// 2. Session lifecycle, rotation, copied-cookie revocation & CSRF binding
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct SessionState {
+    active: bool,
+    gen: u8,                    // 0..=3
+    stale_cookie_accepted: bool,
+    csrf_bypass: bool,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum SessionAct {
+    SignIn,
+    Rotate,
+    Revoke,
+    Submit { cookie_gen: u8, csrf_gen: u8 },
+}
+
+@derive(Copy)
+priv struct SessionModel { bug: bool }
+
+impl verify.Named<SessionAct> for SessionModel {
+    fn action_name(_m: Self, a: SessionAct) -> str {
+        match (a) {
+            SessionAct.SignIn => "sign_in",
+            SessionAct.Rotate => "rotate",
+            SessionAct.Revoke => "revoke",
+            SessionAct.Submit { cookie_gen, csrf_gen } => "submit:$cookie_gen:$csrf_gen",
+        }
+    }
+}
+
+impl verify.Model<SessionState, SessionAct> for SessionModel {
+    fn init(_m: Self, mut out: Vec<SessionState>) {
+        out.push(SessionState { active: false, gen: 0u8, stale_cookie_accepted: false, csrf_bypass: false })
+    }
+
+    fn actions(_m: Self, s: SessionState, mut out: Vec<SessionAct>) {
+        if !s.active && s.gen < 3u8 { out.push(SessionAct.SignIn) }
+        if s.active && s.gen < 3u8 { out.push(SessionAct.Rotate) }
+        if s.active { out.push(SessionAct.Revoke) }
+        for cg: u8 in 0u8..4u8 {
+            for tg: u8 in 0u8..4u8 {
+                if cg <= s.gen && tg <= s.gen {
+                    out.push(SessionAct.Submit { cookie_gen: cg, csrf_gen: tg })
+                }
+            }
+        }
+    }
+
+    fn step(m: Self, s: SessionState, a: SessionAct) -> Option<SessionState> {
+        match (a) {
+            SessionAct.SignIn => {
+                if s.active || s.gen >= 3u8 { return .None }
+                .Some(SessionState { active: true, gen: s.gen + 1u8, stale_cookie_accepted: false, csrf_bypass: false })
+            },
+            SessionAct.Rotate => {
+                if !s.active || s.gen >= 3u8 { return .None }
+                .Some(SessionState { active: true, gen: s.gen + 1u8, stale_cookie_accepted: false, csrf_bypass: false })
+            },
+            SessionAct.Revoke => {
+                if !s.active { return .None }
+                .Some(SessionState { active: false, gen: s.gen, stale_cookie_accepted: false, csrf_bypass: false })
+            },
+            SessionAct.Submit { cookie_gen, csrf_gen } => {
+                let valid_cookie = s.active && cookie_gen == s.gen
+                let valid_csrf = s.active && csrf_gen == s.gen
+                if valid_cookie && valid_csrf {
+                    .Some(s)
+                } else if m.bug && s.active && cookie_gen > 0u8 && cookie_gen < s.gen && valid_csrf {
+                    // Planted bug: copied pre-rotation cookie is accepted.
+                    .Some(SessionState { active: s.active, gen: s.gen, stale_cookie_accepted: true, csrf_bypass: false })
+                } else {
+                    // Rejected with 401/403 — no state change.
+                    .Some(s)
+                }
+            },
+        }
+    }
+
+    fn check(_m: Self, s: SessionState, mut broken: Vec<verify.FailureId>) {
+        if s.stale_cookie_accepted {
+            broken.push(verify.FailureId.invariant("session", verify.FailureKind.Custom("stale-cookie-accepted")))
+        }
+        if s.csrf_bypass {
+            broken.push(verify.FailureId.invariant("session", verify.FailureKind.Custom("csrf-bypass")))
+        }
+    }
+}
+
+test "verify model: session rotation, revocation and CSRF binding" {
+    let sp = verify.spec<SessionModel, SessionState, SessionAct>(SessionModel { bug: false })
+    let _ = sp.explore(.{ name: "session_lifecycle", deadlock: false })
+
+    let mutant = verify.spec<SessionModel, SessionState, SessionAct>(SessionModel { bug: true })
+        .try_explore(.{ name: "session_bug", deadlock: false }).verdict
+    verify.assert_all_break([
+        verify.breaks("copied_cookie_after_rotate", mutant, op: .Some("session"), kind: .None),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// 3. Durable job claim, lease expiry, retry & dead-letter state machine
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct JobState {
+    phase: u8,          // 0=Queued, 1=Claimed, 2=Done, 3=Dead
+    owner: u8,          // 0=none, 1=worker1, 2=worker2
+    epoch: u8,          // monotonic lease epoch 0..=3
+    attempts: u8,       // 0..=3
+    stale_write: bool,
+    resurrected: bool,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum JobAct {
+    Claim { worker: u8 },
+    ExpireLease,
+    Complete { worker: u8, epoch: u8 },
+    Fail { worker: u8, epoch: u8 },
+}
+
+@derive(Copy)
+priv struct JobModel { bug: bool }
+
+impl verify.Named<JobAct> for JobModel {
+    fn action_name(_m: Self, a: JobAct) -> str {
+        match (a) {
+            JobAct.Claim { worker } => "claim:$worker",
+            JobAct.ExpireLease => "expire_lease",
+            JobAct.Complete { worker, epoch } => "complete:$worker:$epoch",
+            JobAct.Fail { worker, epoch } => "fail:$worker:$epoch",
+        }
+    }
+}
+
+impl verify.Model<JobState, JobAct> for JobModel {
+    fn init(_m: Self, mut out: Vec<JobState>) {
+        out.push(JobState { phase: 0u8, owner: 0u8, epoch: 0u8, attempts: 0u8, stale_write: false, resurrected: false })
+    }
+
+    fn actions(_m: Self, s: JobState, mut out: Vec<JobAct>) {
+        if s.phase == 0u8 && s.attempts < 3u8 && s.epoch < 3u8 {
+            out.push(JobAct.Claim { worker: 1u8 })
+            out.push(JobAct.Claim { worker: 2u8 })
+        }
+        if s.phase == 1u8 {
+            out.push(JobAct.ExpireLease)
+        }
+        if s.epoch > 0u8 {
+            for w: u8 in 1u8..3u8 {
+                for e: u8 in 1u8..4u8 {
+                    if e <= s.epoch {
+                        out.push(JobAct.Complete { worker: w, epoch: e })
+                        out.push(JobAct.Fail { worker: w, epoch: e })
+                    }
+                }
+            }
+        }
+    }
+
+    fn step(m: Self, s: JobState, a: JobAct) -> Option<JobState> {
+        match (a) {
+            JobAct.Claim { worker } => {
+                if s.phase != 0u8 || s.attempts >= 3u8 || s.epoch >= 3u8 { return .None }
+                .Some(JobState { phase: 1u8, owner: worker, epoch: s.epoch + 1u8, attempts: s.attempts + 1u8, stale_write: false, resurrected: false })
+            },
+            JobAct.ExpireLease => {
+                if s.phase != 1u8 { return .None }
+                let next_phase = if s.attempts >= 3u8 { 3u8 } else { 0u8 }
+                .Some(JobState { phase: next_phase, owner: 0u8, epoch: s.epoch, attempts: s.attempts, stale_write: false, resurrected: false })
+            },
+            JobAct.Complete { worker, epoch } => {
+                if s.phase == 1u8 && s.owner == worker && s.epoch == epoch {
+                    .Some(JobState { phase: 2u8, owner: 0u8, epoch: s.epoch, attempts: s.attempts, stale_write: false, resurrected: false })
+                } else if m.bug && s.phase == 1u8 && epoch < s.epoch {
+                    // Planted bug: stale worker from an expired lease completes the job.
+                    .Some(JobState { phase: 2u8, owner: 0u8, epoch: s.epoch, attempts: s.attempts, stale_write: true, resurrected: false })
+                } else {
+                    .Some(s)
+                }
+            },
+            JobAct.Fail { worker, epoch } => {
+                if s.phase == 1u8 && s.owner == worker && s.epoch == epoch {
+                    let next_phase = if s.attempts >= 3u8 { 3u8 } else { 0u8 }
+                    .Some(JobState { phase: next_phase, owner: 0u8, epoch: s.epoch, attempts: s.attempts, stale_write: false, resurrected: false })
+                } else {
+                    .Some(s)
+                }
+            },
+        }
+    }
+
+    fn check(_m: Self, s: JobState, mut broken: Vec<verify.FailureId>) {
+        if s.stale_write {
+            broken.push(verify.FailureId.invariant("jobs", verify.FailureKind.Custom("stale-lease-complete")))
+        }
+        if s.resurrected {
+            broken.push(verify.FailureId.invariant("jobs", verify.FailureKind.Custom("resurrected-terminal-job")))
+        }
+        if s.attempts > 3u8 {
+            broken.push(verify.FailureId.invariant("jobs", verify.FailureKind.Custom("exceeded-max-attempts")))
+        }
+    }
+}
+
+test "verify model: durable job lease, reclaim and dead-letter" {
+    let sp = verify.spec<JobModel, JobState, JobAct>(JobModel { bug: false })
+    let _ = sp.explore(.{ name: "job_leases", deadlock: false })
+
+    let mutant = verify.spec<JobModel, JobState, JobAct>(JobModel { bug: true })
+        .try_explore(.{ name: "job_leases_bug", deadlock: false }).verdict
+    verify.assert_all_break([
+        verify.breaks("stale_worker_completion", mutant, op: .Some("jobs"), kind: .None),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// 4. Native fuzz tests (run in `blood test` and `blood test --fuzz N`)
+// ---------------------------------------------------------------------------
+
+test "fuzz: view compiler never panics and blocks dangerous attrs" (_seed: u64, mut t: std.Tape) {
+    let body = t.ascii(48)
+    let _ = compile_view("fuzz_view", "<p>$body</p>")
+
+    let bad_attrs = ["onclick", "onmouseover", "style", "srcdoc", "srcset", "ONLOAD"]
+    let bad = bad_attrs[t.pick(bad_attrs.len())]
+    let injected = "<a $bad=\"{@val}\">x</a>"
+    assert compile_view("fuzz_bad", injected).is_none()
+}
+
+test "fuzz: valid_name admits only safe SQL identifiers" (_seed: u64, mut t: std.Tape) {
+    let s = t.ascii(56)
+    if !valid_name(s) { return }
+    assert !s.is_empty() && s.len() <= 48u64
+    let b0 = s.byte(0)
+    assert (b0 >= 65u8 && b0 <= 90u8) || (b0 >= 97u8 && b0 <= 122u8)
+    for i in 1u64..s.len() {
+        let b = s.byte(i)
+        let ok_char = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+        assert ok_char
+    }
+}
