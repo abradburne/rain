@@ -250,7 +250,7 @@ priv struct StructuredFault {
 
 // Structured compiler check using capabilities.check_faults == 1.
 // Default output allowlists structural fields and type names; --detail adds bounded fix hints, args and notes.
-priv fn verify_types(include_detail: bool = false) -> AgentReport needs { std.sys.Process, CompilerEnv } {
+priv fn verify_types(include_detail: bool = false, slot: str = "") -> AgentReport needs { std.sys.Process, CompilerEnv } {
     let info = compiler_info()
     if !info.available {
         return agent_error(info.error_code,info.error_message,"blood --json --version")
@@ -258,7 +258,11 @@ priv fn verify_types(include_detail: bool = false) -> AgentReport needs { std.sy
     if !has_check_faults(info) {
         return agent_error("compiler_capability_missing","Blood compiler does not advertise capabilities.check_faults == 1. Upgrade Blood to a compatible build.","blood check")
     }
-    let command = std.sys.argv_command(["blood","--json","check"])
+    let argv: Vec<str> = ["blood"]
+    if !slot.is_empty() { argv.push("--slot"); argv.push(slot.clone()) }
+    argv.push("--json")
+    argv.push("check")
+    let command = std.sys.argv_command(argv)
     command.stdout = .Capture
     command.stderr = .Capture
     let result = std.sys.Process.run_status(command) ?? return agent_error("check_runner_failed","Could not run Blood type checking.","blood check")

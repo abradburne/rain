@@ -243,14 +243,19 @@ priv fn try_intent_report(ops_json: str, run_test: bool, models: Vec<Model>, his
     let did_check = false
     let did_test = false
     if std.sys.Fs.exists("package.lock")? {
-        let chk = verify_types(include_detail)
+        let slot = if supports_slot(compiler_info()) { "rain-try" } else { "" }
+        let chk = verify_types(include_detail, slot)
         if chk.status != 0 {
             if !restore_backups(backups,written)? { return agent_error("concurrent_edit","New edits preserved.","rain intent recover") }
             return AgentReport { status:1, body:"{\"schema_version\":1,\"ok\":false,\"kind\":\"try\",\"rolled_back\":true,\"failed\":\"check\",\"report\":${chk.body}}" }
         }
         did_check = true
         if run_test {
-            let tst = brief_tests(["blood","--json","test"],include_detail)
+            let argv: Vec<str> = ["blood"]
+            if !slot.is_empty() { argv.push("--slot"); argv.push(slot.clone()) }
+            argv.push("--json")
+            argv.push("test")
+            let tst = brief_tests(argv,include_detail)
             if tst.status != 0 {
                 if !restore_backups(backups,written)? { return agent_error("concurrent_edit","New edits preserved.","rain intent recover") }
                 return AgentReport { status:1, body:"{\"schema_version\":1,\"ok\":false,\"kind\":\"try\",\"rolled_back\":true,\"failed\":\"test\",\"report\":${tst.body}}" }
@@ -525,8 +530,11 @@ priv fn mcp_call_tool(name: str, args_node: std.json.DocNode) -> AgentReport
             }
             return affected_tests_report(rev,defs,mode == "affected_list",detail,models,history)?
         }
+        let slot = if supports_slot(compiler_info()) { "rain-try" } else { "" }
         if mode == "list" {
-            let argv: Vec<str> = ["blood","--json","test","--list"]
+            let argv: Vec<str> = ["blood"]
+            if !slot.is_empty() { argv.push("--slot"); argv.push(slot.clone()) }
+            argv.push("--json"); argv.push("test"); argv.push("--list")
             let norm: Vec<str> = ["test","--list"]
             if !filter.is_empty() { argv.push("-k"); argv.push(filter.clone()); norm.push("-k"); norm.push(filter) }
             let cmd = std.sys.argv_command(argv)
@@ -535,13 +543,16 @@ priv fn mcp_call_tool(name: str, args_node: std.json.DocNode) -> AgentReport
             let status_code = if out.status is .Code { code } { code } else { 1u8 }
             return test_names(out.stdout,status_code,norm,norm.len())
         }
-        let argv: Vec<str> = ["blood","--json","test"]
+        let argv: Vec<str> = ["blood"]
+        if !slot.is_empty() { argv.push("--slot"); argv.push(slot.clone()) }
+        argv.push("--json"); argv.push("test")
         if !filter.is_empty() { argv.push("-k"); argv.push(filter) }
         return brief_tests(argv,detail)
     }
     if name == "rain_check" {
         let detail = args_node.get("detail") is .Some(d) && (d.as_bool() ?? false)
-        return verify_types(detail)
+        let slot = if supports_slot(compiler_info()) { "rain-try" } else { "" }
+        return verify_types(detail, slot)
     }
     agent_error("unknown_tool","Unknown MCP tool '$name'","tools/list")
 }

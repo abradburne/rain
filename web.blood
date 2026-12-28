@@ -1343,6 +1343,26 @@ priv fn hidden_field(name: str, value: str) -> Markup {
     Markup.from_safe(buf.finish())
 }
 
+priv fn safe_dom_id(id: str) -> bool {
+    if id.is_empty() { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_') { return false }
+    }
+    true
+}
+
+pub fn json_script<T: std.Json>(id: str, value: T) -> Markup {
+    if !safe_dom_id(id) { return Markup.empty() }
+    let buf = html.Buffer.with_capacity(64u64 + id.len())
+    buf.raw_trusted("<script id=\"")
+    buf.text(id)
+    buf.raw_trusted("\" type=\"application/json\">")
+    buf.js_value(value)
+    buf.raw_trusted("</script>")
+    Markup.from_safe(buf.finish())
+}
+
 priv fn csrf_field(req: http.Request, seed: str) -> Markup needs { Cookies } {
     hidden_field("_csrf",csrf_token(session_key(req),seed))
 }
@@ -3167,6 +3187,28 @@ test "sealed Markup escapes text, composes slots, and feeds HttpResponse without
     assert resp.status == 200
     assert resp.content_type == "text/html; charset=utf-8"
     if resp.body is .Text(body) { assert body.contains("&lt;script&gt;") } else { assert false }
+}
+
+@derive(std.Json)
+priv struct BoardStateFixture {
+    title: str,
+    count: i64,
+}
+
+test "json_script escapes script breakouts safely and validates DOM id" {
+    let state = BoardStateFixture { title: "a</script><script>alert(1)&x", count: 7 }
+    let out = json_script("board-state", state)
+    let text = out.as_str()
+    assert text.starts_with("<script id=\"board-state\" type=\"application/json\">")
+    assert text.ends_with("</script>")
+    assert !text.contains("a</script>")
+    assert text.contains("\\u003c/script\\u003e")
+    assert text.contains("\\u0026x")
+    assert text.contains("\"count\":7")
+    assert json_script("", state).as_str() == ""
+    assert json_script("bad id", state).as_str() == ""
+    assert json_script("bad\"id", state).as_str() == ""
+    assert json_script("bad<id>", state).as_str() == ""
 }
 
 priv layer DxHelperTestApp: http.App needs { Cookies, Trace, sql.Db, std.sys.Clock } {

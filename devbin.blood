@@ -25,7 +25,8 @@ priv fn ensure_dev_binary() -> DevBinState needs { std.sys.Fs, std.sys.Process, 
     std.sys.Fs.make_dir_all(".blood")?
     // Invalidate the old receipt before replacing its executable.
     std.sys.Fs.write_atomic(DEV_DIGEST_PATH, std.bytes.of_str(""))?
-    let code = build_app(DEV_BIN_PATH)?
+    let slot = if supports_slot(info) { "rain-dev" } else { "" }
+    let code = build_app(DEV_BIN_PATH, slot)?
     if code != 0 {
         return .BuildFailed(code)
     }

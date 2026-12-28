@@ -350,6 +350,9 @@ priv fn parse_at_binding(
     } else if inner.ends_with(":u64") {
         val_kind = "u64"
         inner = inner[0..inner.len()-4].clone()
+    } else if inner.ends_with(":Url") {
+        val_kind = "url"
+        inner = inner[0..inner.len()-4].clone()
     }
     if inner.is_empty() {
         return .Err(make_view_error(file, src, bpos, "invalid_binding_name", "Invalid empty binding name"))
@@ -382,7 +385,7 @@ priv fn parse_at_binding(
     if !valid_name(inner) {
         return .Err(make_view_error(file, src, bpos, "invalid_binding_name", "Invalid binding name '$raw_inner'; use ASCII letters, digits, and underscores starting with a letter or underscore"))
     }
-    let expected_typ = if val_kind == "i64" { "i64" } else if val_kind == "u64" { "u64" } else { "str" }
+    let expected_typ = if val_kind == "i64" { "i64" } else if val_kind == "u64" { "u64" } else if val_kind == "url" { "html.Url" } else { "str" }
     if find_loop_var(blocks, inner) is .Some(ltyp) {
         if ltyp != expected_typ {
             return .Err(make_view_error(file, src, bpos, "mixed_binding_kind", "Loop variable '$inner' has type '$ltyp', not '$expected_typ'"))
@@ -392,7 +395,7 @@ priv fn parse_at_binding(
     if !bind_param(mut params, inner, expected_typ) {
         return .Err(make_view_error(file, src, bpos, "mixed_binding_kind", "Binding '$inner' is used with conflicting types"))
     }
-    let cap = if depth == 0 && val_kind == "text" { "v_$inner.len()" } else { "" }
+    let cap = if depth == 0 && val_kind == "text" { "v_$inner.len()" } else if depth == 0 && val_kind == "url" { "v_$inner.as_str().len()" } else { "" }
     .Ok(val_kind, "v_$inner", cap)
 }
 
@@ -718,6 +721,12 @@ priv fn parse_template(file: str, name: str, src: str, mut scripts: Vec<str>, mu
                                     start = val_end + 1
                                     continue
                                 }
+                                if vkind == "url" {
+                                    flush_raw(mut nodes, mut literals, src, start, first_at, blocks.len())
+                                    nodes.push(ViewNode { kind:"url", text:"", expr, depth:blocks.len(), cap_expr, offset:first_at })
+                                    start = val_end
+                                    continue
+                                }
                                 // Typed integer as entire URL has no safe prefix.
                                 return .Err(make_view_error(file, src, first_at, "unsafe_url_binding", "URL attribute '$attr_name' with typed or templated bindings must start with '/', './', '../', '#', 'http://', or 'https://'"))
                             }
@@ -1041,6 +1050,8 @@ priv fn emit_parsed_template(t: ParsedTemplate, all: Vec<ParsedTemplate>) -> str
             code.push("${ind}buf.i64(${node.expr})\n")
         } else if node.kind == "u64" {
             code.push("${ind}buf.u64(${node.expr})\n")
+        } else if node.kind == "url" {
+            code.push("${ind}buf.text(${node.expr}.as_str())\n")
         } else if node.kind == "attr_url" {
             code.push("${ind}let _ = buf.attr_url(\"${node.text}\", ${node.expr})\n")
         } else if node.kind == "if_open" {
@@ -1382,6 +1393,30 @@ test "safe attribute bindings emit attr_url, escaped text, and typed ints" {
     assert tmpl_url.contains("buf.raw_trusted(r#####\"<a href=\"/tickets/\"#####)")
     assert tmpl_url.contains("buf.i64(v_id)")
     assert tmpl_url.contains("buf.text(v_title)")
+}
+
+test "typed html.Url bindings work in URL attributes, non-URL attributes, props structs, and loops" {
+    let profile = compile_view("profile_card", "<a href=\"{@profile:Url}\" data-href=\"{@profile:Url}\">{@profile:Url}</a><form action=\"{@submit:Url}\"><img src=\"{@avatar:Url}\"></form>") ?? ""
+    assert profile.contains("view_profile_card(v_avatar: html.Url, v_profile: html.Url, v_submit: html.Url)")
+    assert profile.contains("append_view_profile_card(mut buf: html.Buffer, v_avatar: html.Url, v_profile: html.Url, v_submit: html.Url)")
+    assert profile.contains("buf.text(v_profile.as_str())")
+    assert profile.contains("buf.text(v_submit.as_str())")
+    assert profile.contains("buf.text(v_avatar.as_str())")
+    assert profile.contains("pub struct ViewProfileCard {\n    pub avatar: html.Url,\n    pub profile: html.Url,\n    pub submit: html.Url,\n}")
+    assert profile.contains("with_capacity(") && profile.contains("v_profile.as_str().len()")
+
+    let list = compile_view("nav_links", "{#each items:Item as item}<a href=\"{@item.url:Url}\">{@item.label}</a>{/each}") ?? ""
+    assert list.contains("view_nav_links(v_items: [Item])")
+    assert list.contains("    for l_item in v_items {\n")
+    assert list.contains("        buf.text(l_item.url.as_str())\n")
+    assert list.contains("        buf.text(l_item.label)\n")
+    assert list.contains("pub struct ViewNavLinks {\n    pub items: Vec<Item>,\n}")
+
+    // Mixing html.Url and str for the same binding name fails closed.
+    match compile_view_result("views/mixed_url.rain", "mixed_url", "<a href=\"{@link:Url}\">{@link}</a>") {
+        .Ok(_) => { assert false },
+        .Err(err) => { assert err.code == "mixed_binding_kind" },
+    }
 }
 
 test "unsafe attribute bindings fail closed with exact file, line, col, and code" {

@@ -120,6 +120,29 @@ priv fn has_test_affected(info: CompilerInfo) -> bool {
     info.available && info.capabilities.test_affected == 1
 }
 
+priv fn parse_u64_prefix(s: str) -> Option<u64> {
+    let end = 0u64
+    while end < s.len() && std.text.is_ascii_digit(s.byte(end)) { end += 1 }
+    if end == 0 { return .None }
+    let val = 0u64
+    for i in 0..end {
+        val = val * 10u64 + (s.byte(i) - '0').to_u64()
+    }
+    .Some(val)
+}
+
+priv fn supports_slot(info: CompilerInfo) -> bool {
+    if !info.available || info.version.is_empty() { return false }
+    let parts = info.version.split(".")
+    if parts.len() < 3 { return false }
+    let .Some(maj) = parse_u64_prefix(parts[0]) else { return false }
+    let .Some(min) = parse_u64_prefix(parts[1]) else { return false }
+    let .Some(pat) = parse_u64_prefix(parts[2]) else { return false }
+    if maj != 0 { return true }
+    if min != 0 { return true }
+    pat >= 25u64
+}
+
 priv fn compiler_summary_json(info: CompilerInfo) -> str {
     let missing: Vec<str> = []
     if !has_show_callees(info) { missing.push("show_callees") }
@@ -154,6 +177,12 @@ test "capability discovery validates schema, ok flag, and each capability indepe
     assert sinfo.compiler == ""
     assert sinfo.store_vintage == "e480e909"
     assert !has_show_callees(sinfo) && !has_check_faults(sinfo) && !has_test_affected(sinfo)
+    assert supports_slot(sinfo)
+    assert !supports_slot(info)
+    assert supports_slot(pinfo)
+    assert !supports_slot(parse_compiler_info(r#"{"ok":true,"version":"0.0.24"}"#,0))
+    assert supports_slot(parse_compiler_info(r#"{"ok":true,"version":"0.1.0"}"#,0))
+    assert !supports_slot(parse_compiler_info(good,1))
 
     // Nonzero exit, malformed JSON, or ok:false must mark unavailable.
     assert !parse_compiler_info(good,1).available

@@ -200,8 +200,8 @@ Put trusted HTML in `views/*.rain`. A file named `home.rain` containing `<h1>Hel
 
 Templates compile straight into a single `html.Buffer` (`pkg/html`) with zero intermediate allocations:
 
-- **Typed & text bindings**: `{@title}` (`str`, SIMD-escaped), `{@id:i64}` (`buf.i64`), `{@total:u64}` (`buf.u64`), `{+body}` (compiler-sealed `Markup` slot backed by Blood's first-party `pkg/html` `html.Html`).
-- **Safe double-quoted attribute bindings**: `<a href="{@url}">` (validated via `buf.attr_url`), `<a href="/tickets/{@id:i64}" class="pill pill-{@status}" data-id="{@id:i64}">`, `<input value="{@title}">`. Templated URLs require a static prefix starting with `/`, `./`, `../`, `#`, `http://`, or `https://`. Dangerous attributes (`on*`, `style`, `srcdoc`, `srcset`), `{+slot}` in attributes, unquoted/single-quoted bindings, comments, `<script>`, and `<style>` fail closed with `file:line:col` diagnostics.
+- **Typed & text bindings**: `{@title}` (`str`, SIMD-escaped), `{@id:i64}` (`buf.i64`), `{@total:u64}` (`buf.u64`), `{@link:Url}` (sealed `html.Url`), `{+body}` (compiler-sealed `Markup` slot backed by Blood's first-party `pkg/html` `html.Html`).
+- **Safe double-quoted attribute bindings**: `<a href="{@url}">` (validated via `buf.attr_url`), `<a href="{@link:Url}">` (sealed `html.Url`), `<a href="/tickets/{@id:i64}" class="pill pill-{@status}" data-id="{@id:i64}">`, `<input value="{@title}">`. Templated URLs require a static prefix starting with `/`, `./`, `../`, `#`, `http://`, or `https://`. Dangerous attributes (`on*`, `style`, `srcdoc`, `srcset`), `{+slot}` in attributes, unquoted/single-quoted bindings, comments, `<script>`, and `<style>` fail closed with `file:line:col` diagnostics.
 - **Conditionals & loops**: `{#if active}...{#else}...{/if}`, `{#if !hidden}...{/if}`, `{#each tags as tag}<li>{@tag}</li>{/each}`, and typed struct loops `{#each tickets:Ticket as ticket}<a href="/tickets/{@ticket.id:i64}">{@ticket.title}</a>{#if ticket.done}<span>Done</span>{/if}{/each}`.
 - **Zero-copy partials**: `{>badge label=@status}` or `{>card item=@ticket body=+extra}` compile directly to `append_view_<name>(mut buf, ...)` in the same buffer, with compile-time checks for missing/unknown arguments and partial cycles.
 
@@ -258,7 +258,7 @@ For validation, collect failures in `let fields = Validation {}` with `fields.le
 
 Run `rain views --check` to get the compiled function signatures and asset version as JSON. A stale client, template or contract makes the check fail. Regenerate with `rain views` and run `blood check` to verify the calling code. The version covers the installed runtime, templates and public contract. Run `rain migrate` for the flash table even if no application migrations are pending.
 
-Each template returns `Markup`, a compiler-sealed wrapper around Blood's `html.Html` (`pkg/html`) that cannot be constructed from an arbitrary unescaped `str`. Bind a string with `{@title}` and a rendered component with `{+body}`. Use `Markup.empty()`, `view_text(s)` (for escaped text as `Markup`), `Markup.from_safe(buf.finish())`, `Markup.as_str()`, `Markup.into_safe()`, or `Markup.append` to compose values. For example, save the following as views/card.rain.
+Each template returns `Markup`, a compiler-sealed wrapper around Blood's `html.Html` (`pkg/html`) that cannot be constructed from an arbitrary unescaped `str`. Bind a string with `{@title}`, a sealed `html.Url` with `{@link:Url}`, and a rendered component with `{+body}`. Use `Markup.empty()`, `view_text(s)` (for escaped text as `Markup`), `json_script(id, value)` (for `<script id="..." type="application/json">` via `html.Buffer.js_value`), `Markup.from_safe(buf.finish())`, `Markup.as_str()`, `Markup.into_safe()`, or `Markup.append` to compose values. For example, save the following as views/card.rain.
 
 ```html
 <section><h2>{@title}</h2>{+body}</section>

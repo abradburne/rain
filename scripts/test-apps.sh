@@ -62,8 +62,8 @@ crud() {
     same gen/rain_generated.blood models
     same gen/rain_jobs.blood jobs
     migrate_twice
-    step blood check
-    step blood lint main.blood gen/rain_generated.blood
+    step blood --slot crud check
+    step blood --slot crud lint main.blood gen/rain_generated.blood
 }
 
 web() {
@@ -87,8 +87,8 @@ web() {
     [ -f gen/rain_views.blood ] && [ -f gen/rain_contract.blood ]
     step "$rain" client --check
     migrate_twice
-    step blood check
-    step blood lint main.blood gen/rain_generated.blood
+    step blood --slot web check
+    step blood --slot web lint main.blood gen/rain_generated.blood
 }
 
 step blood -V
