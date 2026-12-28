@@ -57,7 +57,8 @@ priv fn parse_compiler_info(raw: str, status: u8) -> CompilerInfo {
         error_message:"blood --json --version returned malformed JSON.",
     }
     let root = doc.root()
-    let schema_ok = root.get("schema_version") is .Some(sv) && sv.as_u64() == .Some(1)
+    let has_schema = root.get("schema_version").is_some()
+    let schema_ok = if has_schema { root.get("schema_version") is .Some(sv) && sv.as_u64() == .Some(1) } else { !property(root,"version").is_empty() }
     let ok_flag = root.get("ok") is .Some(ok) && (ok.as_bool() ?? false)
     if !schema_ok || !ok_flag {
         return CompilerInfo {
@@ -145,9 +146,19 @@ test "capability discovery validates schema, ok flag, and each capability indepe
     assert !has_check_faults(pinfo)
     assert !has_test_affected(pinfo)
 
+    // Stock Blood 0.0.25 omits schema_version and capabilities, emitting ok:true + version + store_vintage.
+    let stock = r#"{"ok":true,"version":"0.0.25","compiler":"","store_vintage":"e480e909"}"#
+    let sinfo = parse_compiler_info(stock,0)
+    assert sinfo.available
+    assert sinfo.version == "0.0.25"
+    assert sinfo.compiler == ""
+    assert sinfo.store_vintage == "e480e909"
+    assert !has_show_callees(sinfo) && !has_check_faults(sinfo) && !has_test_affected(sinfo)
+
     // Nonzero exit, malformed JSON, or ok:false must mark unavailable.
     assert !parse_compiler_info(good,1).available
     assert !parse_compiler_info("blood 0.0.22",0).available
     assert !parse_compiler_info(r#"{"schema_version":1,"ok":false}"#,0).available
     assert !parse_compiler_info(r#"{"schema_version":2,"ok":true}"#,0).available
+    assert !parse_compiler_info(r#"{"ok":true}"#,0).available
 }

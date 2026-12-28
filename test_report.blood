@@ -311,6 +311,7 @@ priv fn summarize_affected_tests(
     base_rev: str,
     listing: bool,
     include_detail: bool = false,
+    selection_source: str = "",
 ) -> AgentReport {
     let doc = std.json.Doc.parse(raw) ?? return broken_report(status)
     let root = doc.root()
@@ -389,10 +390,173 @@ priv fn summarize_affected_tests(
             extra.push(",\"rerun_argv\":${std.json.encode(argv)}")
         }
     }
+    let source_field = if selection_source.is_empty() { "" } else { ",\"selection_source\":${std.json.encode(selection_source)}" }
     AgentReport {
         status:exit,
-        body:"{\"schema_version\":1,\"ok\":$ok,\"kind\":\"$kind\",\"scope\":\"affected\",\"code\":\"$code\",\"base_rev\":${std.json.encode(base_rev)},\"definitions\":${std.json.encode(defs)},\"listed\":$listed_count,\"picked\":${totals.picked},\"executed\":${totals.executed},\"cached\":${totals.cached},\"passed\":${totals.passed},\"failed\":${totals.failed},\"skipped\":${totals.skipped},\"refused\":${totals.refused},\"omitted\":${totals.omitted},\"exclusions\":$exclusions,\"selected\":${std.json.encode(selected)},\"selected_omitted\":$selected_omitted,\"refusals\":${std.json.encode(refusals)},\"exit_code\":$exit$extra,\"note\":${std.json.encode(note)}}",
+        body:"{\"schema_version\":1,\"ok\":$ok,\"kind\":\"$kind\",\"scope\":\"affected\"$source_field,\"code\":\"$code\",\"base_rev\":${std.json.encode(base_rev)},\"definitions\":${std.json.encode(defs)},\"listed\":$listed_count,\"picked\":${totals.picked},\"executed\":${totals.executed},\"cached\":${totals.cached},\"passed\":${totals.passed},\"failed\":${totals.failed},\"skipped\":${totals.skipped},\"refused\":${totals.refused},\"omitted\":${totals.omitted},\"exclusions\":$exclusions,\"selected\":${std.json.encode(selected)},\"selected_omitted\":$selected_omitted,\"refusals\":${std.json.encode(refusals)},\"exit_code\":$exit$extra,\"note\":${std.json.encode(note)}}",
     }
+}
+
+@derive(std.Json)
+priv struct CallerEntry {
+    name: str = "",
+    kind: str = "",
+    file: str = "",
+}
+
+priv struct CallersBatch {
+    ok: bool = false,
+    callers: Vec<CallerEntry> = [],
+    error: str = "",
+}
+
+priv struct CallersDiscovery {
+    ok: bool = false,
+    tests: Vec<str> = [],
+    visited: u64 = 0,
+    truncated: bool = false,
+    error: str = "",
+}
+
+priv fn is_reaching_test(entry: CallerEntry) -> bool {
+    if entry.kind == "test" { return true }
+    entry.kind.is_empty() && (entry.file.ends_with("_tests.blood") || entry.file.starts_with("tests/") || entry.file.contains("/tests/"))
+}
+
+priv fn collect_caller_array(arr: std.json.DocNode, mut out: Vec<CallerEntry>) {
+    if !arr.is_array() { return }
+    for i in 0..arr.len() {
+        if arr.at(i) is .Some(item) {
+            let name = property(item,"name")
+            if !name.is_empty() {
+                out.push(CallerEntry { name, kind:property(item,"kind"), file:property(item,"file") })
+            }
+        }
+    }
+}
+
+priv fn parse_callers_json(raw: str, status: u8) -> CallersBatch {
+    let doc = std.json.Doc.parse(raw) ?? return CallersBatch {
+        ok:false,
+        error:if status != 0 { "show_callers_failed" } else { "show_callers_invalid_json" },
+    }
+    let root = doc.root()
+    if root.get("ok") is .Some(ok_node) && ok_node.as_bool() == .Some(false) {
+        let code = property(root,"error")
+        return CallersBatch { ok:false, error:if code.is_empty() { "show_callers_error" } else { code } }
+    }
+    if status != 0 {
+        return CallersBatch { ok:false, error:"show_callers_failed" }
+    }
+    let callers: Vec<CallerEntry> = []
+    if root.get("items") is .Some(items) && items.is_array() {
+        for i in 0..items.len() {
+            if items.at(i) is .Some(item) && item.get("callers") is .Some(arr) {
+                collect_caller_array(arr, mut callers)
+            }
+        }
+        return CallersBatch { ok:true, callers }
+    }
+    if root.get("callers") is .Some(arr) {
+        collect_caller_array(arr, mut callers)
+        return CallersBatch { ok:true, callers }
+    }
+    CallersBatch { ok:false, error:"show_callers_invalid_json" }
+}
+
+priv fn step_callers_bfs(
+    batch: CallersBatch,
+    mut visited: Vec<str>,
+    mut next_frontier: Vec<str>,
+    mut tests: Vec<str>,
+    max_visited: u64 = 64,
+) -> bool {
+    for entry in batch.callers {
+        if is_reaching_test(entry) {
+            push_def_unique(mut tests, entry.name)
+            continue
+        }
+        if visited.contains(entry.name) { continue }
+        if visited.len() >= max_visited {
+            break true
+        }
+        visited.push(entry.name.clone())
+        next_frontier.push(entry.name.clone())
+    } else { false }
+}
+
+priv fn query_show_callers(syms: Vec<str>) -> CallersBatch needs { std.sys.Process } {
+    if syms.is_empty() { return CallersBatch { ok:true } }
+    let argv: Vec<str> = ["blood","--json","show","--callers"]
+    for s in syms { argv.push(s.clone()) }
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run_status(cmd) ?? return CallersBatch { ok:false, error:"show_callers_exec_failed" }
+    if out.status is .Code { code } {
+        return parse_callers_json(out.stdout, code)
+    }
+    CallersBatch { ok:false, error:"show_callers_interrupted" }
+}
+
+priv fn discover_reaching_tests(defs: Vec<str>, max_depth: u64 = 4, max_visited: u64 = 64) -> CallersDiscovery needs { std.sys.Process } {
+    let visited: Vec<str> = []
+    let frontier: Vec<str> = []
+    for d in defs {
+        if !d.is_empty() && !visited.contains(d) {
+            if visited.len() >= max_visited { break }
+            visited.push(d.clone())
+            frontier.push(d.clone())
+        }
+    }
+    let tests: Vec<str> = []
+    let truncated = false
+    for _depth in 0..max_depth {
+        if frontier.is_empty() { break }
+        let batch = query_show_callers(frontier)
+        if !batch.ok {
+            return CallersDiscovery { ok:false, tests, visited:visited.len(), truncated, error:batch.error }
+        }
+        let next_frontier: Vec<str> = []
+        if step_callers_bfs(batch, mut visited, mut next_frontier, mut tests, max_visited) {
+            truncated = true
+            break
+        }
+        frontier = move next_frontier
+    }
+    if !frontier.is_empty() { truncated = true }
+    CallersDiscovery { ok:true, tests, visited:visited.len(), truncated }
+}
+
+priv fn show_callers_list_report(defs: Vec<str>, rev: str, disc: CallersDiscovery) -> AgentReport {
+    let selected: Vec<str> = []
+    for t in disc.tests {
+        if selected.len() == 32 { break }
+        selected.push(t.clone())
+    }
+    let selected_omitted = if disc.tests.len() > selected.len() { disc.tests.len() - selected.len() } else { 0 }
+    let total = disc.tests.len()
+    let note = "Preview only (discovered via blood show --callers); no tests were executed."
+    AgentReport {
+        status:0,
+        body:"{\"schema_version\":1,\"ok\":true,\"kind\":\"affected_list\",\"scope\":\"affected\",\"selection_source\":\"show_callers\",\"code\":\"listed\",\"base_rev\":${std.json.encode(rev)},\"definitions\":${std.json.encode(defs)},\"listed\":$total,\"picked\":$total,\"executed\":0,\"cached\":0,\"passed\":0,\"failed\":0,\"skipped\":0,\"refused\":0,\"omitted\":0,\"exclusions\":0,\"selected\":${std.json.encode(selected)},\"selected_omitted\":$selected_omitted,\"refusals\":[],\"visited\":${disc.visited},\"truncated\":${disc.truncated},\"exit_code\":0,\"note\":${std.json.encode(note)}}",
+    }
+}
+
+priv fn run_discovered_tests(defs: Vec<str>, rev: str, tests: Vec<str>, detail: bool) -> AgentReport needs { std.sys.Process } {
+    let argv: Vec<str> = ["blood","--json","test","--exact"]
+    for t in tests {
+        argv.push("-k")
+        argv.push(t.clone())
+    }
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run_status(cmd) ?? return agent_error("test_runner_failed","Could not execute blood --json test --exact.","rain test --json")
+    if out.status is .Code { code } {
+        return summarize_affected_tests(out.stdout, code, defs, rev, false, detail, "show_callers")
+    }
+    agent_error("test_interrupted","Blood exited abnormally.","rain test --json")
 }
 
 // Selection only needs current definitions from changed files. The previous
@@ -461,8 +625,8 @@ priv fn affected_tests_report(
     let rev = base_rev_in.clone()
     let plan = AffectedPlan {}
 
-    if !info.available || !has_test_affected(info) {
-        let reason = if !info.available { info.error_message.clone() } else { "Blood compiler does not advertise capabilities.test_affected == 1." }
+    if !info.available {
+        let reason = info.error_message.clone()
         if listing {
             return agent_error("compiler_capability_missing",reason,"blood --json --version")
         }
@@ -501,7 +665,28 @@ priv fn affected_tests_report(
     }
 
     if plan.fallback.is_empty() && !plan.defs.is_empty() {
-        return compiler_affected(plan.defs,rev,listing,detail)
+        if has_test_affected(info) {
+            return compiler_affected(plan.defs,rev,listing,detail)
+        }
+        let disc = discover_reaching_tests(plan.defs)
+        if !disc.ok {
+            plan.fallback = "show_callers_failed"
+            plan.fallback_reason = "blood show --callers failed (${disc.error}); running full suite."
+        } else if disc.tests.is_empty() {
+            plan.fallback = "no_reaching_tests"
+            plan.fallback_reason = "blood show --callers found no reaching tests for the target definitions; running full suite."
+        } else if listing {
+            return show_callers_list_report(plan.defs,rev,disc)
+        } else {
+            let valid_filters = for t in disc.tests {
+                if !test_filter(t) { break false }
+            } else { true }
+            if valid_filters {
+                return run_discovered_tests(plan.defs,rev,disc.tests,detail)
+            }
+            plan.fallback = "invalid_test_filter"
+            plan.fallback_reason = "Discovered test name cannot be passed to blood test -k; running full suite."
+        }
     }
 
     if listing {

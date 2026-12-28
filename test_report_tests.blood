@@ -184,3 +184,50 @@ test "listing tests validates syntax and never generates a missing lock" {
         assert !std.sys.Fs.exists("package.lock")?
     }
 }
+
+test "parse_callers_json and bounded BFS discover reaching tests and handle errors" {
+    // Single-symbol response with one fn caller and one test caller.
+    let single = r#"{"target":"app.foo","binding":"app.foo","mode":"direct","edges":"all","count":2,"callers":[{"name":"app.bar","kind":"fn","file":"slices/foo.blood","line":10,"depth":1},{"name":"app.foo works","kind":"test","file":"foo_tests.blood","line":20,"depth":1}]}"#
+    let b1 = parse_callers_json(single,0)
+    assert b1.ok && b1.callers.len() == 2
+
+    let visited: Vec<str> = ["app.foo"]
+    let next: Vec<str> = []
+    let tests: Vec<str> = []
+    let trunc1 = step_callers_bfs(b1, mut visited, mut next, mut tests, 64)
+    assert !trunc1
+    assert tests == ["app.foo works"]
+    assert next == ["app.bar"]
+
+    // Multi-symbol response at depth 2 discovers another test and ignores already-visited cycle.
+    let multi = r#"{"ok":true,"count":1,"items":[{"target":"app.bar","callers":[{"name":"app.foo","kind":"fn","file":"slices/foo.blood","line":1,"depth":1},{"name":"app.bar integration","kind":"test","file":"tests/bar.blood","line":5,"depth":1}]}]}"#
+    let b2 = parse_callers_json(multi,0)
+    assert b2.ok && b2.callers.len() == 2
+    let next2: Vec<str> = []
+    let trunc2 = step_callers_bfs(b2, mut visited, mut next2, mut tests, 64)
+    assert !trunc2
+    assert next2.is_empty()
+    assert tests == ["app.foo works", "app.bar integration"]
+
+    // Max-visited bound truncates cleanly.
+    let many = r#"{"target":"app.x","callers":[{"name":"app.n1","kind":"fn","file":"a.blood"},{"name":"app.n2","kind":"fn","file":"a.blood"}]}"#
+    let b3 = parse_callers_json(many,0)
+    let small_visited: Vec<str> = ["app.x", "app.y"]
+    let small_next: Vec<str> = []
+    let small_tests: Vec<str> = []
+    assert step_callers_bfs(b3, mut small_visited, mut small_next, mut small_tests, 3)
+    assert small_visited.len() == 3
+
+    // Unknown definition error response fails cleanly.
+    let missing = r#"{"ok":false,"error":"not_found","message":"no such definition"}"#
+    let bad = parse_callers_json(missing,1)
+    assert !bad.ok && bad.error == "not_found"
+    assert !parse_callers_json("not json",0).ok
+
+    // Listing report includes selection_source: show_callers.
+    let disc = CallersDiscovery { ok:true, tests:tests.clone(), visited:2, truncated:false }
+    let rep = show_callers_list_report(["app.foo"],"",disc)
+    assert rep.status == 0
+    assert rep.body.contains("\"selection_source\":\"show_callers\"")
+    assert rep.body.contains("app.bar integration")
+}

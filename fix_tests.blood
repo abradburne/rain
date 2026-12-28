@@ -31,3 +31,24 @@ test "rain fix previews and applies only auto_safe local_regen fixes while prese
         assert std.sys.Fs.read_text("rain_client.ts")?.contains("listNote")
     }
 }
+
+test "parse_lint_dead_fixes filters out generated framework files and keeps user dead definitions" {
+    let raw = r#"{"schema_version":1,"count":0,"errors":0,"warnings":0,"advice":0,"findings":[],"dead":{"dead_count":4,"dead":[{"name":"app.unused_helper","file":"slices/tasks.blood","line":42},{"name":"app.framework_helper","file":"gen/rain_web.blood","line":10},{"name":"app.gen_model_fn","file":"rain_generated.blood","line":99},{"name":"app.old_route","file":"web_app.blood","line":18}]}}"#
+    let fixes = parse_lint_dead_fixes(raw)
+    assert fixes.len() == 2
+    assert fixes[0].code == "dead_code" && !fixes[0].auto_safe
+    assert fixes[0].target == "slices/tasks.blood:42"
+    assert fixes[0].message.contains("app.unused_helper")
+    assert fixes[1].target == "web_app.blood:18"
+    assert fixes[1].message.contains("app.old_route")
+
+    // Malformed or empty JSON yields no fixes.
+    assert parse_lint_dead_fixes("not json").is_empty()
+    assert parse_lint_dead_fixes(r#"{"schema_version":1,"dead":{"dead_count":0,"dead":[]}}"#).is_empty()
+
+    // Lint fix report parser extracts counts cleanly.
+    let lraw = r#"{"schema_version":1,"count":2,"errors":0,"warnings":1,"advice":1,"findings":[]}"#
+    let lrep = parse_lint_fix_report(lraw, 1, ["web_app.blood"], false)
+    assert lrep.ran && !lrep.dry_run && lrep.exit_code == 1
+    assert lrep.remaining_findings == 2 && lrep.warnings == 1 && lrep.advice == 1
+}

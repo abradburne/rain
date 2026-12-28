@@ -10,6 +10,97 @@ priv struct FixAction {
     message: str,
 }
 
+@derive(std.Json)
+priv struct LintFixReport {
+    ran: bool = false,
+    dry_run: bool = false,
+    files: Vec<str> = [],
+    exit_code: u64 = 0,
+    remaining_findings: u64 = 0,
+    errors: u64 = 0,
+    warnings: u64 = 0,
+    advice: u64 = 0,
+}
+
+priv fn is_user_owned_blood_file(file: str) -> bool {
+    !file.is_empty() && file.ends_with(".blood") && file != "package.blood" && !is_framework_file(file)
+}
+
+priv fn parse_lint_dead_fixes(raw: str) -> Vec<FixAction> {
+    let out: Vec<FixAction> = []
+    let doc = std.json.Doc.parse(raw) ?? return out
+    let .Some(dead_obj) = doc.root().get("dead") else { return out }
+    let .Some(items) = dead_obj.get("dead") else { return out }
+    if !items.is_array() { return out }
+    for i in 0..items.len() {
+        if out.len() == 32 { break }
+        if items.at(i) is .Some(item) {
+            let file = property(item,"file")
+            if !is_user_owned_blood_file(file) { continue }
+            let name = property(item,"name")
+            if name.is_empty() { continue }
+            let line = if item.get("line") is .Some(l) { l.as_u64() ?? 0 } else { 0 }
+            let target = if line > 0 { "$file:$line" } else { file.clone() }
+            out.push(FixAction {
+                code:"dead_code",
+                target:target.clone(),
+                effect:"source_edit",
+                auto_safe:false,
+                command:"blood lint --dead --entry app.main",
+                message:"Unused definition $name in $target.",
+            })
+        }
+    }
+    out
+}
+
+priv fn collect_lint_dead_fixes() -> Vec<FixAction> needs { std.sys.Fs, std.sys.Process, CompilerEnv } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists("package.lock")? || !compiler_info().available { return [] }
+    let cmd = std.sys.argv_command(["blood","--json","lint","--dead","--entry","app.main"])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run_status(cmd) ?? return []
+    if out.status is .Code { code } && (code == 0 || code == 1) {
+        return parse_lint_dead_fixes(out.stdout)
+    }
+    []
+}
+
+priv fn parse_lint_fix_report(raw: str, status: u8, files: Vec<str>, dry_run: bool) -> LintFixReport {
+    let report = LintFixReport { ran:true, dry_run, files:files.clone(), exit_code:status.to_u64() }
+    let doc = std.json.Doc.parse(raw) ?? return report
+    let root = doc.root()
+    if root.get("count") is .Some(v) && v.as_u64() is .Some(n) { report.remaining_findings = n }
+    if root.get("errors") is .Some(v) && v.as_u64() is .Some(n) { report.errors = n }
+    if root.get("warnings") is .Some(v) && v.as_u64() is .Some(n) { report.warnings = n }
+    if root.get("advice") is .Some(v) && v.as_u64() is .Some(n) { report.advice = n }
+    report
+}
+
+priv fn run_lint_fix(dry_run: bool) -> LintFixReport needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let sources = source_manifest()?
+    let files: Vec<str> = []
+    for input in sources {
+        if is_user_owned_blood_file(input.file) && !files.contains(input.file) {
+            files.push(input.file.clone())
+        }
+    }
+    if files.is_empty() {
+        return LintFixReport { ran:true, dry_run, files:[], exit_code:0 }
+    }
+    let argv: Vec<str> = ["blood","--json","lint","--fix"]
+    if dry_run { argv.push("--dry-run") }
+    for f in files { argv.push("./$f") }
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run_status(cmd) ?? return LintFixReport { ran:false, dry_run, files, exit_code:1 }
+    if out.status is .Code { code } {
+        return parse_lint_fix_report(out.stdout, code, files, dry_run)
+    }
+    LintFixReport { ran:false, dry_run, files, exit_code:1 }
+}
+
 priv fn collect_fixes(models: Vec<Model>, history: Vec<Model>, staged: Vec<FileBackup>) -> Vec<FixAction>
     needs { std.sys.Fs, std.sys.Process, CompilerEnv } fails { std.sys.IoError, std.Malformed }
 {
@@ -73,16 +164,36 @@ priv fn collect_fixes(models: Vec<Model>, history: Vec<Model>, staged: Vec<FileB
             })
         }
     }
+    for dead in collect_lint_dead_fixes()? {
+        fixes.push(dead.clone())
+    }
     fixes
 }
 
 priv fn fix_command(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, CompilerEnv } fails { std.sys.IoError, std.Malformed }
 {
-    let apply = args.len() == 2 && args[1] == "--apply"
-    let preview = args.len() == 1 || (args.len() == 2 && args[1] == "--preview")
-    if !apply && !preview {
-        return reject("Expected rain fix [--preview|--apply]","fix_usage","rain help fix")?
+    let apply = false
+    let preview = false
+    let lint = false
+    for i in 1..args.len() {
+        if args[i] == "--apply" && !apply { apply = true }
+        else if args[i] == "--preview" && !preview { preview = true }
+        else if args[i] == "--lint" && !lint { lint = true }
+        else { return reject("Expected rain fix [--preview|--apply] [--lint]","fix_usage","rain help fix")? }
+    }
+    if apply && preview {
+        return reject("Cannot combine --preview and --apply","fix_usage","rain help fix")?
+    }
+    if lint && !apply && !preview {
+        if !std.sys.Fs.exists("package.lock")? {
+            return reject("Missing package.lock. Run blood pkg lock","missing_lock","blood pkg lock")?
+        }
+        let report = run_lint_fix(false)?
+        let ok = report.ran && report.exit_code == 0
+        let next = if ok { "rain verify" } else { "Inspect remaining lint findings with blood lint" }
+        let _ = emit("{\"schema_version\":1,\"ok\":$ok,\"kind\":\"fix_lint\",\"lint\":${std.json.encode(report)},\"next\":${std.json.encode(next)}}")?
+        return if ok { 0u8 } else { 1u8 }
     }
     let web = std.sys.Fs.exists(gen_path("rain_web.blood")?)? && std.sys.Fs.exists("web.json")?
     let staged: Vec<FileBackup> = []
@@ -94,8 +205,9 @@ priv fn fix_command(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -> 
         if f.auto_safe { auto_count += 1 } else { manual_count += 1 }
     }
     if !apply {
+        let lint_field = if lint { ",\"lint\":${std.json.encode(run_lint_fix(true)?)}" } else { "" }
         let next = if auto_count > 0 { "rain fix --apply" } else if manual_count > 0 { "Review remaining manual fixes" } else { "rain verify" }
-        return emit("{\"schema_version\":1,\"ok\":true,\"kind\":\"fix_preview\",\"auto_safe_count\":$auto_count,\"manual_count\":$manual_count,\"fixes\":${std.json.encode(fixes)},\"next\":${std.json.encode(next)}}")?
+        return emit("{\"schema_version\":1,\"ok\":true,\"kind\":\"fix_preview\",\"auto_safe_count\":$auto_count,\"manual_count\":$manual_count,\"fixes\":${std.json.encode(fixes)}$lint_field,\"next\":${std.json.encode(next)}}")?
     }
 
     let applied: Vec<str> = []
@@ -124,7 +236,16 @@ priv fn fix_command(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -> 
             if write_client(routes.client,false,true,routes.count)? != 0 { return 1 }
         }
     }
+    let lint_field = ""
+    let lint_ok = true
+    if lint {
+        let report = run_lint_fix(false)?
+        lint_ok = report.ran && report.exit_code == 0
+        if lint_ok && !report.files.is_empty() { applied.push("lint_fix:${report.files.len()}_files") }
+        lint_field = ",\"lint\":${std.json.encode(report)}"
+    }
     let remaining = collect_fixes(models,history,[])?
-    let next = if remaining.is_empty() { "rain verify" } else { "Review remaining manual fixes before running rain verify" }
-    emit("{\"schema_version\":1,\"ok\":true,\"kind\":\"fix_apply\",\"applied\":${std.json.encode(applied)},\"remaining\":${std.json.encode(remaining)},\"next\":${std.json.encode(next)}}")?
+    let next = if remaining.is_empty() && lint_ok { "rain verify" } else { "Review remaining manual fixes before running rain verify" }
+    let _ = emit("{\"schema_version\":1,\"ok\":$lint_ok,\"kind\":\"fix_apply\",\"applied\":${std.json.encode(applied)},\"remaining\":${std.json.encode(remaining)}$lint_field,\"next\":${std.json.encode(next)}}")?
+    if lint_ok { 0u8 } else { 1u8 }
 }

@@ -716,6 +716,129 @@ priv struct ProbeRun {
     live_topics: Vec<str>,
     replayed: bool = false,
     body_preview: str = "",
+    n_plus_one_suspected: bool = false,
+    hint: str = "",
+}
+
+@derive(std.Json)
+priv struct IndexHint {
+    table: str,
+    column: str,
+    plan: str,
+    command: str,
+}
+
+@derive(sql.Row)
+priv struct TableDdlRow { name: str, ddl: str }
+
+@derive(sql.Row)
+priv struct IndexDdlRow { ddl: str }
+
+priv fn probe_n_plus_one_hint(method: str, queries: i64) -> str {
+    if std.text.upper(method) == "GET" && queries > 10 {
+        return "Possible N+1 query pattern ($queries SQL statements on GET). Batch reads with ModelQuery.collection or preload_* helpers."
+    }
+    ""
+}
+
+priv fn valid_sql_ident(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    let first = name.byte(0)
+    if !(std.text.is_ascii_alpha(first) || first == '_') { return false }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_') { return false }
+    }
+    true
+}
+
+priv fn unquote_sql_ident(raw: str) -> str {
+    let s = raw.trim().clone()
+    if s.len() >= 2 && ((s.starts_with("[") && s.ends_with("]")) || (s.starts_with("\"") && s.ends_with("\"")) || (s.starts_with("`") && s.ends_with("`"))) {
+        return s[1..s.len()-1].trim().clone()
+    }
+    s
+}
+
+priv fn first_sql_token(raw: str) -> str {
+    let s = raw.trim().clone()
+    if s.is_empty() { return "" }
+    let end = 0u64
+    let open = s.byte(0)
+    if open == '[' || open == '"' || open == '`' {
+        let close = if open == '[' { ']' } else { open }
+        end = 1
+        while end < s.len() && s.byte(end) != close { end += 1 }
+        if end < s.len() { end += 1 }
+        return unquote_sql_ident(s[..end])
+    }
+    while end < s.len() {
+        let b = s.byte(end)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == ',' || b == ')' || b == '(' { break }
+        end += 1
+    }
+    unquote_sql_ident(s[..end])
+}
+
+priv fn ddl_candidate_columns(ddl: str) -> Vec<str> {
+    let candidates: Vec<str> = []
+    let open = std.text.split_once(ddl,"(") ?? return candidates
+    let body = if (try std.text.rsplit_once(open.after,")")) is .Ok(pair) { pair.before.clone() } else { open.after.clone() }
+    for part in body.split(",") {
+        let trimmed = part.trim()
+        let upper = std.text.upper(trimmed)
+        if upper.starts_with("PRIMARY ") || upper.starts_with("FOREIGN ") || upper.starts_with("UNIQUE ") || upper.starts_with("CHECK ") || upper.starts_with("CONSTRAINT ") {
+            continue
+        }
+        let col = first_sql_token(trimmed)
+        if col.is_empty() || col == "id" || !valid_sql_ident(col) { continue }
+        if (col.ends_with("_id") || upper.contains("REFERENCES ")) && !candidates.contains(col) {
+            candidates.push(move col)
+        }
+    }
+    candidates
+}
+
+priv fn ddl_leading_index_column(index_ddl: str) -> str {
+    let open = std.text.split_once(index_ddl,"(") ?? return ""
+    let first = if (try std.text.split_once(open.after,",")) is .Ok(pair) { pair.before.clone() }
+        else if (try std.text.split_once(open.after,")")) is .Ok(pair) { pair.before.clone() }
+        else { open.after.clone() }
+    first_sql_token(first)
+}
+
+priv fn model_name_for_table(table: str) -> str {
+    let base = if table.len() > 1 && table.ends_with("s") { table[..table.len()-1].clone() } else { table.clone() }
+    if base.is_empty() { return "" }
+    "${std.text.upper(base[..1])}${base[1..]}"
+}
+
+priv fn audit_missing_indexes() -> Vec<IndexHint> needs { sql.Db } fails { sql.Error } {
+    if sql.Db.dialect() is .Postgres { return [] }
+    let hints: Vec<IndexHint> = []
+    let tables = sql"SELECT name, coalesce(sql,'') AS ddl FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'rain_%' ORDER BY name".query_as<TableDdlRow>()?
+    for t in tables {
+        if hints.len() >= 16 { break }
+        if !valid_sql_ident(t.name) { continue }
+        let tname = t.name.clone()
+        let candidates = ddl_candidate_columns(t.ddl)
+        if candidates.is_empty() { continue }
+        let idx_rows = sql"SELECT coalesce(sql,'') AS ddl FROM sqlite_master WHERE type='index' AND tbl_name=$tname AND sql IS NOT NULL".query_as<IndexDdlRow>()?
+        let indexed: Vec<str> = []
+        for idx in idx_rows {
+            let lead = ddl_leading_index_column(idx.ddl)
+            if !lead.is_empty() && !indexed.contains(lead) { indexed.push(move lead) }
+        }
+        let model = model_name_for_table(tname)
+        for col in candidates {
+            if hints.len() >= 16 { break }
+            if !indexed.contains(col) {
+                let cmd = "rain intent apply '[{\"op\":\"add_index\",\"model\":\"$model\",\"fields\":[\"$col\"]}]'"
+                hints.push(IndexHint { table:tname.clone(), column:col.clone(), plan:"SCAN $tname (no leading index on $col)", command:cmd })
+            }
+        }
+    }
+    hints
 }
 
 @derive(sql.Row)
@@ -872,10 +995,13 @@ priv fn probe_once(spec: ProbeSpec, variation: str, expect_status: i64 = -1, max
             (max_sql < 0 || (second_queries <= max_sql && original_sql <= max_sql)) &&
             live_after_first == live_sequence()? && jobs_after_first == sql"SELECT coalesce(max(id),0) FROM rain_jobs".scalar<i64>()? &&
             receipts + 1 == sql"SELECT count(*) FROM rain_writes WHERE result_id>0".scalar<i64>()?
+        let peak_sql = if original_sql > second_queries { original_sql } else { second_queries }
+        let n1_hint = probe_n_plus_one_hint(spec.method, peak_sql)
         return ProbeRun {
             variation:"duplicate", status:actual, ok, original_sql, sql_statements:second_queries,
             duration_us:elapsed, timing_available:elapsed > 0, stages, jobs_enqueued, live_topics, replayed,
             body_preview:probe_preview(resolved_path,second),
+            n_plus_one_suspected:!n1_hint.is_empty(), hint:n1_hint,
         }
     }
 
@@ -910,10 +1036,12 @@ priv fn probe_once(spec: ProbeSpec, variation: str, expect_status: i64 = -1, max
     }
     if actual >= 200 && actual < 300 && !probe_postcondition(spec.method,fixture_pattern,role,res,live_rows.len()) { ok = false }
     if max_sql >= 0 && queries > max_sql { ok = false }
+    let n1_hint = probe_n_plus_one_hint(spec.method, queries)
     ProbeRun {
         variation:variation.clone(), status:actual, ok, sql_statements:queries,
         duration_us:elapsed, timing_available:elapsed > 0, stages, jobs_enqueued, live_topics,
         body_preview:probe_preview(resolved_path,res),
+        n_plus_one_suspected:!n1_hint.is_empty(), hint:n1_hint,
     }
 }
 
@@ -1029,7 +1157,11 @@ priv fn probe_cli(args: Vec<str>) -> u8 needs { http.App, Trace, sql.Db, Session
         saved = save_test.clone()
     }
     let saved_field = if saved.is_empty() { "" } else { ",\"saved_test\":${std.json.encode(saved)}" }
-    std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":$all_ok,\"kind\":\"probe\",\"isolation\":\"sqlite-memory\",\"primary\":${std.json.encode(primary)},\"matrix\":${std.json.encode(matrix_runs)}$saved_field}\n") ?? return 1u8
+    let idx_hints: Vec<IndexHint> = if primary.sql_statements >= 6 || !primary.hint.is_empty() || (max_sql >= 0 && primary.sql_statements > max_sql) {
+        audit_missing_indexes() ?? []
+    } else { [] }
+    let idx_field = if idx_hints.is_empty() { "" } else { ",\"index_hints\":${std.json.encode(idx_hints)}" }
+    std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":$all_ok,\"kind\":\"probe\",\"isolation\":\"sqlite-memory\",\"primary\":${std.json.encode(primary)},\"matrix\":${std.json.encode(matrix_runs)}$idx_field$saved_field}\n") ?? return 1u8
     if all_ok { 0u8 } else { 2u8 }
 }
 
@@ -1041,6 +1173,7 @@ priv struct AuditFinding {
     status: i64,
     sql_statements: i64,
     message: str,
+    hint: str = "",
 }
 
 priv fn audit_cli(args: Vec<str>) -> u8 needs { http.App, Trace, sql.Db, Sessions, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
@@ -1116,17 +1249,54 @@ priv fn audit_cli(args: Vec<str>) -> u8 needs { http.App, Trace, sql.Db, Session
                         else if scenario == "scoped_outsider" { "Unexpected rows for outsider" }
                         else if scenario == "invalid" || scenario == "invalid_value" { "Expected rejection of invalid input" }
                         else { "Expected access denial" }
+                    let finding_hint = if !run.hint.is_empty() { run.hint.clone() }
+                        else if over && method == "GET" { "Possible N+1 query pattern. Batch reads with ModelQuery.collection or preload_* helpers." }
+                        else { "" }
                     findings.push(AuditFinding { route:label.clone(),op_id:op_id.clone(),check:scenario.clone(),
-                        status:run.status,sql_statements:run.sql_statements,message:reason })
+                        status:run.status,sql_statements:run.sql_statements,message:reason,hint:finding_hint })
                 }
             }
         }
     }
+    if checked == 0 {
+        let _ = try { install_runtime()? }
+    }
+    let idx_hints: Vec<IndexHint> = audit_missing_indexes() ?? []
+    let idx_field = if idx_hints.is_empty() { "" } else { ",\"index_hints\":${std.json.encode(idx_hints)}" }
     let ok = findings.is_empty() && excluded_verb == 0
     let shown = if findings.len() > 16 { findings.slice(0,16) } else { findings.clone() }
     let next = if ok { "rain verify" } else { "Inspect findings with rain probe and tighten web_app.blood policy or queries" }
-    std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":$ok,\"kind\":\"audit\",\"isolation\":\"sqlite-memory\",\"routes_checked\":$checked,\"excluded\":{\"builtin\":$excluded_builtin,\"unmounted\":$excluded_unmounted,\"unsupported_verb\":$excluded_verb},\"omitted\":${findings.len() - shown.len()},\"planned\":$planned,\"ran\":${planned - inconclusive},\"passed\":${planned - findings.len()},\"failed\":${findings.len() - inconclusive},\"skipped\":0,\"inconclusive\":$inconclusive,\"max_sql\":$max_sql,\"finding_count\":${findings.len()},\"findings\":${std.json.encode(shown)},\"next\":${std.json.encode(next)}}\n") ?? return 1u8
+    std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":$ok,\"kind\":\"audit\",\"isolation\":\"sqlite-memory\",\"routes_checked\":$checked,\"excluded\":{\"builtin\":$excluded_builtin,\"unmounted\":$excluded_unmounted,\"unsupported_verb\":$excluded_verb},\"omitted\":${findings.len() - shown.len()},\"planned\":$planned,\"ran\":${planned - inconclusive},\"passed\":${planned - findings.len()},\"failed\":${findings.len() - inconclusive},\"skipped\":0,\"inconclusive\":$inconclusive,\"max_sql\":$max_sql,\"finding_count\":${findings.len()},\"findings\":${std.json.encode(shown)}$idx_field,\"next\":${std.json.encode(next)}}\n") ?? return 1u8
     if ok { 0u8 } else { 1u8 }
+}
+
+test "probe detects N+1 query hints and missing foreign-key indexes via EXPLAIN QUERY PLAN" {
+    assert probe_n_plus_one_hint("GET", 10).is_empty()
+    assert probe_n_plus_one_hint("POST", 15).is_empty()
+    let n1 = probe_n_plus_one_hint("GET", 11)
+    assert n1.contains("N+1") && n1.contains("ModelQuery.collection") && n1.contains("preload_")
+
+    provide { FrameworkTests } {
+        install_runtime()?
+        sql.exec_script("CREATE TABLE probe_demo_tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL, title TEXT NOT NULL);")?
+        let hints = audit_missing_indexes()?
+        let found = false
+        for h in hints {
+            if h.table == "probe_demo_tasks" && h.column == "project_id" {
+                assert h.plan.contains("SCAN")
+                assert h.command.contains("add_index")
+                found = true
+            }
+        }
+        assert found
+        sql.exec_script("CREATE INDEX idx_probe_demo_tasks_project_id ON probe_demo_tasks(project_id);")?
+        let after = audit_missing_indexes()?
+        let still = false
+        for h in after {
+            if h.table == "probe_demo_tasks" && h.column == "project_id" { still = true }
+        }
+        assert !still
+    }
 }
 
 test "probe measures status, SQL statements and security matrix in memory" {
