@@ -790,6 +790,7 @@ priv fn ddl_candidate_columns(ddl: str) -> Vec<str> {
         if upper.starts_with("PRIMARY ") || upper.starts_with("FOREIGN ") || upper.starts_with("UNIQUE ") || upper.starts_with("CHECK ") || upper.starts_with("CONSTRAINT ") {
             continue
         }
+        if upper.contains("PRIMARY KEY") { continue }
         let col = first_sql_token(trimmed)
         if col.is_empty() || col == "id" || !valid_sql_ident(col) { continue }
         if (col.ends_with("_id") || upper.contains("REFERENCES ")) && !candidates.contains(col) {

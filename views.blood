@@ -580,10 +580,38 @@ priv fn parse_partial_args(
     .None
 }
 
+priv fn signup_form_outside_form(src: str) -> Option<u64> {
+    let pos = (try src.find("{+signup_form}")).ok() ?? return .None
+    let prefix = std.text.ascii_lower_str(src[..pos].clone())
+    let depth = 0i64
+    let i = 0u64
+    while i < prefix.len() {
+        if prefix[i..].starts_with("<form") {
+            let next = i + 5u64
+            if next >= prefix.len() || is_ascii_ws(prefix.byte(next)) || prefix.byte(next) == 62u8 {
+                depth += 1
+            }
+        } else if prefix[i..].starts_with("</form") {
+            let next = i + 6u64
+            if next >= prefix.len() || is_ascii_ws(prefix.byte(next)) || prefix.byte(next) == 62u8 {
+                if depth > 0 { depth -= 1 }
+            }
+        }
+        i += 1u64
+    }
+    if depth <= 0 { return .Some(pos) }
+    .None
+}
+
 // Parse one `.rain` file into a `ParsedTemplate` (Pass 1).
 priv fn parse_template(file: str, name: str, src: str, mut scripts: Vec<str>, mut styles: Vec<str>) -> ParseTemplateResult {
     if !valid_name(name) {
         return .Err(make_view_error(file, src, 0u64, "invalid_view_name", "Template filename must be a valid identifier"))
+    }
+    if name == "signin" {
+        if signup_form_outside_form(src) is .Some(pos) {
+            return .Err(make_view_error(file, src, pos, "signup_form_outside_form", "Place {+signup_form} inside <form> so the framework's <button formaction=\"/auth/register\"> submits the form"))
+        }
     }
     if (try src.find("\"#####")) is .Ok(pos) {
         return .Err(make_view_error(file, src, pos, "raw_delimiter_collision", "Template contains reserved raw-string delimiter \"#####"))
@@ -1378,6 +1406,9 @@ test "typed slots preserve compiled markup and reject unsafe contexts" {
     assert VIEW_HEADER.contains("pub fn view_attrs() -> html.Attrs")
     assert VIEW_HEADER.contains("pub fn view_url(raw: str) -> html.Url")
     assert VIEW_HEADER.contains("pub fn view_local_url(raw: str) -> html.Url")
+    // signin.rain must keep {+signup_form} inside <form> so formaction="/auth/register" works.
+    assert compile_view("signin", "<form method=\"post\" action=\"/auth/login\">{+csrf}<button>Sign in</button>{+signup_form}</form>").is_some()
+    assert compile_view("signin", "<form method=\"post\" action=\"/auth/login\">{+csrf}<button>Sign in</button></form>{+signup_form}").is_none()
     let code = compile_view("frame","<main>{+body}</main>{@title}") ?? ""
     assert code.contains("v_body: Markup")
     assert code.contains("with_capacity(13u64 + v_body.as_str().len() + v_title.len())")

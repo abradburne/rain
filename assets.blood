@@ -34,6 +34,43 @@ priv fn captured_stdout(args: Vec<str>) -> Option<str> needs { std.sys.Process }
     .None
 }
 
+priv fn invalid_rain_js_import(src: str) -> Option<str> {
+    let allowed: Vec<str> = ["RainError", "api", "isLiveChange", "newWriteKey", "paths"]
+    let parts = src.split("import")
+    for i in 1..parts.len() {
+        let seg = parts[i]
+        let close = std.text.split_once(seg, "}") ?? continue
+        let brace = std.text.split_once(close.before, "{") ?? continue
+        let tail = close.after.trim_start()
+        if !tail.starts_with("from") { continue }
+        let after_from = tail[4..].trim_start()
+        if !after_from.starts_with("'/assets/rain.js'") && !after_from.starts_with("\"/assets/rain.js\"") { continue }
+        for raw_item in brace.after.split(",") {
+            let item = raw_item.trim()
+            if item.is_empty() { continue }
+            let base = if (try std.text.split_once(item, " as ")) is .Ok(p) { p.before.trim() } else { item }
+            if !base.is_empty() && !allowed.contains(base) {
+                return .Some(base.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn unsafe_live_reload(src: str) -> bool {
+    let uses_live = src.contains("/live/") || src.contains("api.subscribe(")
+    if !uses_live { return false }
+    for marker in ["addEventListener('message'", "addEventListener(\"message\"", ".onmessage"] {
+        let parts = src.split(marker)
+        for i in 1..parts.len() {
+            let chunk = parts[i]
+            let end = if chunk.len() > 400 { chunk.floor_char_boundary(400) } else { chunk.len() }
+            if chunk[..end].contains("location.reload(") { return true }
+        }
+    }
+    false
+}
+
 priv fn verify_assets(fix: bool) -> AgentReport needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
     let files: Vec<str> = []
     asset_files("assets",mut files)?
@@ -44,7 +81,16 @@ priv fn verify_assets(fix: bool) -> AgentReport needs { std.sys.Fs, std.sys.Proc
         if captured_stdout(["node","--experimental-vm-modules","-e",PARSE_MODULE,file.clone()]).is_none() {
             return agent_error("asset_parse_failed","Check $file with Node 24 or later.","rain verify")
         }
-        if std.sys.Fs.read_text(file)?.contains("/assets/rain.js") { browser = true }
+        let js_src = std.sys.Fs.read_text(file)?
+        if js_src.contains("/assets/rain.js") {
+            browser = true
+            if invalid_rain_js_import(js_src) is .Some(bad) {
+                return agent_error("asset_invalid_import","Unknown import '$bad' from /assets/rain.js in $file. Import { api, newWriteKey, isLiveChange, paths, RainError } and call api.<operation>(...).","rain verify")
+            }
+        }
+        if unsafe_live_reload(js_src) {
+            return agent_error("asset_live_reload_loop","$file calls location.reload() with a /live WebSocket. Use Rain.fragment() or fetch() + DOM swap instead to avoid infinite reload loops on connect replay.","rain verify")
+        }
     }
     let templates: Vec<str> = []
     asset_files("views",mut templates)?
@@ -79,4 +125,14 @@ priv fn verify_assets(fix: bool) -> AgentReport needs { std.sys.Fs, std.sys.Proc
         }
     }
     AgentReport { status:0,body:r#"{"schema_version":1,"ok":true,"kind":"assets"}"# }
+}
+
+test "asset guardrails catch invalid rain.js imports and WebSocket reload loops" {
+    assert invalid_rain_js_import("import { api, newWriteKey, isLiveChange } from '/assets/rain.js';").is_none()
+    assert invalid_rain_js_import("import { api as client, paths, RainError } from \"/assets/rain.js\";").is_none()
+    assert invalid_rain_js_import("import { createBookmark, newWriteKey } from '/assets/rain.js';") == .Some("createBookmark")
+    assert !unsafe_live_reload("const ws = api.subscribe('me'); ws.addEventListener('message', () => fetch('/'));")
+    assert !unsafe_live_reload("btn.onclick = () => window.location.reload(); const ws = api.subscribe('me'); ws.addEventListener('message', () => fetch('/'));")
+    assert unsafe_live_reload("const ws = api.subscribe('me'); ws.addEventListener('message', () => window.location.reload());")
+    assert unsafe_live_reload("const ws = new WebSocket('/live/me'); ws.onmessage = () => location.reload();")
 }

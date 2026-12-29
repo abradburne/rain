@@ -185,7 +185,7 @@ priv fn verify_app(args: Vec<str>, history: Vec<Model>, models: Vec<Model>, cand
         } else if check == "test" || check == "check" {
             if !std.sys.Fs.exists("package.lock")? { return reject("Missing package.lock. Run blood pkg lock","missing_lock","blood pkg lock")? }
             if check == "check" {
-                let report = verify_types(detail, "", frozen, read_only_store)
+                let report = verify_types(detail, "", frozen, read_only_store, true)
                 if report.status != 0 { return write_agent(report)? }
             } else {
                 let test_cmd: Vec<str> = ["blood"]
@@ -262,12 +262,13 @@ priv struct StructuredFault {
 
 // Structured compiler check using capabilities.check_faults == 1.
 // Default output allowlists structural fields and type names; --detail adds bounded fix hints, args and notes.
-priv fn verify_types(include_detail: bool = false, slot: str = "", frozen: bool = false, read_only_store: bool = false) -> AgentReport needs { std.sys.Process, CompilerEnv } {
+priv fn verify_types(include_detail: bool = false, slot: str = "", frozen: bool = false, read_only_store: bool = false, allow_plain_check: bool = false) -> AgentReport needs { std.sys.Process, CompilerEnv } {
     let info = compiler_info()
     if !info.available {
         return agent_error(info.error_code,info.error_message,"blood --json --version")
     }
-    if !has_check_faults(info) {
+    let structured = has_check_faults(info)
+    if !structured && !allow_plain_check {
         return agent_error("compiler_capability_missing","Blood compiler does not advertise capabilities.check_faults == 1. Upgrade Blood to a compatible build.","blood check")
     }
     let argv: Vec<str> = ["blood"]
@@ -280,8 +281,23 @@ priv fn verify_types(include_detail: bool = false, slot: str = "", frozen: bool 
     command.stdout = .Capture
     command.stderr = .Capture
     let result = std.sys.Process.run_status(command) ?? return agent_error("check_runner_failed","Could not run Blood type checking.","blood check")
-    if result.status is .Code { code } { return type_result(result.stdout,code,include_detail) }
+    if result.status is .Code { code } {
+        if structured { return type_result(result.stdout,code,include_detail) }
+        return plain_check_result(result.stdout,code)
+    }
     agent_error("check_interrupted","Blood type checking exited abnormally.","blood check")
+}
+
+priv fn plain_check_result(output: str, exit_code: u8) -> AgentReport {
+    let doc = std.json.Doc.parse(output) ?? return agent_error("check_report_invalid","Malformed JSON from blood --json check. Run blood check directly.","blood check")
+    let root = doc.root()
+    let .Some(ok_node) = root.get("ok") else {
+        return agent_error("check_report_invalid","No consistent Blood check result. Run Blood directly.","blood check")
+    }
+    if ok_node.as_bool() == .Some(true) && exit_code == 0 {
+        return AgentReport { status:0, body:r#"{"schema_version":1,"ok":true,"kind":"check","fault_count":0,"check_mode":"plain"}"# }
+    }
+    agent_error("check_failed","Blood type checking failed. Run blood check for details.","blood check")
 }
 
 priv fn bounded_detail(raw: str, max_bytes: u64 = 512) -> str {
