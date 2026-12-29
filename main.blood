@@ -54,6 +54,7 @@ priv fn create(name: str, flags: Vec<str> = []) -> u8 needs { std.sys.Fs, std.sy
     std.sys.Fs.make_dir_all("$name/.agents/skills/rain")?
     std.sys.Fs.make_dir_all("$name/gen")?
     std.sys.write_text("$name/package.blood", feature_manifest(pkg_name,f))?
+    std.sys.write_text("$name/blood-lint.json", "{\"allow\":[\"unused_needs\",\"unused_fails\"]}\n")?
     std.sys.write_text("$name/rain.features",std.json.encode(flags))?
     std.sys.write_text("$name/main.blood", entry_source(false,f))?
     std.sys.write_text("$name/gen/rain_jobs.blood", JOBS_TEXT)?

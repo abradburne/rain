@@ -2371,6 +2371,20 @@ priv fn as_user(cookie: str, method: http.Method, path: str, body: str = "") -> 
     http.call_req(req)
 }
 
+pub fn test_user(name: str, password: str = "test-password-1234") -> str needs { http.App } {
+    let seed = fingerprint(name)
+    let body = "{\"name\":${std.json.encode(name)},\"password\":${std.json.encode(password)}}"
+    let req = http.TestReq.new(.Post, "/auth/register")
+        .header("Cookie", "rain_csrf=$seed")
+        .header("Content-Type", "application/json")
+        .header("X-CSRF-Token", csrf_token("", seed))
+        .body_text(body)
+    let res = http.call_req(req)
+    let tok = cookie_value(res.header("set-cookie") ?? "", "rain_session")
+    if tok.is_empty() { return "" }
+    "rain_session=$tok"
+}
+
 pub fn test_get(path: str, cookie: str = "") -> http.TestReq {
     let req = http.TestReq.new(.Get, path)
     if !cookie.is_empty() { req = req.header("Cookie", cookie) }
@@ -2384,6 +2398,22 @@ pub fn test_post_json(path: str, cookie: str, body: str, key: str = "") -> http.
     }
     if !key.is_empty() { req = req.header("Idempotency-Key", key) }
     req.body_text(body)
+}
+
+pub fn test_put_json(path: str, cookie: str, body: str) -> http.TestReq {
+    let req = http.TestReq.new(.Put, path).header("Content-Type", "application/json")
+    if !cookie.is_empty() {
+        req = req.header("Cookie", cookie).header("X-CSRF-Token", csrf_token(cookie_value(cookie, "rain_session"), ""))
+    }
+    req.body_text(body)
+}
+
+pub fn test_delete(path: str, cookie: str) -> http.TestReq {
+    let req = http.TestReq.new(.Delete, path)
+    if !cookie.is_empty() {
+        req = req.header("Cookie", cookie).header("X-CSRF-Token", csrf_token(cookie_value(cookie, "rain_session"), ""))
+    }
+    req
 }
 
 priv fn exercise_access() needs { sql.Db, Sessions, std.sys.Clock } fails { sql.Error } {

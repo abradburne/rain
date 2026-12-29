@@ -113,6 +113,18 @@ priv fn claim_job(queue: str, now: i64) -> Option<Job> needs { sql.Db } fails { 
     sql"UPDATE rain_jobs SET state='executing',attempt=attempt+1,lease_until=$lease,updated_at=$now WHERE id=(SELECT id FROM rain_jobs WHERE ($queue='' OR queue=$queue) AND attempt<max_attempts AND ((state IN ('available','retryable','scheduled') AND run_at<=$now) OR (state='executing' AND lease_until<=$now)) ORDER BY priority,run_at,id LIMIT 1 $lock) RETURNING *".returning_opt<Job>()?
 }
 
+// Claim one due job for out-of-transaction IO work (e.g. outbound HTTP, webhooks, email).
+// Call `renew_job` for long-running work, then finish with `complete_job(job, now, error)`.
+pub fn claim_next_job(queue: str, now: i64) -> Option<Job> needs { sql.Db } fails { sql.Error } {
+    claim_job(queue, now)?
+}
+
+// Complete or retry an out-of-transaction IO job. Pass empty `problem` on success;
+// non-empty `problem` schedules exponential backoff retry until `max_attempts`.
+pub fn complete_job(job: Job, now: i64, problem: str = "") -> bool needs { sql.Db } fails { sql.Error } {
+    finish_job(job, now, problem)?
+}
+
 // Stop before the next effect if the attempt lost ownership.
 pub fn renew_job(job: Job, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
     let id = job.id
