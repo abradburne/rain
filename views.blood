@@ -352,6 +352,10 @@ priv fn find_param_type(params: Vec<ViewParam>, name: str) -> Option<str> {
     .None
 }
 
+priv fn is_scalar_param_type(typ: str) -> bool {
+    typ == "str" || typ == "i64" || typ == "u64" || typ == "bool" || typ == "Markup" || typ == "html.Url"
+}
+
 // Parse `{@...}` inner expression into `(node_kind, blood_expr, cap_expr)`.
 priv fn parse_at_binding(
     file: str,
@@ -399,6 +403,9 @@ priv fn parse_at_binding(
         }
         if find_loop_var(blocks, head) is .Some(_) {
             return .Ok(val_kind, "l_${head}.${rest}", "")
+        }
+        if find_param_type(params, head) is .Some(ptyp) && !is_scalar_param_type(ptyp) {
+            return .Ok(val_kind, "v_${head}.${rest}", "")
         }
         return .Err(make_view_error(file, src, bpos, "invalid_binding_name", "Invalid binding name '$raw_inner'; dotted bindings require a loop variable or typed parameter"))
     }
@@ -885,6 +892,29 @@ priv fn parse_template(file: str, name: str, src: str, mut scripts: Vec<str>, mu
                     let top = blocks.len() - 1
                     blocks[top].has_else = true
                     nodes.push(ViewNode { kind:"else", text:"", expr:"", depth:top, offset:i })
+                } else if inner.starts_with("param ") || inner.starts_with("param\t") {
+                    if depth != 0 {
+                        return .Err(make_view_error(file, src, i, "invalid_block_syntax", "{#param name:Type} must appear at top level"))
+                    }
+                    let spec = inner[5..].trim().clone()
+                    let .Ok(pair) = try std.text.split_once(spec, ":") else {
+                        return .Err(make_view_error(file, src, i, "invalid_block_syntax", "Expected {#param name:Type}"))
+                    }
+                    let pname = pair.before.trim().clone()
+                    let raw_typ = pair.after.trim().clone()
+                    let ptyp = if raw_typ == "Url" { "html.Url" } else { raw_typ }
+                    let valid_typ = ptyp == "html.Url" || valid_name(ptyp)
+                    if !valid_name(pname) || !valid_typ {
+                        return .Err(make_view_error(file, src, i, "invalid_binding_name", "Invalid {#param $spec}; use ASCII identifiers"))
+                    }
+                    if !bind_param(mut params, pname, ptyp) {
+                        return .Err(make_view_error(file, src, i, "mixed_binding_kind", "Binding '$pname' is used with conflicting types"))
+                    }
+                    let next_i = end + 1
+                    if next_i < src.len() && src.byte(next_i) == 10u8 { next_i += 1 }
+                    i = next_i
+                    start = i
+                    continue
                 } else if inner.starts_with("if ") || inner.starts_with("if\t") {
                     let cond = inner[2..].trim().clone()
                     if cond.is_empty() {
@@ -911,6 +941,8 @@ priv fn parse_template(file: str, name: str, src: str, mut scripts: Vec<str>, mu
                             expr = "v_${vname}.${rest}"
                         } else if valid_name(head) && find_loop_var(blocks, head) is .Some(_) {
                             expr = "l_${head}.${rest}"
+                        } else if valid_name(head) && find_param_type(params, head) is .Some(ptyp) && !is_scalar_param_type(ptyp) {
+                            expr = "v_${head}.${rest}"
                         } else {
                             return .Err(make_view_error(file, src, i, "invalid_binding_name", "Condition '$target' references unknown loop variable '$head'"))
                         }
@@ -1558,6 +1590,22 @@ test "partials compose into one html.Buffer and reject unknown, cyclic, and mism
             assert list[0].1.contains("append_view_card(mut buf: html.Buffer, v_body: Markup, v_item: Ticket)")
             assert list[1].1.contains("append_view_card(mut buf, v_extra, l_ticket)")
             assert list[1].1.contains("view_list(v_extra: Markup, v_tickets: [Ticket])")
+        },
+        .Err(_) => { assert false },
+    }
+    // {#param item:BookmarkCard} declares a typed struct param once for dotted bindings, attributes, and {#if}.
+    let ps: Vec<str> = []
+    let pst: Vec<str> = []
+    match compile_view_set([
+        ("views/bookmark_card.rain", "bookmark_card", "{#param item:BookmarkCard}\n<article data-id=\"{@item.id:i64}\"><a href=\"{@item.safe_url:Url}\">{@item.title}</a>{#if item.is_starred}<span>*</span>{/if}</article>"),
+        ("views/library.rain", "library", "<section>{#each bookmarks:BookmarkCard as b}{>bookmark_card item=@b}{/each}</section>"),
+    ], mut ps, mut pst) {
+        .Ok(list) => {
+            assert list.len() == 2
+            assert list[0].1.contains("append_view_bookmark_card(mut buf: html.Buffer, v_item: BookmarkCard)")
+            assert list[0].1.contains("v_item.safe_url.as_str()")
+            assert list[0].1.contains("if v_item.is_starred {")
+            assert list[1].1.contains("append_view_bookmark_card(mut buf, l_b)")
         },
         .Err(_) => { assert false },
     }
