@@ -3988,6 +3988,7 @@ priv fn install_web() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.
     let debug_file = gen_path("rain_debug.blood")?
     let storage_file = gen_path("rain_storage.blood")?
     let content_file = gen_path("rain_content.blood")?
+    let tls_file = gen_path("rain_tls.blood")?
     let views_file = gen_path("rain_views.blood")?
     let contract_file = gen_path("rain_contract.blood")?
     let client_file = gen_path("rain_client.ts")?
@@ -4022,6 +4023,11 @@ priv fn install_web() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.
             if std.sys.Fs.exists(unused)? { return reject("Refusing to overwrite $unused")? }
         }
     }
+    if f.tls {
+        checks.push((tls_file.clone(), tls_source(f)))
+    } else if std.sys.Fs.exists(tls_file)? {
+        return reject("Refusing to overwrite $tls_file")?
+    }
     for (path, expected) in checks {
         if !install_file_ok(path, expected)? { return reject("Refusing to overwrite $path")? }
     }
@@ -4054,6 +4060,9 @@ priv fn install_web() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.
         std.sys.write_text("storage.blood",registry_source(f))?
         std.sys.write_text(storage_file,storage_source(f))?
         std.sys.write_text(content_file,CONTENT_TEXT)?
+    }
+    if f.tls {
+        std.sys.write_text(tls_file,tls_source(f))?
     }
     std.sys.write_text(web_file,expected_web)?
     ensure_manifest_deps(true)?

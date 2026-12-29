@@ -49,7 +49,7 @@ priv fn valid_dir_name(name: str) -> bool {
 
 priv fn create(name: str, flags: Vec<str> = []) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     if !valid_dir_name(name) || std.sys.Fs.exists(name)? { return reject("Use a new app directory name starting with a letter or underscore (letters, digits, '_' or '-')","invalid_directory","rain help new")? }
-    let .Some(f) = parse_features(flags) else { return reject("Expected --postgres, --storage, --s3 or --images","invalid_features","rain help new")? }
+    let .Some(f) = parse_features(flags) else { return reject("Expected --postgres, --storage, --s3, --images or --tls","invalid_features","rain help new")? }
     let pkg_name = name.replace("-", "_")
     std.sys.Fs.make_dir_all("$name/.agents/skills/rain")?
     std.sys.Fs.make_dir_all("$name/gen")?
@@ -122,6 +122,9 @@ priv fn check_runtime(models: str, quiet: bool, compact: bool = false) -> u8 nee
             owned.push("storage.blood")
             files.push(runtime_file(gen_path("rain_storage.blood")?,storage_source(f),"rain storage --source")?)
             files.push(runtime_file(gen_path("rain_content.blood")?,CONTENT_TEXT,"rain content --source")?)
+        }
+        if f.tls {
+            files.push(runtime_file(gen_path("rain_tls.blood")?,tls_source(f),"rain tls --source")?)
         }
         files.push(runtime_file(gen_path("rain_debug.blood")?,debug_source(f),"rain debug --source")?)
         for name in ["web_app.blood","debug.blood","web.json","views"] { owned.push(name.clone()) }
@@ -313,9 +316,13 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Std
         if !std.sys.Fs.exists("package.lock")? && run_blood(["pkg","lock"])? != 0 { return reject("Dependency resolution failed","lock_failed","blood pkg lock")? }
         return run_dev_app(["dev"])?
     }
+    if args.len() == 2 && args[0] == "tls" && args[1] == "--source" {
+        std.sys.Stdio.write_out(tls_source(features()?))?
+        return 0
+    }
     if args[0] == "storage" && !enabled { return reject("Install rain web first","web_required","rain help web")? }
-    if args[0] == "storage" || args[0] == "jobs" || (args.len() == 1 && args[0] == "build") {
-        let inspect = args[0] == "storage" || args[0] == "jobs"
+    if args[0] == "tls" || args[0] == "storage" || args[0] == "jobs" || (args.len() == 1 && args[0] == "build") {
+        let inspect = args[0] == "tls" || args[0] == "storage" || args[0] == "jobs"
         if inspect && !std.sys.Fs.exists("package.lock")? { return reject("Missing package.lock. Run blood pkg lock","missing_lock","blood pkg lock")? }
         if enabled && views(inspect,true)? != 0 { return 1 }
         if !std.sys.Fs.exists("package.lock")? && run_blood(["pkg","lock"])? != 0 { return reject("Dependency resolution failed","lock_failed","blood pkg lock")? }

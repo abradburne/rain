@@ -172,7 +172,7 @@ priv fn strip_gen_prefix(file: str) -> str {
 priv fn is_framework_file(file: str) -> bool {
     let f = strip_gen_prefix(file)
     f == "rain_web.blood" || f == "rain_generated.blood" || f == "rain_views.blood" || f == "rain_contract.blood" ||
-        f == "rain_jobs.blood" || f == "rain_content.blood" || f == "rain_storage.blood" ||
+        f == "rain_jobs.blood" || f == "rain_content.blood" || f == "rain_storage.blood" || f == "rain_tls.blood" ||
         f == "rain_debug.blood" || file.starts_with("gen/") || file.starts_with("std/") || file.starts_with(".blood/")
 }
 
@@ -200,7 +200,7 @@ priv fn framework_primitive(call: CalleeSite) -> str {
             if t == "app.$p" { return p.clone() }
         }
     }
-    if file == "rain_storage.blood" {
+    if file == "rain_storage.blood" || file == "rain_tls.blood" {
         for p in ["begin_upload","verify_upload","resume_upload","write_part","image_variant","prepare_file"] {
             if t == "app.$p" { return p.clone() }
         }

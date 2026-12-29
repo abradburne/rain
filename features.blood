@@ -6,10 +6,11 @@ priv struct Features {
     storage: bool = false
     s3: bool = false
     images: bool = false
+    tls: bool = false
 }
 
 priv fn full_features() -> Features {
-    Features { postgres:true, storage:true, s3:true, images:true }
+    Features { postgres:true, storage:true, s3:true, images:true, tls:false }
 }
 
 priv fn parse_features(flags: Vec<str>) -> Option<Features> {
@@ -19,6 +20,7 @@ priv fn parse_features(flags: Vec<str>) -> Option<Features> {
         else if flag == "--storage" { f.storage = true }
         else if flag == "--s3" { f.s3 = true }
         else if flag == "--images" { f.images = true }
+        else if flag == "--tls" { f.tls = true }
         else { return .None }
     }
     if f.images || f.s3 { f.storage = true }
@@ -38,6 +40,8 @@ priv fn feature_manifest(name: str, f: Features) -> str {
     for line in MANIFEST_TEXT.split("\n") {
         if !f.postgres && line.contains("\"sql.pg\"") { continue }
         if !f.images && line.contains("\"image\"") { continue }
+        if !f.tls && (line.contains("name: \"tls\"") || line.contains("name: \"http.tls\"")) { continue }
+        if f.tls && line.contains("via: [\"http\", \"tls\"]") { continue }
         if !line.is_empty() { output.push("$line\n") }
     }
     output.replace("APPNAME",name)
@@ -59,6 +63,12 @@ priv fn entry_source(web: bool, f: Features) -> str {
         }
         let checkpoint ="#)
     }
+    if web && f.tls {
+        src = src.replace("std.sys.Random, std.sys.Fs } fails { sql.Error } {","std.sys.Random, std.sys.Fs, http.Client } fails { sql.Error } {")
+            .replace("} else if !args.is_empty() && args[0] == \"jobs\" {","} else if !args.is_empty() && args[0] == \"tls\" {\n        return tls_cli(args)?\n    } else if !args.is_empty() && args[0] == \"jobs\" {")
+            .replace("args[0] != \"jobs\"","args[0] != \"jobs\" && args[0] != \"tls\"")
+            .replace("run_app(args,dev,production)?","provide { std.tasks.Tasks = std.tasks.PoolTasks, http.tls.Live, http.DnsLookup, http.Client.Live } { run_app(args,dev,production)? }")
+    }
     if f.postgres { return src }
     src = src.replace("PostgreSQL or an absolute RAIN_DB","an absolute RAIN_DB")
     src = omit_section(src,"        if url is .Some(value) {\n            let pg_tls_ok","        if (env !=")
@@ -76,10 +86,18 @@ priv fn entry_source(web: bool, f: Features) -> str {
 }
 
 priv fn web_source(f: Features) -> str {
-    if f.storage { return WEB_RUNTIME_TEXT.clone() }
-    WEB_RUNTIME_TEXT.replace("DatabaseStorage, ","").replace("Storage, ","")
-        .replace("content_ready()? && ","").replace("    content_schema()?\n","")
-        .replace("max_body: UPLOAD_LIMIT","max_body: 65536")
+    let src = if f.storage { WEB_RUNTIME_TEXT.clone() } else {
+        WEB_RUNTIME_TEXT.replace("DatabaseStorage, ","").replace("Storage, ","")
+            .replace("content_ready()? && ","").replace("    content_schema()?\n","")
+            .replace("max_body: UPLOAD_LIMIT","max_body: 65536")
+    }
+    if f.tls {
+        src = src.replace("priv fn web_schema() needs { sql.Db } fails { sql.Error } {\n","priv fn web_schema() needs { sql.Db } fails { sql.Error } {\n    tls_schema()?\n")
+            .replace("web_ready()? && ","tls_ready()? && web_ready()? && ")
+            .replace(r#"let instance = "${std.enc.hex_str(std.sys.Random.bytes(8) ?? [])}-$port""#,r#"if serve_tls_if_configured(dev, production, host, recording)? { return }
+    let instance = "${std.enc.hex_str(std.sys.Random.bytes(8) ?? [])}-$port""#)
+    }
+    src
 }
 
 priv fn debug_source(f: Features) -> str {
@@ -137,6 +155,11 @@ priv fn storage_source(f: Features) -> str {
     src
 }
 
+priv fn tls_source(f: Features) -> str {
+    if f.storage { return TLS_RUNTIME_TEXT.clone() }
+    TLS_RUNTIME_TEXT.replace("Storage, ","")
+}
+
 priv fn runtime_targets(models: str, web: bool, f: Features) -> Vec<(str,str)> needs { std.sys.Fs } fails { std.sys.IoError } {
     let targets: Vec<(str,str)> = [(gen_path(FILE)?,models.clone()),(gen_path("rain_jobs.blood")?,jobs_source(web,f))]
     if web {
@@ -144,6 +167,9 @@ priv fn runtime_targets(models: str, web: bool, f: Features) -> Vec<(str,str)> n
         if f.storage {
             targets.push((gen_path("rain_storage.blood")?,storage_source(f)))
             targets.push((gen_path("rain_content.blood")?,CONTENT_TEXT.clone()))
+        }
+        if f.tls {
+            targets.push((gen_path("rain_tls.blood")?,tls_source(f)))
         }
         targets.push((gen_path("rain_debug.blood")?,debug_source(f)))
     }
@@ -186,6 +212,9 @@ priv fn set_features(history: Vec<Model>, flags: Vec<str>) -> u8
         for path in ["storage.blood",gen_path("rain_storage.blood")?,gen_path("rain_content.blood")?] {
             std.sys.Fs.remove(path)?
         }
+    }
+    if web && old.tls && !next.tls && std.sys.Fs.exists(gen_path("rain_tls.blood")?)? {
+        std.sys.Fs.remove(gen_path("rain_tls.blood")?)?
     }
     std.sys.Fs.write_atomic("main.blood",std.bytes.of_str(entry_source(web,next)))?
     std.sys.Fs.write_atomic("package.blood",std.bytes.of_str(package))?
