@@ -1598,11 +1598,11 @@ priv fn unauthorized() -> http.Response { http.Response.error_json(401,"unauthen
 
 priv fn registration_form(mode: str) -> Markup {
     if mode != "open" && mode != "invite" { return Markup.empty() }
-    let buf = html.Buffer.with_capacity(200u64)
+    let buf = html.Buffer.with_capacity(240u64)
     if mode == "invite" {
-        buf.raw_trusted(r#"<label>Invitation for new accounts<input name="invitation" type="password" autocomplete="off" maxlength="64"></label>"#)
+        buf.raw_trusted(r#"<label class="rain-invite-field">Invitation for new accounts<input name="invitation" type="password" autocomplete="off" maxlength="64"></label>"#)
     }
-    buf.raw_trusted(r#"<button formaction="/auth/register" value="register">Create account</button>"#)
+    buf.raw_trusted(r#"<button class="rain-register-btn" formaction="/auth/register" value="register">Create account</button>"#)
     Markup.from_safe(buf.finish())
 }
 

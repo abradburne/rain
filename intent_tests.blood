@@ -147,3 +147,27 @@ test "add_slice emits write_response_status for non-201 idempotent routes and x-
         assert route.status == 0 && route.body.contains("x-rain-idempotency-secret")
     }
 }
+
+test "add_search_index generates scoped ranked search helpers and rejects non-string fields" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
+        std.sys.Fs.make_dir_all("gen")?
+        std.sys.Fs.make_dir_all("views")?
+        std.sys.write_text("gen/rain_generated.blood",generate([]))?
+        std.sys.write_text("web.json",WEB_SPEC)?
+        std.sys.write_text("gen/rain_web.blood",WEB_RUNTIME_TEXT)?
+        std.sys.write_text("web_app.blood",WEB_POLICY_TEXT)?
+        std.sys.write_text("jobs.blood",WORKERS_TEXT)?
+        std.sys.write_text("views/home.rain","<h1>Home</h1>")?
+
+        let payload = r#"[{"op":"add_model","name":"Note","fields":["owner_id:integer","title:string","body:string"]},{"op":"add_search_index","model":"Note","fields":["title","body"],"scope":"owner_id"}]"#
+        assert cli(["intent","apply",payload])? == 0
+        assert std.sys.Fs.exists("slices/search_notes.blood")?
+        let src = std.sys.Fs.read_text("slices/search_notes.blood")?
+        assert src.contains("CREATE TABLE IF NOT EXISTS notes_search")
+        assert src.contains("priv fn upsert_notes_search(row: Note)")
+        assert src.contains("priv fn search_notes_ids(scope_val: i64, raw_query: str, limit: i64 = 50)")
+        // Reject integer field in search fields list
+        let bad = r#"[{"op":"add_search_index","model":"Note","fields":["owner_id"]}]"#
+        assert cli(["intent","plan",bad])? != 0
+    }
+}
