@@ -2,6 +2,31 @@
 
 All notable changes to Rain are documented in this file.
 
+## v0.0.7 — 2026-12-29
+
+A single-binary HTTPS, IO-worker, and real-world DX release shaped by building and load-testing [Shelf](https://github.com/abradburne/rain) (~58k req/s raw, 2.8k–4.1k req/s authenticated SSR/API, 1.9k writes/s in 34 MiB RAM on Blood 0.0.25).
+
+### Added
+- **Built-In Pure-Blood TLS 1.3 & ACME v2 (`--tls`)** (`tls.blood` → `gen/rain_tls.blood`):
+  - Opt-in `--tls` feature flag (`rain new app --tls`, `rain features set --tls`, `rain tls --source`) adds pure-Blood TLS 1.3 termination (`http.BoundServer.run_tls` + `Strict-Transport-Security`), RFC 8555 ACME v2 client (RFC 4648 `base64url`, RFC 7638 P-256 JWK thumbprint, RFC 7515/7518 `ES256` JWS, PKCS#8 PEM, RFC 2986 PKCS#10 CSR with SAN), HTTP-01 challenge responder (`/.well-known/acme-challenge/{token}` + `301` redirect), durable `rain_tls_certs` / `rain_acme_challenges` tables, and `./rain-app tls status|self-signed|renew [DOMAIN]`.
+  - `rain deploy` automatically emits `CapabilityBoundingSet=CAP_NET_BIND_SERVICE` and `AmbientCapabilities=CAP_NET_BIND_SERVICE` in `deploy/rain-web.service` when `--tls` is enabled.
+- **Out-of-Transaction IO Job Primitives (`jobs.blood`)**:
+  - Exposed `pub fn claim_next_job(queue, now)` and `pub fn complete_job(job, now, problem)` alongside `renew_job` so outbound HTTP/webhook/email workers run network I/O outside `sql.tx_write` while keeping full durable leasing, exponential backoff retries, deduplication, and `rain metrics`.
+- **1-Line `WebTests` Helpers (`web.blood`)**:
+  - Added `test_user(name, password)`, `test_put_json(path, cookie, body)`, and `test_delete(path, cookie)` alongside `test_get` and `test_post_json`.
+- **Zero-Noise `blood lint` Default (`rain new`)**:
+  - New scaffolds include `blood-lint.json` (`{"allow":["unused_needs","unused_fails"]}`) so uniform framework hooks and slices lint cleanly out of the box.
+- **Live-Build View, Asset & Audit Guardrails**:
+  - `views.blood`: fails closed (`signup_form_outside_form`) if `{+signup_form}` in `views/signin.rain` is placed outside `<form>`.
+  - `assets.blood`: validates named imports from `/assets/rain.js` (`asset_invalid_import`) and catches `location.reload()` inside `/live/*` WebSocket `message` handlers (`asset_live_reload_loop`).
+  - `debug.blood`: `audit_missing_indexes` skips `PRIMARY KEY` columns in `sqlite_master` DDL.
+  - `verify.blood`: `rain verify` falls back cleanly to plain `blood --json check` on stock Blood `0.0.25` while `rain_check` MCP retains strict `check_faults == 1` gating.
+
+### Fixed
+- **Backwards-compatible `rain_generated.blood` header**: Parses `// rain 0.0.1 ` through `// rain 0.0.7 `.
+
+---
+
 ## v0.0.6 — 2026-12-28
 
 A Blood `0.0.25` ecosystem, verification, and diagnostics release adopting first-party `pkg/html`, `pkg/verify` finite-state model checking, native fuzzing, stock `blood show --callers` affected-test selection, dead-code/lint automation, and SQLite query-plan index hints.

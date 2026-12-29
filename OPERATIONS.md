@@ -1,4 +1,4 @@
-# Operating Rain 0.0.6
+# Operating Rain 0.0.7
 
 Run `rain deploy --check` and `rain release` in a trusted checkout. Keep the asset manifest and verification receipt with the binary. Compare packaged assets before serving traffic. Use Node 24 for module checks. Import `/assets/rain.js` from your browser entry point and run `rain verify --fix` to regenerate it from the public client. Full web verification runs asset checks and isolated route audits. A configured `tests/browser.mjs` receives the app binary path and must exit nonzero on failure. Check the browser status when handing off.
 
