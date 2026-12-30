@@ -4,11 +4,9 @@ Package {
     ffi: Ffi {}
     deps: [
         Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
     ]
     test_deps: [
         Dep { name: "verify", source: .Blood, caps: [] }
-    ]
-    grants: [
-        Grant { via: ["watch", "walk"], caps: [.Env, .Fs], allow_ffi: true }
     ]
 }
