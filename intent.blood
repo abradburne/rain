@@ -643,7 +643,10 @@ priv fn intent_command(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) 
 
     let files: Vec<str> = []
     let slice_files: Vec<str> = []
-    if schema_changed { files.push(gen_file.clone()) }
+    if schema_changed {
+        files.push(SCHEMA_FILE.clone())
+        files.push(gen_file.clone())
+    }
     if contract_changed { files.push("web.json") }
     for (sfile, _) in pending_slices {
         files.push(sfile.clone())

@@ -2,6 +2,7 @@ namespace rain
 
 test "intent plan and apply batch schema and route ops with optimistic rev check" {
     provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
+        std.sys.write_text(SCHEMA_FILE,encode_schema_history([]))?
         std.sys.write_text(FILE,generate([]))?
         std.sys.write_text("web.json",WEB_SPEC)?
         std.sys.write_text("rain_web.blood",WEB_RUNTIME_TEXT)?
@@ -44,6 +45,7 @@ test "intent plan and apply batch schema and route ops with optimistic rev check
 
 test "typed add_slice creates co-located slice file, typed schemas, collection and dispatcher" {
     provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
+        std.sys.write_text(SCHEMA_FILE,encode_schema_history([]))?
         std.sys.write_text(FILE,generate([]))?
         std.sys.write_text("web.json",WEB_SPEC)?
         std.sys.write_text("rain_web.blood",WEB_RUNTIME_TEXT)?
@@ -103,6 +105,7 @@ test "standard gen/ layout writes slices under slices/ and generated outputs und
     provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
         std.sys.Fs.make_dir_all("gen")?
         std.sys.Fs.make_dir_all("views")?
+        std.sys.write_text(SCHEMA_FILE,encode_schema_history([]))?
         std.sys.write_text("gen/rain_generated.blood",generate([]))?
         std.sys.write_text("web.json",WEB_SPEC)?
         std.sys.write_text("gen/rain_web.blood",WEB_RUNTIME_TEXT)?
@@ -126,6 +129,7 @@ test "standard gen/ layout writes slices under slices/ and generated outputs und
 
 test "add_slice emits write_response_status for non-201 idempotent routes and x-rain-idempotency-secret for secret_response" {
     provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
+        std.sys.write_text(SCHEMA_FILE,encode_schema_history([]))?
         std.sys.write_text(FILE,generate([]))?
         std.sys.write_text("web.json",WEB_SPEC)?
         std.sys.write_text("rain_web.blood",WEB_RUNTIME_TEXT)?
@@ -152,6 +156,7 @@ test "add_search_index generates scoped ranked search helpers and rejects non-st
     provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
         std.sys.Fs.make_dir_all("gen")?
         std.sys.Fs.make_dir_all("views")?
+        std.sys.write_text(SCHEMA_FILE,encode_schema_history([]))?
         std.sys.write_text("gen/rain_generated.blood",generate([]))?
         std.sys.write_text("web.json",WEB_SPEC)?
         std.sys.write_text("gen/rain_web.blood",WEB_RUNTIME_TEXT)?

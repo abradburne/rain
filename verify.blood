@@ -45,6 +45,12 @@ priv fn auto_fix_local(history: Vec<Model>, models: Vec<Model>, web: bool) -> Op
     let staged: Vec<FileBackup> = []
     let f = features()?
     if web && std.sys.Fs.exists("views")? && stage_refresh(f,mut staged)? != 0 { return .None }
+    let expected_schema = encode_schema_history(history)
+    let current_schema = if std.sys.Fs.exists(SCHEMA_FILE)? { std.sys.Fs.read_text(SCHEMA_FILE)? } else { "" }
+    if current_schema != expected_schema {
+        std.sys.Fs.write_atomic(SCHEMA_FILE, std.bytes.of_str(expected_schema))?
+        applied.push("schema_history:$SCHEMA_FILE")
+    }
     let targets = runtime_targets(generate(history),web,f)?
     for (path, expected) in targets {
         let current = if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { "" }

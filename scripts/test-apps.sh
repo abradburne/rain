@@ -62,6 +62,11 @@ crud() {
     same gen/rain_generated.blood models
     same gen/rain_jobs.blood jobs
     migrate_twice
+    rm -rf gen
+    step "$rain" upgrade
+    same gen/rain_generated.blood models
+    same gen/rain_jobs.blood jobs
+    migrate_twice
     step blood --slot crud check
     step blood --slot crud lint main.blood gen/rain_generated.blood
 }
@@ -97,6 +102,12 @@ web() {
     same gen/rain_debug.blood debug
     step "$rain" views --check
     [ -f gen/rain_views.blood ] && [ -f gen/rain_contract.blood ]
+    step "$rain" client --check
+    migrate_twice
+    rm -rf gen
+    step "$rain" upgrade
+    step "$rain" runtime --check
+    step "$rain" views --check
     step "$rain" client --check
     migrate_twice
     step blood --slot web check

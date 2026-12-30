@@ -74,6 +74,7 @@ test "readme API, web, views, intent plan, context, and graph workflow stays exe
         std.sys.write_text("package.blood", feature_manifest("studio", f))?
         std.sys.write_text("main.blood", entry_source(false, f))?
         std.sys.write_text("rain.features", "[]")?
+        std.sys.write_text(SCHEMA_FILE, encode_schema_history([]))?
         std.sys.write_text("gen/$FILE", generate([]))?
         std.sys.write_text("gen/rain_jobs.blood", jobs_source(false, f))?
 

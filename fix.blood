@@ -109,15 +109,24 @@ priv fn collect_fixes(models: Vec<Model>, history: Vec<Model>, staged: Vec<FileB
     let web_file = gen_path("rain_web.blood")?
     let client_file = gen_path("rain_client.ts")?
     let has_web = std.sys.Fs.exists(web_file)?
-    if has_spec != has_web {
+    if has_web && !has_spec {
         fixes.push(FixAction {
             code:"incomplete_web", target:"web.json", effect:"source_edit", auto_safe:false,
             command:"rain runtime --check",
-            message:"web.json and $web_file must both exist or both be absent.",
+            message:"web.json is required when $web_file is present.",
         })
         return fixes
     }
-    let web = has_web
+    let web = has_spec
+    let expected_schema = encode_schema_history(history)
+    let current_schema = if std.sys.Fs.exists(SCHEMA_FILE)? { std.sys.Fs.read_text(SCHEMA_FILE)? } else { "" }
+    if current_schema != expected_schema {
+        fixes.push(FixAction {
+            code:"schema_history", target:SCHEMA_FILE.clone(), effect:"local_regen", auto_safe:true,
+            command:"rain upgrade",
+            message:"Canonical schema file $SCHEMA_FILE is missing or out of date.",
+        })
+    }
     let runtime_targets = runtime_targets(generate(history),web,features()?)?
     for (path, expected) in runtime_targets {
         let current = if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { "" }
@@ -195,7 +204,7 @@ priv fn fix_command(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -> 
         let _ = emit("{\"schema_version\":1,\"ok\":$ok,\"kind\":\"fix_lint\",\"lint\":${std.json.encode(report)},\"next\":${std.json.encode(next)}}")?
         return if ok { 0u8 } else { 1u8 }
     }
-    let web = std.sys.Fs.exists(gen_path("rain_web.blood")?)? && std.sys.Fs.exists("web.json")?
+    let web = std.sys.Fs.exists("web.json")?
     let staged: Vec<FileBackup> = []
     if web && std.sys.Fs.exists("views")? && stage_refresh(features()?,mut staged)? != 0 { return 1 }
     let fixes = collect_fixes(models,history,staged)?
@@ -211,14 +220,19 @@ priv fn fix_command(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) -> 
     }
 
     let applied: Vec<str> = []
+    let need_schema = false
     let need_runtime = false
     let need_views = false
     let need_crud_client = false
     for f in fixes {
         if !f.auto_safe { continue }
-        if f.code == "runtime_drift" { need_runtime = true; applied.push("${f.code}:${f.target}") }
+        if f.code == "schema_history" { need_schema = true; applied.push("${f.code}:${f.target}") }
+        else if f.code == "runtime_drift" { need_runtime = true; applied.push("${f.code}:${f.target}") }
         else if f.code == "stale_views" || (web && f.code == "stale_client") { need_views = true; applied.push("${f.code}:${f.target}") }
         else if !web && f.code == "stale_client" { need_crud_client = true; applied.push("${f.code}:${f.target}") }
+    }
+    if need_schema {
+        std.sys.Fs.write_atomic(SCHEMA_FILE, std.bytes.of_str(encode_schema_history(history)))?
     }
     if need_runtime {
         let targets = runtime_targets(generate(history),web,features()?)?

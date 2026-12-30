@@ -1,5 +1,42 @@
 namespace rain
 
+priv const SCHEMA_FILE: str = "rain.schema"
+
+@derive(std.Json)
+priv struct SchemaFile {
+    schema_version: u64 = 1,
+    history: Vec<Model> = [],
+}
+
+priv enum HistoryLoad {
+    Loaded(Vec<Model>, bool),
+    NotInApp,
+    Invalid,
+}
+
+priv fn encode_schema_history(history: Vec<Model>) -> str {
+    std.json.encode(SchemaFile { schema_version: 1, history: history.clone() })
+}
+
+priv fn parse_schema_history(raw: str) -> Option<Vec<Model>> {
+    let parsed = std.json.decode<SchemaFile>(raw) ?? return .None
+    if parsed.schema_version != 1 { return .None }
+    .Some(parsed.history)
+}
+
+priv fn load_schema_history() -> HistoryLoad needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if std.sys.Fs.exists(SCHEMA_FILE)? {
+        let raw = std.sys.Fs.read_text(SCHEMA_FILE)?
+        let .Some(history) = parse_schema_history(raw) else { return .Invalid }
+        return .Loaded(move history, true)
+    }
+    let gen_file = gen_path(FILE)?
+    if !std.sys.Fs.exists(gen_file)? { return .NotInApp }
+    let old = std.sys.Fs.read_text(gen_file)?
+    let .Some(history) = parse_generated_history(old) else { return .Invalid }
+    .Loaded(move history, false)
+}
+
 @derive(std.Json)
 priv struct Step {
     version: u64,

@@ -120,6 +120,7 @@ test "long projections split at the byte budget without a partial item" {
 test "generate dry run summarizes CRUD deltas and never exposes internal web endpoints" {
     provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
         let original = generate([])
+        std.sys.write_text(SCHEMA_FILE,encode_schema_history([]))?
         std.sys.write_text(FILE,original)?
         let preview: Vec<str> = ["generate","model","Book","title:string","--dry-run","--brief"]
         assert cli(preview)? == 0
@@ -144,6 +145,7 @@ test "generate dry run summarizes CRUD deltas and never exposes internal web end
 
 test "scoped verification fails on generated drift with a small recovery command" {
     provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
+        std.sys.write_text(SCHEMA_FILE,encode_schema_history([]))?
         std.sys.write_text(FILE,generate([]))?
         std.sys.write_text("rain_jobs.blood","modified")?
         assert cli(["verify","--plan","rain_client.ts"])? == 0
@@ -164,6 +166,7 @@ test "unique indexes leave the CRUD OpenAPI contract unchanged" {
     provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
         let models: Vec<Model> = [Model { name:"Book",fields:["title:string"] }]
         let source = generate(models)
+        std.sys.write_text(SCHEMA_FILE,encode_schema_history(models))?
         std.sys.write_text(FILE,source)?
         assert cli(["generate","unique","Book","title","--dry-run","--brief"])? == 0
         let preview = std.sys.Stdio.Capture.stdout_text()?
@@ -176,6 +179,7 @@ test "a regular index preview leaves the contract and migration history alone" {
     provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
         let models: Vec<Model> = [Model { name:"Book",fields:["title:string"] }]
         let source = generate(models)
+        std.sys.write_text(SCHEMA_FILE,encode_schema_history(models))?
         std.sys.write_text(FILE,source)?
         assert cli(["generate","index","Book","title","id","--dry-run","--brief"])? == 0
         let preview = std.sys.Stdio.Capture.stdout_text()?

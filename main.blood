@@ -56,6 +56,7 @@ priv fn create(name: str, flags: Vec<str> = []) -> u8 needs { std.sys.Fs, std.sy
     std.sys.write_text("$name/package.blood", feature_manifest(pkg_name,f))?
     std.sys.write_text("$name/blood-lint.json", "{\"allow\":[\"unused_needs\",\"unused_fails\"]}\n")?
     std.sys.write_text("$name/rain.features",std.json.encode(flags))?
+    std.sys.write_text("$name/$SCHEMA_FILE", encode_schema_history([]))?
     std.sys.write_text("$name/main.blood", entry_source(false,f))?
     std.sys.write_text("$name/gen/rain_jobs.blood", JOBS_TEXT)?
     std.sys.write_text("$name/jobs.blood", WORKERS_TEXT)?
@@ -115,7 +116,7 @@ priv fn check_runtime(models: str, quiet: bool, compact: bool = false) -> u8 nee
     let f = features()?
     let files: Vec<RuntimeFile> = [runtime_file(gen_path(FILE)?,models,"rain models --source")?,
         runtime_file(gen_path("rain_jobs.blood")?,jobs_source(web,f),"rain jobs --source")?]
-    let owned: Vec<str> = ["jobs.blood","models.blood","main.blood"]
+    let owned: Vec<str> = [SCHEMA_FILE.clone(),"jobs.blood","models.blood","main.blood"]
     if web {
         files.push(runtime_file(web_file,web_source(f),"rain web --source")?)
         if f.storage {
@@ -150,6 +151,7 @@ priv fn check_runtime(models: str, quiet: bool, compact: bool = false) -> u8 nee
 
 test "runtime check reports generated drift without changing app files" {
     provide { std.sys.MemFs, std.sys.SystemStdio } {
+        std.sys.write_text(SCHEMA_FILE,encode_schema_history([]))?
         std.sys.write_text(FILE,"sample")?
         for file in ["jobs.blood","models.blood","main.blood"] { std.sys.write_text(file,"custom")? }
         assert check_runtime("sample",true)? == 1
@@ -167,15 +169,23 @@ priv fn upgrade_runtime(history: Vec<Model>, dry: bool) -> u8 needs { std.sys.Fs
     let has_spec = std.sys.Fs.exists("web.json")?
     let web_file = gen_path("rain_web.blood")?
     let has_web = std.sys.Fs.exists(web_file)?
-    if has_spec != has_web {
-        return reject("The web runtime and web.json must both be present before upgrading.","incomplete_web","rain runtime --check")?
+    if has_web && !has_spec {
+        return reject("The web runtime requires web.json before upgrading.","incomplete_web","rain runtime --check")?
     }
-    let web = has_web
+    let web = has_spec
     let f = features()?
     let staged: Vec<FileBackup> = []
     if web && std.sys.Fs.exists("views")? && stage_refresh(f,mut staged)? != 0 { return 1 }
     let targets = runtime_targets(generate(history),web,f)?
     let updated: Vec<str> = []
+    let expected_schema = encode_schema_history(history)
+    let current_schema = if std.sys.Fs.exists(SCHEMA_FILE)? { std.sys.Fs.read_text(SCHEMA_FILE)? } else { "" }
+    if current_schema != expected_schema {
+        if !dry {
+            std.sys.Fs.write_atomic(SCHEMA_FILE, std.bytes.of_str(expected_schema))?
+        }
+        updated.push(SCHEMA_FILE.clone())
+    }
     for (path, expected) in targets {
         let current = if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { "" }
         if current != expected {
@@ -246,9 +256,12 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Std
     if (args == ["fix","--apply"] || args == ["upgrade"] || args == ["release"] ||
         (args.len() >= 2 && args[0] == "features" && args[1] == "set")) && interrupted_edit()? { return 1 }
     let gen_file = gen_path(FILE)?
-    if !std.sys.Fs.exists(gen_file)? { return reject("Run from a Rain app root. See rain help","not_in_app","rain help")? }
-    let old = std.sys.Fs.read_text(gen_file)?
-    let history = parse_generated_history(old) ?? return reject("Invalid Rain header or model metadata","invalid_history","rain help models")?
+    let (history, from_schema) = match load_schema_history()? {
+        .Loaded(h, s) => (move h, s),
+        .NotInApp => return reject("Run from a Rain app root. See rain help","not_in_app","rain help")?,
+        .Invalid => return reject("Invalid Rain schema history","invalid_history","rain help models")?,
+    }
+    let old = if std.sys.Fs.exists(gen_file)? { std.sys.Fs.read_text(gen_file)? } else { "" }
     let .Some(models) = project(history) else { return reject("Invalid migration history","invalid_history","rain help models")? }
     let f = features()?
     if args.len() >= 2 && args[0] == "features" && args[1] == "set" { return set_features(history,[args[i].clone() for i in 2..args.len()])? }
@@ -270,7 +283,7 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Std
         return fix_command(args,models,history)?
     }
     if args.len() == 2 && args[0] == "runtime" && args[1] == "--check" { return check_runtime(generate(history),false)? }
-    if generate(history) != old { return reject("Generated code differs. Run rain upgrade to refresh generated files while preserving migration history","generated_drift","rain upgrade")? }
+    if !from_schema || generate(history) != old { return reject("Generated code differs. Run rain upgrade to refresh generated files while preserving migration history","generated_drift","rain upgrade")? }
     if args[0] == "context" { return write_agent(context(args,models,history)?)? }
     if args[0] == "graph" { return write_agent(graph_command(args,models,history)?)? }
     if args[0] == "intent" { return intent_command(args,models,history)? }
@@ -419,6 +432,7 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Std
         let changes = compare_shapes(before.shapes,proposed.shapes)
         return emit("$result,\"client_comparison\":${std.json.encode(changes)}}")?
     }
+    std.sys.Fs.write_atomic(SCHEMA_FILE, std.bytes.of_str(encode_schema_history(history)))?
     ensure_parent_dir(gen_file)?
     std.sys.Fs.write_atomic(gen_file, std.bytes.of_str(generate(history)))?
     emit("{\"schema_version\":1,\"ok\":true,\"changed\":true,\"contract_scope\":\"$scope\",\"public_routes_changed\":$changed,\"migration\":${std.json.encode(next)},\"file\":\"$gen_file\",\"next\":\"rain test --brief\"}")?
@@ -433,7 +447,7 @@ priv fn step_if_valid(history: Vec<Model>, m: Model) -> Option<Step> {
 
 priv fn cli_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, CompilerEnv } fails { std.sys.IoError, std.Malformed } {
     if args.len() == 1 && args[0] == "dev" {
-        if !std.sys.Fs.exists(gen_path(FILE)?)? { return reject("Run from a Rain app root. See rain help","not_in_app","rain help")? }
+        if !std.sys.Fs.exists(SCHEMA_FILE)? && !std.sys.Fs.exists(gen_path(FILE)?)? { return reject("Run from a Rain app root. See rain help","not_in_app","rain help")? }
         if !std.sys.Fs.exists("web.json")? { return reject("Install rain web before starting dev","web_required","rain help web")? }
         if views(false,true)? != 0 { return 1 }
         if !std.sys.Fs.exists("package.lock")? && run_blood(["pkg","lock"])? != 0 { return reject("Dependency resolution failed","lock_failed","blood pkg lock")? }

@@ -38,6 +38,7 @@ test "mcp tools/call dispatches rain_context, rain_try rollback, missing lock te
         capabilities:CompilerCaps { show_callees:1, check_faults:0, test_affected:0 },
     }
     provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, FixedCompiler(stub) } {
+        std.sys.write_text(SCHEMA_FILE,encode_schema_history([]))?
         std.sys.write_text(FILE,generate([]))?
         std.sys.write_text("web.json",WEB_SPEC)?
         std.sys.write_text("rain_web.blood",WEB_RUNTIME_TEXT)?

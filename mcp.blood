@@ -48,7 +48,10 @@ priv fn publish_intent(base: str, backups: Vec<FileBackup>, schema_changed: bool
     needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed }
 {
     let staged: Vec<FileBackup> = []
-    if schema_changed { staged.push(FileBackup { path:gen_path(FILE)?, existed:true, content:generate(history) }) }
+    if schema_changed {
+        staged.push(FileBackup { path:SCHEMA_FILE.clone(), existed:true, content:encode_schema_history(history) })
+        staged.push(FileBackup { path:gen_path(FILE)?, existed:true, content:generate(history) })
+    }
     if contract_changed { staged.push(FileBackup { path:"web.json",existed:true,content:spec.clone() }) }
     let added: Vec<str> = []
     for (path,src) in slices {
@@ -92,7 +95,7 @@ priv fn publish_intent(base: str, backups: Vec<FileBackup>, schema_changed: bool
 }
 
 priv fn journal_target(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    if path == "web.json" { return true }
+    if path == "web.json" || path == SCHEMA_FILE { return true }
     for file in [FILE,"rain_contract.blood","rain_views.blood","rain_client.ts"] {
         if path == gen_path(file)? { return true }
     }
@@ -161,6 +164,7 @@ priv fn try_intent_report(ops_json: str, run_test: bool, models: Vec<Model>, his
     let contract_file = gen_path("rain_contract.blood")?
     let client_file = gen_path("rain_client.ts")?
     let backups: Vec<FileBackup> = [
+        snapshot_file(SCHEMA_FILE)?,
         snapshot_file(gen_file)?,
         snapshot_file("web.json")?,
         snapshot_file(views_file)?,
@@ -329,10 +333,7 @@ priv fn mcp_tool_result(id_raw: str, report: AgentReport) -> str {
 }
 
 priv fn load_app_state() -> Option<(Vec<Model>, Vec<Model>)> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let gen_file = gen_path(FILE)?
-    if !std.sys.Fs.exists(gen_file)? { return .None }
-    let old = std.sys.Fs.read_text(gen_file)?
-    let history = parse_generated_history(old) ?? return .None
+    let .Loaded(history, _) = load_schema_history()? else { return .None }
     let .Some(models) = project(history) else { return .None }
     .Some((models, history))
 }

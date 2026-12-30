@@ -35,6 +35,7 @@ test "new apps include local instructions and a contract before the first model"
         assert std.sys.Fs.read_text("demo/.agents/skills/rain/SKILL.md")?.contains(FEATURE_GUIDE)
         assert std.sys.Fs.read_text("demo/AGENTS.md")?.contains(FEATURE_GUIDE)
         assert std.sys.Fs.read_text("demo/rain.features")? == "[]"
+        assert std.sys.Fs.read_text("demo/$SCHEMA_FILE")? == encode_schema_history([])
         assert std.sys.Fs.read_text("demo/gen/rain_generated.blood")? == generate([])
         assert !std.sys.Fs.exists("demo/rain_generated.blood")?
         assert create("demo")? == 1
@@ -44,6 +45,7 @@ test "new apps include local instructions and a contract before the first model"
 test "preview, replay, conflicting schema and hand edits" {
     provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.SystemStdio, std.sys.SystemProcess, CachedCompiler } {
         let empty = generate([])
+        std.sys.write_text(SCHEMA_FILE, encode_schema_history([]))?
         std.sys.write_text(FILE, empty)?
         assert cli(["generate", "model", "Shop", "name:string", "--dry-run"])? == 0
         assert std.sys.Fs.read_text(FILE)? == empty
@@ -243,6 +245,7 @@ test "new apps accept hyphenated directory names and reject reserved model names
         assert create("board-rain")? == 0
         assert std.sys.Fs.read_text("board-rain/package.blood")?.contains("name: \"board_rain\"")
         assert create("-bad")? == 1 && create("bad-")? == 1
+        std.sys.write_text(SCHEMA_FILE,encode_schema_history([]))?
         std.sys.write_text(FILE,generate([]))?
         std.sys.Stdio.Capture.clear_stdout()
         assert cli(["generate","model","Ticket","title:string"])? == 1
@@ -266,6 +269,7 @@ test "upgrade refreshes drifted generated files while preserving migration histo
         let models: Vec<Model> = [Model { name:"Milestone", fields:["title:string"] }]
         let expected = generate(models)
         let drifted = expected.replace("// Domain operations have no HTTP dependency.", "// drifted")
+        std.sys.write_text(SCHEMA_FILE,encode_schema_history(models))?
         std.sys.write_text(FILE,drifted)?
         std.sys.write_text("rain_jobs.blood","old jobs")?
         assert cli(["upgrade","--dry-run"])? == 0
@@ -278,11 +282,71 @@ test "upgrade refreshes drifted generated files while preserving migration histo
     }
 }
 
+test "schema history recovers deleted generated files and migrates legacy headers" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
+        let history: Vec<Model> = [
+            Model { name:"Project", fields:["name:string"] },
+            Model { op:"add", name:"Project", fields:["open:boolean"] },
+            Model { op:"unique", name:"Project", fields:["name"] },
+        ]
+        let expected_sql = plan(history)
+        let expected_pg = plan(history, true)
+        let expected_gen = generate(history)
+        // Legacy previous-release app: history embedded in rain_generated.blood header, no rain.schema.
+        std.sys.Fs.make_dir_all("gen")?
+        std.sys.write_text("rain.features","[]")?
+        std.sys.write_text("web.json",WEB_SPEC)?
+        std.sys.Fs.make_dir_all("views")?
+        std.sys.write_text("views/home.rain","<p>Home</p>")?
+        let legacy_gen = "// rain 0.0.7 ${std.json.encode(history)}\nnamespace app\n"
+        std.sys.write_text("gen/rain_generated.blood",legacy_gen)?
+        std.sys.write_text("gen/rain_web.blood","old web")?
+        assert cli(["upgrade","--dry-run"])? == 0
+        let dry = std.sys.Stdio.Capture.stdout_text()?
+        assert dry.contains("\"rain.schema\"") && !std.sys.Fs.exists(SCHEMA_FILE)?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert cli(["upgrade"])? == 0
+        assert std.sys.Fs.exists(SCHEMA_FILE)?
+        assert std.sys.Fs.read_text(SCHEMA_FILE)? == encode_schema_history(history)
+        assert std.sys.Fs.read_text("gen/rain_generated.blood")? == expected_gen
+        assert !expected_gen.contains(std.json.encode(history))
+        let web_before = std.sys.Fs.read_text("gen/rain_web.blood")?
+        let views_before = std.sys.Fs.read_text("gen/rain_views.blood")?
+        let contract_before = std.sys.Fs.read_text("gen/rain_contract.blood")?
+        let client_before = std.sys.Fs.read_text("gen/rain_client.ts")?
+
+        // Remove the entire gen/ directory and recover solely from rain.schema + app-owned files.
+        std.sys.Fs.remove_tree("gen")?
+        assert !std.sys.Fs.exists("gen")?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert cli(["runtime","--check"])? == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"state\":\"missing\"")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert cli(["upgrade"])? == 0
+        assert std.sys.Fs.read_text("gen/rain_generated.blood")? == expected_gen
+        assert std.sys.Fs.read_text("gen/rain_web.blood")? == web_before
+        assert std.sys.Fs.read_text("gen/rain_views.blood")? == views_before
+        assert std.sys.Fs.read_text("gen/rain_contract.blood")? == contract_before
+        assert std.sys.Fs.read_text("gen/rain_client.ts")? == client_before
+        // Preserved SQL and order after recovery.
+        let .Loaded(recovered, true) = load_schema_history()? else { assert false; return }
+        assert std.json.encode(plan(recovered)) == std.json.encode(expected_sql)
+        assert std.json.encode(plan(recovered, true)) == std.json.encode(expected_pg)
+
+        // Corrupted or unsupported rain.schema fails cleanly.
+        std.sys.write_text(SCHEMA_FILE, r#"{"schema_version":99,"history":[]}"#)?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert cli(["plan"])? == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("invalid_history")
+    }
+}
+
 test "test and generator flags accept order-independent placement" {
     let .Some(a) = test_argv(["test","-k","auth","--brief"]) else { assert false; return }
     let .Some(b) = test_argv(["test","--brief","-k","auth"]) else { assert false; return }
     assert a == b
     provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
+        std.sys.write_text(SCHEMA_FILE,encode_schema_history([]))?
         std.sys.write_text(FILE,generate([]))?
         assert cli(["generate","model","Milestone","title:string","--brief","--dry-run"])? == 0
         assert std.sys.Stdio.Capture.stdout_text()?.contains("\"dry_run\":true")
@@ -291,6 +355,7 @@ test "test and generator flags accept order-independent placement" {
 
 test "web upgrades validate first and report only the planned changes" {
     provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
+        std.sys.write_text(SCHEMA_FILE,encode_schema_history([]))?
         std.sys.write_text(FILE,generate([]))?
         std.sys.write_text("rain_jobs.blood","old jobs")?
         std.sys.write_text("rain_web.blood","old web")?
@@ -326,6 +391,7 @@ test "interrupted rain web can be repeated safely while refusing custom files" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, std.sys.Clock.Fixed, CachedCompiler } {
         let f = Features {}
         std.sys.write_text("rain.features","[]\n")?
+        std.sys.write_text(SCHEMA_FILE,encode_schema_history([]))?
         std.sys.Fs.make_dir_all("gen")?
         std.sys.write_text("gen/rain_generated.blood",generate([]))?
         std.sys.write_text("gen/rain_jobs.blood",JOBS_TEXT)?
