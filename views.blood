@@ -627,7 +627,7 @@ priv fn auth_form_missing_redirect(src: str) -> Option<u64> {
     let lower = std.text.ascii_lower_str(src)
     let i = 0u64
     while i < lower.len() {
-        if lower[i..].starts_with("<form") {
+        if lower.byte(i) == 60u8 && lower[i..].starts_with("<form") {
             let next = i + 5u64
             if next < lower.len() && (is_ascii_ws(lower.byte(next)) || lower.byte(next) == 62u8) {
                 let j = next
@@ -1776,4 +1776,10 @@ test "auth forms with data-rain-form require data-redirect or data-visit" {
             .Err(_) => { assert false },
         }
     }
+}
+
+test "auth form scan tolerates UTF-8 before and inside tags" {
+    assert auth_form_missing_redirect("◉ Café 🎵").is_none()
+    assert auth_form_missing_redirect("◉<FORM title='音' data-rain-form action='/auth/login'>") == .Some(3u64)
+    assert auth_form_missing_redirect("音<form data-rain-form action='/auth/login' data-visit='/'>✓").is_none()
 }
