@@ -3997,7 +3997,7 @@ priv const WEB_SPEC: str = r####"{
 }"####
 
 priv fn web_main(storage: bool = true) -> str {
-    let base = MAIN_TEXT.replace("readiness(true)", "readiness(runtime_ready() ?? false)").replace("sql.Db, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock", "sql.Db, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs").replace("conflict => {", "SessionConfigError.Invalid => return 1u8,\n                conflict => {").replace(r#"if production {
+    let base = MAIN_TEXT.replace("readiness(true)", "readiness(runtime_ready() ?? false)").replace("sql.Db, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock", "sql.Db, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process").replace("conflict => {", "SessionConfigError.Invalid => return 1u8,\n                conflict => {").replace(r#"if production {
                 std.sys.Stdio.eprintln("Plain CRUD has no access policy. Install rain web for production.")
                 return 1u8
             }
