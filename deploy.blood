@@ -253,8 +253,10 @@ priv fn release_evidence(root: std.json.DocNode) -> bool {
     if !ran.is_array() || !skipped.is_array() || skipped.len() != 0 { return false }
     let browser = property(proof,"browser")
     if browser != "passed" && browser != "not_configured" { return false }
-    let expected = verification_steps([],true,true,true,true)
-    if browser == "passed" { expected.push("browser") }
+    // Older receipts predate the optional integration runner.
+    let integration = if proof.get("integration").is_some() { property(proof,"integration") } else { "not_configured" }
+    if integration != "passed" && integration != "not_configured" { return false }
+    let expected = with_suites(verification_steps([],true,true,true,true),browser=="passed",integration=="passed")
     if ran.encode() != std.json.encode(expected) || property(root,"compiler").is_empty() { return false }
     if !(tests.get("ok") is .Some(ok) && ok.as_bool() == .Some(true)) { return false }
     if !(proof.get("audit_passed") is .Some(n) && n.as_u64().is_some()) { return false }
@@ -275,6 +277,16 @@ test "release evidence binds the verified candidate and rejects scoped or stale 
     let data = r#"{"ok":true,"binary":"rain-app","sha256":"BIN","source_sha256":"SRC","compiler":"c","checks":["deploy","verify","lint_app_and_models","build","sqlite_migrate_twice","sqlite_ready"],"verification":{"tests":{"ok":true},"audit_passed":5,"ran":["runtime","views+client","assets","deploy","check","graph","test","lint_app_and_models","build","audit","browser"],"skipped":[],"browser":"passed","ok":true,"scoped":false,"binary_sha256":"BIN","source_sha256":"SRC","compiler":"c"}}"#.replace("BIN",sha).replace("SRC",src)
     let good = std.json.Doc.parse(data)?
     assert release_evidence(good.root())
+    let both = data.replace(r#""browser"]"#,r#""browser","integration"]"#).replace(r#""browser":"passed""#,r#""browser":"passed","integration":"passed""#)
+    let only = both.replace(r#""browser","integration"]"#,r#""integration"]"#).replace(r#""browser":"passed""#,r#""browser":"not_configured""#)
+    for valid in [both.clone(),only] {
+        let receipt = std.json.Doc.parse(valid)?
+        assert release_evidence(receipt.root())
+    }
+    for stale in [both.replace(r#","integration"]"#,"]"),both.replace(r#""integration":"passed""#,r#""integration":"skipped""#),both.replace(r#""browser","integration"]"#,r#""integration","browser"]"#)] {
+        let receipt = std.json.Doc.parse(stale)?
+        assert !release_evidence(receipt.root())
+    }
     for stale in [data.replace("sqlite_ready","missing"),data.replace("sqlite_migrate_twice","missing"),data.replace("passed","failed"),data.replace("assets","missing"),data.replace("[]",r#"["audit"]"#),data.replace("false","true"),data.replace("binary_sha256","other"),data.replace("source_sha256","missing"),data.replace("true","false")] {
         let bad = std.json.Doc.parse(stale)?
         assert !release_evidence(bad.root())

@@ -78,6 +78,17 @@ priv fn interrupted_edit() -> bool needs { std.sys.Fs, std.sys.Stdio } fails { s
     true
 }
 
+priv fn suite_status(web: bool, configured: bool, scoped: bool, dry: bool) -> str {
+    if !web { "not_applicable" } else if !configured { "not_configured" } else if scoped { "skipped" } else if dry { "planned" } else { "passed" }
+}
+
+priv fn with_suites(steps: Vec<str>, browser: bool, integration: bool) -> Vec<str> {
+    let result = steps.clone()
+    if browser { result.push("browser") }
+    if integration { result.push("integration") }
+    result
+}
+
 priv fn verify_app(args: Vec<str>, history: Vec<Model>, models: Vec<Model>, candidate: str = "") -> u8
     needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process, CompilerEnv } fails { std.sys.IoError, std.Malformed }
 {
@@ -106,18 +117,17 @@ priv fn verify_app(args: Vec<str>, history: Vec<Model>, models: Vec<Model>, cand
     let scoped = !paths.is_empty()
     let has_browser = web && std.sys.Fs.exists("tests/browser.mjs")?
     let integration = web && std.sys.Fs.exists("tests/integration.mjs")?
-    if has_browser && !scoped { checks.push("browser") }
-    if integration && !scoped { checks.push("integration") }
+    if !scoped { checks = with_suites(checks,has_browser,integration) }
     let skipped: Vec<str> = []
     if scoped {
         let full_checks = verification_steps([],web,std.sys.Fs.exists("deploy")?,std.sys.Fs.exists(client_file)?)
-        if has_browser { full_checks.push("browser") }
-        if integration { full_checks.push("integration") }
+        full_checks = with_suites(full_checks,has_browser,integration)
         for c in full_checks { if !checks.contains(c) { skipped.push(c.clone()) } }
     }
-    let browser_status = if !web { "not_applicable" } else if !has_browser { "not_configured" } else if scoped { "skipped" } else if dry { "planned" } else { "passed" }
+    let browser_status = suite_status(web,has_browser,scoped,dry)
+    let integration_status = suite_status(web,integration,scoped,dry)
     if dry {
-        return emit("{\"schema_version\":1,\"ok\":true,\"scoped\":$scoped,\"planned\":${std.json.encode(checks)},\"skipped\":${std.json.encode(skipped)},\"browser\":\"$browser_status\",\"ran\":[]}")?
+        return emit("{\"schema_version\":1,\"ok\":true,\"scoped\":$scoped,\"planned\":${std.json.encode(checks)},\"skipped\":${std.json.encode(skipped)},\"browser\":\"$browser_status\",\"integration\":\"$integration_status\",\"ran\":[]}")?
     }
     if interrupted_edit()? { return 1 }
     let auto_fixed: Vec<str> = []
@@ -222,7 +232,7 @@ priv fn verify_app(args: Vec<str>, history: Vec<Model>, models: Vec<Model>, cand
     }
     let identity = compiler_info()
     let artifact = if releasing { ",\"binary_sha256\":\"$binary\"" } else { "" }
-    let receipt = "$artifact,\"source_sha256\":\"$revision\",\"timings\":${std.json.encode(timings)},\"tests\":$tests,\"audit_passed\":$audited,\"browser\":\"$browser_status\",\"compiler\":${std.json.encode(identity.compiler)}"
+    let receipt = "$artifact,\"source_sha256\":\"$revision\",\"timings\":${std.json.encode(timings)},\"tests\":$tests,\"audit_passed\":$audited,\"browser\":\"$browser_status\",\"integration\":\"$integration_status\",\"compiler\":${std.json.encode(identity.compiler)}"
     let fixed_field = if auto_fix { ",\"auto_fixed\":${std.json.encode(auto_fixed)}" } else { "" }
     if scoped {
         return emit("{\"schema_version\":1,\"ok\":true,\"scoped\":true,\"ran\":${std.json.encode(checks)},\"skipped\":${std.json.encode(skipped)}$receipt$fixed_field,\"note\":\"Scoped verification checked only the supplied paths. Run rain verify before handoff.\"}")?
@@ -491,6 +501,6 @@ test "web integration runner is planned independently of browser tests and skipp
         assert verify_app(["verify","--plan"],[],[])? == 0
         assert std.sys.Stdio.Capture.stdout_text()?.contains(r#""audit","integration"],"skipped":[]"#)
         assert verify_app(["verify","--plan","views/home.rain"],[],[])? == 0
-        assert std.sys.Stdio.Capture.stdout_text()?.contains(r#""integration"],"browser":"skipped""#) || std.sys.Stdio.Capture.stdout_text()?.contains(r#""integration"],"browser":"not_configured""#)
+        assert std.sys.Stdio.Capture.stdout_text()?.contains(r#""browser":"not_configured","integration":"skipped""#)
     }
 }

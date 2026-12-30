@@ -229,7 +229,7 @@ Claims last 60 seconds. A cancelled, superseded or expired attempt cannot renew,
 
 Release lint covers authored Blood and generated models. Generated optional runtimes are checked for drift and compilation. The release binary migrates a private SQLite database twice in an isolated environment and must pass `ready` against that database. Regenerate older receipts with `rain release` so their checks include `sqlite_ready`. Copy rain-app, rain-release.json and assets/ together. In that directory run `rain release --check` to compare binary and asset bytes with the trusted receipt and confirm that full verification references the packaged binary, source digest and compiler. Regenerate receipts from earlier versions before packaging. Keep production credentials separate.
 
-Release checking also validates the ordered verification steps, empty skipped list, test success, audit count, browser disposition and migration check. The source digest includes deployment templates and JavaScript and JSON test fixtures. Keep the original receipt in trusted storage. The digest alone cannot authenticate a replaced receipt.
+Release checking also validates the ordered verification steps, empty skipped list, test success, audit count, browser and integration suite dispositions and migration check. A full web release runs configured Node suites against the staged binary, in browser then integration order. A failed suite blocks publication. Older receipts without the integration field are accepted only when the integration step is absent. The source digest includes deployment templates and JavaScript and JSON test fixtures. Keep the original receipt in trusted storage. The digest alone cannot authenticate a replaced receipt.
 
 ## Slow clients and proxy deadlines
 
