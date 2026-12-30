@@ -230,9 +230,10 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Std
         let topic = std.text.join(args.slice(1,args.len())," ")
         return write_agent(command_help(topic))?
     }
-    if (args[0] == "version" || args[0] == "--version") && args.len() == 1 {
-        let comp = compiler_summary_json(compiler_info())
-        return emit("{\"schema_version\":1,\"ok\":true,\"version\":\"$RAIN_VERSION\",\"compiler\":$comp}")?
+    if args[0] == "version" || args[0] == "--version" {
+        if args.len() == 1 { return version_report(compiler_info(),false)? }
+        if args == ["version","--check"] { return version_report(compiler_info(),true)? }
+        return reject("Usage: rain version [--check]","version_usage","rain help version")?
     }
     if args.len() == 2 && args[0] == "release" && args[1] == "--check" { return check_release()? }
     if args.len() >= 2 && args[0] == "intent" && args[1] == "recover" {

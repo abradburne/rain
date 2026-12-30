@@ -50,8 +50,10 @@ tools=$(mktemp -d)
 (cd ../Blood && blood build blood.drive.main -o "$tools/blood" && BLOOD_STD_STORE=0 "$tools/blood" build --std-store "$tools/std-store")
 export PATH="$tools:$PATH"
 blood build -o "$tools/rain"
-rain version
+rain version --check
 ```
+
+Run `rain version --check && rain new demo` outside an app or in CI. The check reads the compiler version and capabilities without creating files. It exits nonzero for an unavailable compiler, a version below 0.0.25 or a missing revision. The lock and std-store still need a real build. Plain `rain version` remains diagnostic.
 
 Keep the three outputs together. Check for show_callees, check_faults, test_affected and map_hashes revision 1. Use Node 24 for module checks. Import `/assets/rain.js` from your browser entry point and run `rain verify --fix` to regenerate it from the public client. Full web verification runs asset checks and isolated route audits. In trusted web projects, full verification and release run `tests/browser.mjs` and then `tests/integration.mjs` when present. Each Node runner receives the app binary path as its first argument and must exit nonzero on failure. Use disposable data and shut down child processes before returning. Check `ran` and `skipped` in the receipt. Scoped checks skip both runners.
 
