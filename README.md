@@ -53,7 +53,7 @@ blood build -o "$tools/rain"
 rain version
 ```
 
-Keep the three outputs together. Check for show_callees, check_faults, test_affected and map_hashes revision 1. Use Node 24 for module checks. Import `/assets/rain.js` from your browser entry point and run `rain verify --fix` to regenerate it from the public client. Full web verification runs asset checks and isolated route audits. A configured `tests/browser.mjs` receives the app binary path and must exit nonzero on failure. Check the browser status when handing off.
+Keep the three outputs together. Check for show_callees, check_faults, test_affected and map_hashes revision 1. Use Node 24 for module checks. Import `/assets/rain.js` from your browser entry point and run `rain verify --fix` to regenerate it from the public client. Full web verification runs asset checks and isolated route audits. In trusted web projects, full verification and release run `tests/browser.mjs` and then `tests/integration.mjs` when present. Each Node runner receives the app binary path as its first argument and must exit nonzero on failure. Use disposable data and shut down child processes before returning. Check `ran` and `skipped` in the receipt. Scoped checks skip both runners.
 
 ```sh
 cd ~

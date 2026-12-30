@@ -105,11 +105,14 @@ priv fn verify_app(args: Vec<str>, history: Vec<Model>, models: Vec<Model>, cand
     let checks = verification_steps(paths,web,std.sys.Fs.exists("deploy")?,std.sys.Fs.exists(client_file)?,releasing)
     let scoped = !paths.is_empty()
     let has_browser = web && std.sys.Fs.exists("tests/browser.mjs")?
+    let integration = web && std.sys.Fs.exists("tests/integration.mjs")?
     if has_browser && !scoped { checks.push("browser") }
+    if integration && !scoped { checks.push("integration") }
     let skipped: Vec<str> = []
     if scoped {
         let full_checks = verification_steps([],web,std.sys.Fs.exists("deploy")?,std.sys.Fs.exists(client_file)?)
         if has_browser { full_checks.push("browser") }
+        if integration { full_checks.push("integration") }
         for c in full_checks { if !checks.contains(c) { skipped.push(c.clone()) } }
     }
     let browser_status = if !web { "not_applicable" } else if !has_browser { "not_configured" } else if scoped { "skipped" } else if dry { "planned" } else { "passed" }
@@ -172,6 +175,11 @@ priv fn verify_app(args: Vec<str>, history: Vec<Model>, models: Vec<Model>, cand
                 return reject("Incomplete audit evidence","invalid_audit","rain audit")?
             }
             if r.get("passed") is .Some(total) { audited = total.as_u64() ?? 0 }
+        } else if check == "integration" {
+            let executable = if releasing { candidate.clone() } else { DEV_BIN_PATH.clone() }
+            if captured_stdout(["node","tests/integration.mjs",executable]).is_none() {
+                return reject("Integration checks failed or Node is unavailable. Run the suite directly for details.","integration_failed",if releasing { "rain release" } else { "node tests/integration.mjs .blood/rain-dev" })?
+            }
         } else if check == "browser" {
             let executable = if releasing { candidate.clone() } else { DEV_BIN_PATH.clone() }
             if captured_stdout(["node","tests/browser.mjs",executable]).is_none() {
@@ -472,5 +480,17 @@ test "an interrupted edit blocks repair and handoff before any writes" {
         assert verify_app(["verify"],[],[],"candidate")? == 1
         assert verify_app(["verify","--plan"],[],[])? == 0
         assert std.sys.Fs.exists(JOURNAL)?
+    }
+}
+
+test "web integration runner is planned independently of browser tests and skipped for scoped checks" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, CachedCompiler } {
+        std.sys.write_text("web.json","{}")?
+        std.sys.Fs.make_dir_all("tests")?
+        std.sys.write_text("tests/integration.mjs","process.exit(1)")?
+        assert verify_app(["verify","--plan"],[],[])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains(r#""audit","integration"],"skipped":[]"#)
+        assert verify_app(["verify","--plan","views/home.rain"],[],[])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains(r#""integration"],"browser":"skipped""#) || std.sys.Stdio.Capture.stdout_text()?.contains(r#""integration"],"browser":"not_configured""#)
     }
 }

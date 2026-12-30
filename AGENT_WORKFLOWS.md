@@ -2,7 +2,7 @@
 
 Check `rain version` for compiler identity and capabilities. Use `rain context route ID --implementation` for source evidence. MCP `rain_plan` and `rain_try` accept an `ops` array. Successful tries persist. Run `rain_verify` with `plan` set to true for a preview. Review slice obligations before handoff.
 
-Use Node 24 for module checks. Import `/assets/rain.js` from your browser entry point and run `rain verify --fix` to regenerate it from the public client. Full web verification runs asset checks and isolated route audits. A configured `tests/browser.mjs` receives the app binary path and must exit nonzero on failure. Check the browser status when handing off.
+Use Node 24 for module checks. Import `/assets/rain.js` from your browser entry point and run `rain verify --fix` to regenerate it from the public client. Full web verification runs asset checks and isolated route audits. In trusted web projects, full verification and release run `tests/browser.mjs` and then `tests/integration.mjs` when present. Each Node runner receives the app binary path as its first argument and must exit nonzero on failure. Use disposable data and shut down child processes before returning. Check `ran` and `skipped` in the receipt. Scoped checks skip both runners.
 
 Use source inspection first. A single focused route report is usually enough to learn a generated client's call shape. For a change that touches authorization, read the policy and test it through the web adapter too.
 
