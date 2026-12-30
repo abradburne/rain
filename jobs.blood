@@ -218,7 +218,14 @@ priv fn modify_job(id: i64, action: str, now: i64) -> bool needs { sql.Db } fail
         return sql"UPDATE rain_jobs SET state='cancelled',updated_at=$now,lease_until=0 WHERE id=$id AND state IN ('scheduled','available','retryable','executing','discarded')".exec()? == 1
     }
     if action == "retry" {
-        return sql"UPDATE rain_jobs SET state='available',updated_at=$now,run_at=$now,max_attempts=CASE WHEN attempt>=max_attempts THEN attempt+1 ELSE max_attempts END WHERE id=$id AND state IN ('discarded','retryable','cancelled')".exec()? == 1
+        // A cancelled or discarded job can have an active replacement.
+        // Avoid a constraint violation in a caller's transaction. The unique
+        // index still arbitrates concurrent attempts that race this check.
+        let changed = sql"UPDATE rain_jobs SET state='available',updated_at=$now,run_at=$now,max_attempts=CASE WHEN attempt>=max_attempts THEN attempt+1 ELSE max_attempts END WHERE id=$id AND state IN ('discarded','retryable','cancelled') AND NOT EXISTS (SELECT 1 FROM rain_jobs other WHERE other.id<>$id AND other.dedup<>'' AND other.queue=rain_jobs.queue AND other.worker=rain_jobs.worker AND other.dedup=rain_jobs.dedup AND other.state IN ('available','scheduled','executing','retryable'))".exec() catch {
+            sql.Error.UniqueViolation => 0i64,
+            err => fail err,
+        }
+        return changed == 1
     }
     false
 }
@@ -349,6 +356,25 @@ test "lease recovery fences stale attempts and failures back off then discard" {
         assert modify_job(id,"retry",201)?
         assert modify_job(id,"cancel",201)?
         assert claim_job("",202)?.is_none()
+    }
+}
+
+test "retry respects a newer active job with the same deduplication key" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        job_schema()?
+        let spec = JobSpec { worker:"delivery",queue:"outbox",key:"order" }
+        let old = enqueue(spec,10)?
+        assert modify_job(old,"cancel",11)?
+        let current = enqueue(spec,12)?
+        assert current != old
+        assert !modify_job(old,"retry",13)?
+        let .Some(active) = claim_job("outbox",14)? else { fail sql.Error.Internal }
+        assert active.id == current
+        assert !modify_job(old,"retry",15)?
+        assert finish_job(active,16,"")?
+        assert modify_job(old,"retry",17)?
+        let .Some(retried) = claim_job("outbox",18)? else { fail sql.Error.Internal }
+        assert retried.id == old
     }
 }
 
