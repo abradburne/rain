@@ -255,6 +255,19 @@ priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings
             }
         }
     }
+    // Page aliases use the root session and CSRF path. They never dispatch a
+    // JSON operation or grant Authorized to the page renderer.
+    if root.get("x-rain-pages") is .Some(pages) {
+        if !web || !pages.is_array() || pages.len() > 256 { return .None }
+        for i in 0..pages.len() {
+            let item = pages.at(i) ?? return .None
+            let page = item.as_str() ?? return .None
+            if page.len() > 512 || page == "/" || !route_path(page) || seen_paths.contains(page) { return .None }
+            if page.starts_with("/auth/") || page.starts_with("/live/") || page.starts_with("/assets/") { return .None }
+            seen_paths.push(page.clone())
+            registrations.push("    b.add_endpoint(http.get_route(\"$page\").with_max_body(65536),${2000000 + i})?\n")
+        }
+    }
     let server = if web { collections.clone() } else { "" }
     if !variants.is_empty() {
         server.push("\n@derive(Copy, Eq)\npriv enum WebRoute {\n$variants}\n\npriv fn typed_route(req: http.Request) -> Option<WebRoute> {\n    let path = req.route_pattern() ?? return .None\n$cases    .None\n}\n")

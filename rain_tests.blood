@@ -355,3 +355,15 @@ test "private CRUD handlers leave the matching web slice name available" {
     assert code.contains("return crud_handle_playlists(")
     assert !code.contains("priv fn handle_playlists(")
 }
+
+test "HTML deep links reuse page sessions and stay out of JSON clients" {
+    let spec = r#"{"paths":{},"x-rain-pages":["/shelf","/albums/{id}"]}"#
+    let .Some(bound) = bindings(spec,true) else { assert false; return }
+    assert bound.server.contains("http.get_route(\"/albums/{id}\").with_max_body(65536),2000001")
+    assert !bound.client.contains("/shelf")
+    assert bindings(spec,false).is_none()
+    for bad in ["/shelf","/assets/file","/live/{id}","/auth/me","//host","/x?","/","/x/{id}/{id}"] {
+        assert bindings(spec.replace("/albums/{id}",bad),true).is_none()
+    }
+    assert bindings(r#"{"paths":{"/shelf":{}},"x-rain-pages":["/shelf"]}"#,true).is_none()
+}

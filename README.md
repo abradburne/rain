@@ -439,3 +439,13 @@ handles conditional GET and single byte ranges. Keep symlinks forbidden and
 use a directory tree that untrusted writers cannot replace. The default
 buffer limit is 16 MiB per selected range. Larger selections return 413.
 Tests use MemFs. Existing handlers can keep their current capabilities.
+
+### HTML deep links
+
+Add a top-level `x-rain-pages` array to `web.json`, for example
+`["/shelf","/albums/{id}"]`. Run `rain views` and `rain client`.
+These GET paths run `web_page` with the same optional principal, cookies and CSRF
+handling as the home page. Use `req.param(0)` for the optional single segment
+and validate its value in the app. Page aliases are public entry points.
+Keep private data in authorized actions. Use distinct paths for JSON operations.
+The generator accepts up to 256 paths and reserves auth, live and assets subpaths.

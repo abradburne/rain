@@ -1707,7 +1707,7 @@ priv fn web_reply_builtin(req: http.Request, token: str, registration: str) -> B
     }
     let actor = Sessions.resolve(token,true)?
     Trace.mark(if actor.is_some() { .SignedIn } else { .Anonymous })
-    if route == 0 {
+    if route == 0 || (route >= 2000000 && route < 2000256) {
         let seed = guest_seed(req)
         if token.is_empty() && seed.len() != 64 { seed = nonce()? }
         Trace.mark(.Page)
