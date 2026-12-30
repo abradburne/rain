@@ -228,7 +228,7 @@ pub fn delete_%TABLE%(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
     sql"DELETE FROM \"%TABLE%\" WHERE id = $id".exec()? > 0
 }
 
-priv fn handle_%TABLE%(req: http.Request, action: u32) -> http.Response
+priv fn crud_handle_%TABLE%(req: http.Request, action: u32) -> http.Response
     needs { sql.Db } fails { sql.Error }
 {
     if action == 0 { let q = %MODEL%Query {}; return q.collection(req,collection_%TABLE%())? }

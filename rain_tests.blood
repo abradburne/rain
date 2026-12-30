@@ -348,3 +348,10 @@ test "interrupted rain web can be repeated safely while refusing custom files" {
         assert cli(["web"])? == 1
     }
 }
+
+test "private CRUD handlers leave the matching web slice name available" {
+    let code = generate([Model { name: "Playlist", fields: ["title:string"] }])
+    assert code.contains("priv fn crud_handle_playlists(")
+    assert code.contains("return crud_handle_playlists(")
+    assert !code.contains("priv fn handle_playlists(")
+}

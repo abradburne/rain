@@ -276,7 +276,7 @@ priv fn derive_affected_defs(before: SemanticSnapshot, after: SemanticSnapshot) 
         if !same {
             model_changed = true
             if after.mode == "crud" {
-                push_def_unique(mut defs, "app.handle_${m.table}")
+                push_def_unique(mut defs, "app.crud_handle_${m.table}")
             }
         }
     }

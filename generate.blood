@@ -97,7 +97,7 @@ priv fn render_model(mut out: Output, m: Model, start: u64) {
     let item = "/$table/{id}"
     out.routes.push("        http.get_route(\"/$table\"), http.post_route(\"/$table\"),\n")
     out.routes.push("        http.get_route(\"$item\"), http.put_route(\"$item\"), http.delete_route(\"$item\"),\n")
-    out.handlers.push("    if route >= $start && route < ${start + 5} { return handle_$table(req, route - $start)? }\n")
+    out.handlers.push("    if route >= $start && route < ${start + 5} { return crud_handle_$table(req, route - $start)? }\n")
 }
 
 priv fn render(models: Vec<Model>) -> Output {
@@ -177,8 +177,8 @@ priv fn relate(mut out: Output, m: Model, base: u64) {
         out.relations.push("{\"from\":\"${m.name}\",\"field\":\"$key\",\"to\":\"${pair[1]}\",\"has_many\":\"$path\",\"query\":\"$fun\",\"lookup\":\"$lookup\",\"preload_parent\":\"preload_${table}_$key\",\"preload_children\":\"preload_${table}_by_$key\",\"belongs_to\":\"$parent_path\"}")
         out.routes.push("        http.get_route(\"$path\"), http.get_route(\"$parent_path\"),\n")
         out.code.push(RELATION_TEXT.replace("%FUN%", fun).replace("%MODEL%", m.name).replace("%TABLE%", table).replace("%KEY%", key).replace("%PARENT%", parent).replace("%TYPE%", pair[1]).replace("%LOOKUP%", lookup))
-        out.handlers.push("    if route == $route { return handle_$fun(req)? }\n")
-        out.handlers.push("    if route == ${route + 1} { return handle_$lookup(req)? }\n")
+        out.handlers.push("    if route == $route { return crud_handle_$fun(req)? }\n")
+        out.handlers.push("    if route == ${route + 1} { return crud_handle_$lookup(req)? }\n")
         out.paths.push(PARENT_SPEC.replace("%PATH%", parent_path).replace("%LOOKUP%", lookup).replace("%PARENT%", parent))
         out.paths.push(RELATION_SPEC.replace("%PARAMS%",collection_code(m).params).replace("%PATH%", path).replace("%FUN%", fun).replace("%TABLE%", table))
     }
@@ -192,7 +192,7 @@ pub fn %FUN%(id: i64) -> Vec<%MODEL%> needs { sql.Db } fails { sql.Error } {
     sql"SELECT * FROM \"%TABLE%\" WHERE \"%KEY%\" = $id ORDER BY id DESC LIMIT 100".query_as<%MODEL%>()?
 }
 
-priv fn handle_%LOOKUP%(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+priv fn crud_handle_%LOOKUP%(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
     let .Some(raw) = req.param(0) else { return bad_id() }
     let id = std.num.parse_i64(raw) ?? 0
     if id <= 0 { return bad_id() }
@@ -201,7 +201,7 @@ priv fn handle_%LOOKUP%(req: http.Request) -> http.Response needs { sql.Db } fai
     http.Response.json(200, parent)
 }
 
-priv fn handle_%FUN%(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+priv fn crud_handle_%FUN%(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
     let .Some(raw) = req.param(0) else { return bad_id() }
     let id = std.num.parse_i64(raw) ?? 0
     if id <= 0 { return bad_id() }
