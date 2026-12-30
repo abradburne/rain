@@ -456,7 +456,7 @@ priv fn replay_http(row: ReplayCase, method: http.Method, cookie: str, body: str
 }
 
 // main closes the source database before providing the isolated WebTests layers.
-priv fn replay_request(row: ReplayCase) -> ReplayResult needs { http.App, Trace, sql.Db, Sessions, std.sys.Random, std.sys.Clock } fails { sql.Error } {
+priv fn replay_request(row: ReplayCase) -> ReplayResult needs { std.sys.Fs, http.App, Trace, sql.Db, Sessions, std.sys.Random, std.sys.Clock } fails { sql.Error } {
     install_runtime()?
     let method: http.Method = match row.method {
         "GET" => .Get, "POST" => .Post, "DELETE" => .Delete, "PUT" => .Put, "HEAD" => .Head,
@@ -940,7 +940,7 @@ priv fn match_contract_pattern(method: str, concrete_path: str) -> str {
 }
 
 priv fn probe_once(spec: ProbeSpec, variation: str, expect_status: i64 = -1, max_sql: i64 = -1) -> ProbeRun
-    needs { http.App, Trace, sql.Db, Sessions, std.sys.Random, std.sys.Clock } fails { sql.Error }
+    needs { std.sys.Fs, http.App, Trace, sql.Db, Sessions, std.sys.Random, std.sys.Clock } fails { sql.Error }
 {
     install_runtime()?
     let .Some(method) = probe_method(spec.method) else { fail sql.Error.Usage }
@@ -1061,7 +1061,7 @@ priv fn reset_memory_db() needs { sql.Db } fails { sql.Error } {
 }
 
 priv fn run_isolated_probe(spec: ProbeSpec, variation: str, expect_status: i64 = -1, max_sql: i64 = -1) -> Option<ProbeRun>
-    needs { http.App, Trace, sql.Db, Sessions, std.sys.Random, std.sys.Clock }
+    needs { std.sys.Fs, http.App, Trace, sql.Db, Sessions, std.sys.Random, std.sys.Clock }
 {
     let result: Option<ProbeRun> = try {
         reset_memory_db()?
@@ -1177,7 +1177,7 @@ priv struct AuditFinding {
     hint: str = "",
 }
 
-priv fn audit_cli(args: Vec<str>) -> u8 needs { http.App, Trace, sql.Db, Sessions, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+priv fn audit_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, http.App, Trace, sql.Db, Sessions, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
     let max_sql = 25i64
     let i = 1u64
     while i < args.len() {

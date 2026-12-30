@@ -73,3 +73,8 @@ Web logs emit `http.request` JSON lines on stderr with `at`, `request_id`, `meth
 ## Checking route behavior
 
 On a custom OpenAPI operation, use `"x-rain-audit":{"status":200,"owner_items":1,"outsider_items":0}` to check scoped collection sizes. On a write, set `notifications` to the expected count and `invalid_value` to true to require a 422 from the status-specific replay fixture. The `invalid` variation sends malformed JSON. Use `invalid_value` for syntactically valid rejected input. Probes redact nonempty authenticated response previews.
+
+For file responses, add `std.sys.Fs` to the needs of `replay_fixture` in
+`debug.blood`. Seed the file and matching model row there. WebTests supplies
+MemFs for probe, audit and replay. Use synthetic bytes and initialize them
+on every invocation, since matrix cases can share the same memory filesystem.

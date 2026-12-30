@@ -76,6 +76,8 @@ web() {
     sed '/^priv fn web_action(/s/needs { Authorized,/needs { Authorized, std.sys.Fs,/' web_app.blood > web_app.tmp
     mv web_app.tmp web_app.blood
     grep -q '^priv fn web_action(.*Authorized, std.sys.Fs,' web_app.blood
+    sed '/needs { http.App/s/needs { http.App/needs { std.sys.Fs, http.App/' debug.blood > debug.tmp
+    mv debug.tmp debug.blood
     app_tests web
     # An empty or filtered run must not pass for a tested login.
     step "$rain" test --brief -k "login accepts only the exact password"
