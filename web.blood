@@ -1731,7 +1731,7 @@ priv fn web_reply_builtin(req: http.Request, token: str, registration: str) -> B
 }
 
 priv fn web_reply(req: http.Request, token: str, registration: str) -> http.Response
-    needs { Cookies, Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace, RateLimit } fails { sql.Error }
+    needs { Cookies, Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace, std.sys.Fs, RateLimit } fails { sql.Error }
 {
     let user = match web_reply_builtin(req, token, registration)? {
         .Done(res) => return res,
@@ -1778,7 +1778,7 @@ priv fn guarded_finish(req: http.Request, token: str, move response: http.Respon
     web_after(req,move response)
 }
 
-priv fn guarded(req: http.Request, token: str, registration: str) -> http.Response needs { Cookies, Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace, RateLimit } {
+priv fn guarded(req: http.Request, token: str, registration: str) -> http.Response needs { Cookies, Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace, std.sys.Fs, RateLimit } {
     let response = web_reply(req, token,registration) catch {
         sql.Error.UniqueViolation => { Trace.mark(.DatabaseError); http.Response.error_json(409,"unique","Already exists") },
         sql.Error.ForeignKeyViolation => { Trace.mark(.DatabaseError); http.Response.error_json(409,"reference","Missing parent or dependent records") },

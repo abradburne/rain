@@ -428,3 +428,14 @@ From a trusted baseline checkout, save `rain routes > before.json`. In the propo
 Additions alone exit zero. A removed operation or a change to its path, method, argument types, result type or selected success status exits one for review. A rename appears as removal and addition. The report includes counts, up to 32 operations and an omitted count. Use the same Rain version and project type on both sides.
 
 This is a conservative comparison of generated signatures. Reordered properties or enum values may need review. Changes outside those signatures, including permissions, validation constraints, other response statuses, schemas represented as unknown and runtime behavior, need separate tests. Only use trusted project contracts.
+
+### Authenticated files
+
+For a private file route, add `std.sys.Fs` to the needs of your app's
+`web_action`. Check access in `web_allowed` and resolve the authorized record
+to a trusted root and URL-encoded relative file path in the action.
+`http.serve_file(std.path.OsPath.from_str(root), path, req, http.FileOptions { index: .None, cache_control: .Some("private, no-store") })`
+handles conditional GET and single byte ranges. Keep symlinks forbidden and
+use a directory tree that untrusted writers cannot replace. The default
+buffer limit is 16 MiB per selected range. Larger selections return 413.
+Tests use MemFs. Existing handlers can keep their current capabilities.
