@@ -2,6 +2,40 @@
 
 All notable changes to Rain are documented in this file.
 
+## v0.0.8 — 2026-12-31
+
+A schema-recovery, external-worker, custom-auth, and verification release shaped by porting [Buttermint](https://github.com/abradburne/rain) to 100% pure Blood and Rain (zero Python workers, 45 migrations, 47 OpenSubsonic operations, and bounded private media serving).
+
+### Added
+- **Independent Canonical Schema History (`rain.schema`)**:
+  - Moved the canonical append-only migration history out of the generated comment header in `gen/rain_generated.blood` into `rain.schema` (`{"schema_version":1,"history":[...]}`).
+  - `rain upgrade`, `rain fix --apply`, and `rain verify --fix` automatically migrate legacy `0.0.1`–`0.0.7` headers into `rain.schema` and can recover the entire `gen/` directory from scratch if deleted, preserving migration SQL, order, and checksums byte for byte.
+- **Native Out-of-Transaction External Job Processing (`jobs.blood`)**:
+  - Added app-defined `external_queues()` and `perform_external_job(job, now) -> str` with explicit `sql.Db`, `std.sys.Clock`, `std.sys.Fs`, `std.sys.Net`, `std.sys.Process`, and `std.sys.Env` capabilities.
+  - Enforced queue ownership via parameterized `exclude_queues`: wildcard `jobs worker`, `jobs run`, and `rain dev` never claim external queues, keeping slow I/O off the synchronous web event loop.
+  - Added `worker_stopping()` (`RAIN_WORKER_STOP_FILE`), `RAIN_WORKER_MAX_JOBS`, structured `worker.start` / `job.run` (`mode`, `outcome`, `error`) / `worker.shutdown` JSON events, and `jobs enqueue QUEUE WORKER [ARGS_JSON]` for one-shot triggers.
+- **Non-Cookie Custom-Auth Route Groups (`x-rain-auth: "custom"`)**:
+  - Routes marked `"x-rain-route": true` and `"x-rain-auth": "custom"` register in route ID range `3000000..3999999`, stay out of the browser cookie `api` client, and dispatch through `web_custom_action(req)` with automatic browser `Origin` rejection (`403`), zero session-cookie/CSRF evaluation, and a dedicated `"custom"` rate-limit bucket.
+- **Typed Named Query Parameters & Binary/206 Responses (`client.blood`)**:
+  - Non-collection, non-window routes in `web.json` now accept typed scalar `in: "query"` parameters (`namedQuery(...)`) and `206 Partial Content` / `audio/*` / `image/*` / `video/*` / `application/pdf` binary `Blob` responses.
+- **Private File Responses & Bounded Memory Baseline**:
+  - Threaded `std.sys.Fs` through authenticated `web_action` dispatch and `MemFs` probe/replay/audit fixtures for `http.serve_file` private media routes.
+  - Added `scripts/bench-file-responses.sh` and macOS arm64 baseline measurements in `RUNTIME-MEMORY.md` comparing `2 MiB` vs `16 MiB` `max_buffered_bytes` under 16 concurrent readers and mid-stream disconnects.
+- **Browser Deep Links (`x-rain-pages`) & Non-Colliding CRUD Handlers**:
+  - Added validated static and parameterized browser page aliases (`x-rain-pages`) sharing the root session and CSRF path.
+  - Prefixed private generated CRUD handlers with `crud_handle_*` so application slices can use natural model names without collisions.
+- **Preflight, Integration Suites, Multi-Binary Builds, and Role-Aware Audits**:
+  - Added `rain version --check` for scriptable pre-scaffold compiler capability checks.
+  - Bound optional `tests/integration.mjs` into full `rain verify` and `rain release` with per-suite timing extraction (`{"suites":[{"name":"...","elapsed_ms":N}]}`).
+  - Added optional `rain.binaries` (`[{"name":"subsonic","entry":"devices.main"}]`) built by `rain build` and built, digested, promoted, and checked by `rain release [--check]`.
+  - Added `x-rain-audit.roles` for custom role status assertions and surfaced the first failing fixture setup phase + error class (`fixture_error`) in `rain audit`.
+
+### Fixed
+- **Conflicting job retries**: `modify_job(..., "retry")` refuses retries when another active job owns the same deduplication key (`job_not_modifiable`) instead of raising a unique constraint violation.
+- **UTF-8 view form scanning**: Guarded the auth form scanner with an ASCII `<` check before slicing so multibyte UTF-8 characters (accented text, Japanese, emoji) never trigger a compiler trap.
+
+---
+
 ## v0.0.7 — 2026-12-29
 
 A single-binary HTTPS, IO-worker, and real-world DX release shaped by building and load-testing [Shelf](https://github.com/abradburne/rain) (~58k req/s raw, 2.8k–4.1k req/s authenticated SSR/API, 1.9k writes/s in 34 MiB RAM on Blood 0.0.25).

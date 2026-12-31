@@ -304,8 +304,8 @@ priv fn jobs_command(args: Vec<str>) -> u8 needs { sql.Db, std.sys.Clock, std.sy
     let action = if args.len() >= 2 { args[1].clone() } else { "status" }
     let value = if args.len() == 3 { args[2].clone() } else { "" }
     let now = job_clock()
-    if args.len() > 3 {
-        std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":false,\"code\":\"jobs_usage\",\"error\":\"Expected jobs status|health|schedules|list|run|tick|worker [queue] or retry|cancel ID\",\"next\":\"rain help jobs\"}\n") ?? return 1u8
+    if action != "enqueue" && args.len() > 3 {
+        std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":false,\"code\":\"jobs_usage\",\"error\":\"Expected jobs status|health|schedules|list|run|tick|worker [queue], enqueue QUEUE WORKER [JSON], or retry|cancel ID\",\"next\":\"rain help jobs\"}\n") ?? return 1u8
         return 1u8
     }
     let result = ""
@@ -337,6 +337,22 @@ priv fn jobs_command(args: Vec<str>) -> u8 needs { sql.Db, std.sys.Clock, std.sy
             return 1u8
         }
         result = "{\"schema_version\":1,\"ok\":true,\"id\":$id}"
+    } else if action == "enqueue" {
+        if args.len() != 4 && args.len() != 5 {
+            std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":false,\"code\":\"jobs_usage\",\"error\":\"Expected jobs enqueue QUEUE WORKER [ARGS_JSON]\",\"next\":\"rain help jobs\"}\n") ?? return 1u8
+            return 1u8
+        }
+        let q = args[2].clone()
+        let w = args[3].clone()
+        let a = if args.len() == 5 { args[4].clone() } else { "{}" }
+        let id = enqueue(JobSpec { queue: q.clone(), worker: w.clone(), args: a }, now) catch {
+            sql.Error.Usage => {
+                std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":false,\"code\":\"jobs_usage\",\"error\":\"Invalid queue, worker or JSON args\",\"next\":\"rain help jobs\"}\n") ?? return 1u8
+                return 1u8
+            },
+            err => fail err,
+        }
+        result = "{\"schema_version\":1,\"ok\":true,\"id\":$id,\"queue\":${std.json.encode(q)},\"worker\":${std.json.encode(w)}}"
     } else if action == "run" {
         let report = if is_external_queue(value) { run_external_one(value,now)? } else { run_one(value,now)? }
         result = std.json.encode(report)

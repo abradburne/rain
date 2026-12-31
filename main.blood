@@ -342,9 +342,21 @@ priv fn cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Std
         if enabled && views(inspect,true)? != 0 { return 1 }
         if !std.sys.Fs.exists("package.lock")? && run_blood(["pkg","lock"])? != 0 { return reject("Dependency resolution failed","lock_failed","blood pkg lock")? }
         if args[0] == "build" {
+            let .Some(extra_bins) = load_extra_binaries()? else {
+                return reject("Invalid rain.binaries configuration","invalid_binaries","rain help build")?
+            }
             let status = build_app("rain-app")?
             if status != 0 { return status }
-            return emit(r#"{"schema_version":1,"ok":true,"binary":"rain-app"}"#)?
+            let built: Vec<str> = []
+            for extra in extra_bins {
+                let es = build_app(extra.name, "", false, extra.entry)?
+                if es != 0 { return es }
+                built.push(extra.name.clone())
+            }
+            if built.is_empty() {
+                return emit(r#"{"schema_version":1,"ok":true,"binary":"rain-app"}"#)?
+            }
+            return emit("{\"schema_version\":1,\"ok\":true,\"binary\":\"rain-app\",\"extra_binaries\":${std.json.encode(built)}}")?
         }
         return run_dev_app(args)?
     }

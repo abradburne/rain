@@ -2,7 +2,7 @@
 
 Audit requires a successful owner fixture before scoring SQL use. Check scenario counts and actual statuses. Repair the editable debug.blood fixture if a parent or target account is missing.
 
-Rain 0.0.7 · Blood 0.0.25 · [Example app](https://github.com/abradburne/ember-rain)
+Rain 0.0.8 · Blood 0.0.25 · [Example app](https://github.com/abradburne/ember-rain)
 
 A 403 might come from the browser origin, CSRF or an application policy. Start with the failed request's `X-Request-ID` header or a `request_id` in the server log. The generated TypeScript client carries this value as `RainError.requestId` when present.
 
