@@ -3,6 +3,59 @@ namespace rain
 @derive(std.Json)
 priv struct CheckTiming { check: str, elapsed_ms: u64 }
 
+priv const BINARIES_FILE: str = "rain.binaries"
+
+@derive(std.Json)
+priv struct ExtraBinarySpec { name: str, entry: str }
+
+@derive(std.Json)
+priv struct ExtraBinaryDigest { name: str, entry: str, sha256: str }
+
+priv fn valid_entry_target(entry: str) -> bool {
+    if entry.is_empty() || entry.len() > 128 || !entry.contains(".") { return false }
+    for part in entry.split(".") {
+        if !valid_name(part) { return false }
+    }
+    true
+}
+
+priv fn load_extra_binaries() -> Option<Vec<ExtraBinarySpec>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(BINARIES_FILE)? { return .Some([]) }
+    let raw = std.sys.Fs.read_text(BINARIES_FILE)?
+    let items = std.json.decode<Vec<ExtraBinarySpec>>(raw) ?? return .None
+    if items.len() > 16 { return .None }
+    let seen: Vec<str> = []
+    for item in items {
+        if item.name == "rain-app" || !valid_dir_name(item.name) || !valid_entry_target(item.entry) || seen.contains(item.name) {
+            return .None
+        }
+        seen.push(item.name.clone())
+    }
+    .Some(move items)
+}
+
+priv fn parse_suite_timings(prefix: str, stdout: str) -> Vec<CheckTiming> {
+    let out: Vec<CheckTiming> = []
+    for raw_line in stdout.split("\n") {
+        let line = raw_line.trim()
+        if !line.starts_with("{") || !line.contains("\"suites\"") { continue }
+        let .Ok(doc) = try std.json.Doc.parse(line) else { continue }
+        let .Some(suites) = doc.root().get("suites") else { continue }
+        if !suites.is_array() { continue }
+        for i in 0..suites.len() {
+            if out.len() >= 32 { break }
+            if suites.at(i) is .Some(item) {
+                let name = property(item, "name")
+                if name.is_empty() || name.len() > 64 { continue }
+                if item.get("elapsed_ms") is .Some(ms) && ms.as_u64() is .Some(v) {
+                    out.push(CheckTiming { check:"$prefix:$name", elapsed_ms:v })
+                }
+            }
+        }
+    }
+    out
+}
+
 // Paths only select static checks. Never execute a path or interpolate it into argv.
 priv fn verification_steps(paths: Vec<str>, web: bool, deployed: bool, client: bool, releasing: bool = false) -> Vec<str> {
     let full = paths.is_empty()
@@ -156,6 +209,11 @@ priv fn verify_app(args: Vec<str>, history: Vec<Model>, models: Vec<Model>, cand
     let timings: Vec<CheckTiming> = []
     let audited = 0u64
     let tests = "null"
+    let .Some(extra_bins) = load_extra_binaries()? else {
+        return reject("Invalid rain.binaries configuration","invalid_binaries","rain help release")?
+    }
+    let built_extras: Vec<ExtraBinaryDigest> = []
+    let stage_dir = if (try std.text.rsplit_once(candidate, "/")) is .Ok(pair) { pair.before.clone() } else { "." }
     for check in checks {
         let started = std.sys.Clock.now()
         if check == "runtime" {
@@ -181,6 +239,13 @@ priv fn verify_app(args: Vec<str>, history: Vec<Model>, models: Vec<Model>, cand
         } else if check == "build" {
             if build_app(candidate, "", frozen)? != 0 { return reject("Release build failed","build_failed","rain build")? }
             binary = digest(candidate)?
+            for extra in extra_bins {
+                let out_path = "$stage_dir/${extra.name}"
+                if build_app(out_path, "", frozen, extra.entry)? != 0 {
+                    return reject("Secondary binary build failed for ${extra.name} (${extra.entry})","build_failed","rain release")?
+                }
+                built_extras.push(ExtraBinaryDigest { name:extra.name.clone(), entry:extra.entry.clone(), sha256:digest(out_path)? })
+            }
         } else if check == "audit" {
             let audit = if releasing { capture_app([candidate.clone(),"audit"]) } else { capture_dev_app(["audit"])? }
             if audit.status != 0 { return write_agent(audit)? }
@@ -193,14 +258,16 @@ priv fn verify_app(args: Vec<str>, history: Vec<Model>, models: Vec<Model>, cand
             if r.get("passed") is .Some(total) { audited = total.as_u64() ?? 0 }
         } else if check == "integration" {
             let executable = if releasing { candidate.clone() } else { DEV_BIN_PATH.clone() }
-            if captured_stdout(["node","tests/integration.mjs",executable]).is_none() {
+            let .Some(out) = captured_stdout(["node","tests/integration.mjs",executable]) else {
                 return reject("Integration checks failed or Node is unavailable. Run the suite directly for details.","integration_failed",if releasing { "rain release" } else { "node tests/integration.mjs .blood/rain-dev" })?
             }
+            for sub in parse_suite_timings("integration", out) { timings.push(sub.clone()) }
         } else if check == "browser" {
             let executable = if releasing { candidate.clone() } else { DEV_BIN_PATH.clone() }
-            if captured_stdout(["node","tests/browser.mjs",executable]).is_none() {
+            let .Some(out) = captured_stdout(["node","tests/browser.mjs",executable]) else {
                 return reject("Browser checks failed or the runner is unavailable. Run the suite directly for details.","browser_failed",if releasing { "rain release" } else { "node tests/browser.mjs .blood/rain-dev" })?
             }
+            for sub in parse_suite_timings("browser", out) { timings.push(sub.clone()) }
         } else if check == "deploy" {
             if deploy(true,true)? != 0 { return 1 }
         } else if check == "graph" {
@@ -238,7 +305,8 @@ priv fn verify_app(args: Vec<str>, history: Vec<Model>, models: Vec<Model>, cand
     }
     let identity = compiler_info()
     let artifact = if releasing { ",\"binary_sha256\":\"$binary\"" } else { "" }
-    let receipt = "$artifact,\"source_sha256\":\"$revision\",\"timings\":${std.json.encode(timings)},\"tests\":$tests,\"audit_passed\":$audited,\"browser\":\"$browser_status\",\"integration\":\"$integration_status\",\"compiler\":${std.json.encode(identity.compiler)}"
+    let extras_field = if built_extras.is_empty() { "" } else { ",\"extra_binaries\":${std.json.encode(built_extras)}" }
+    let receipt = "$artifact$extras_field,\"source_sha256\":\"$revision\",\"timings\":${std.json.encode(timings)},\"tests\":$tests,\"audit_passed\":$audited,\"browser\":\"$browser_status\",\"integration\":\"$integration_status\",\"compiler\":${std.json.encode(identity.compiler)}"
     let fixed_field = if auto_fix { ",\"auto_fixed\":${std.json.encode(auto_fixed)}" } else { "" }
     if scoped {
         return emit("{\"schema_version\":1,\"ok\":true,\"scoped\":true,\"ran\":${std.json.encode(checks)},\"skipped\":${std.json.encode(skipped)}$receipt$fixed_field,\"note\":\"Scoped verification checked only the supplied paths. Run rain verify before handoff.\"}")?

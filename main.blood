@@ -69,7 +69,7 @@ priv fn create(name: str, flags: Vec<str> = []) -> u8 needs { std.sys.Fs, std.sy
     emit("{\"schema_version\":1,\"ok\":true,\"directory\":\"$name\",\"next\":\"cd $name && rain context\"}")?
 }
 
-priv fn build_app(output: str, slot: str = "", frozen: bool = false) -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
+priv fn build_app(output: str, slot: str = "", frozen: bool = false, entry: str = "") -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
     let args: Vec<str> = []
     if frozen { args.push("--frozen") }
     if !slot.is_empty() {
@@ -80,6 +80,7 @@ priv fn build_app(output: str, slot: str = "", frozen: bool = false) -> u8 needs
     args.push("--release")
     args.push("--opt")
     args.push("z")
+    if !entry.is_empty() { args.push(entry.clone()) }
     args.push("-o")
     args.push(output.clone())
     run_blood(args, true)?

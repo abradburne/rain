@@ -1060,14 +1060,28 @@ priv fn reset_memory_db() needs { sql.Db } fails { sql.Error } {
     sql.exec_script(script)?
 }
 
-priv fn run_isolated_probe(spec: ProbeSpec, variation: str, expect_status: i64 = -1, max_sql: i64 = -1) -> Option<ProbeRun>
+priv enum IsolatedProbe {
+    Run(ProbeRun),
+    Failed(str, str),
+}
+
+priv fn run_isolated_probe(spec: ProbeSpec, variation: str, expect_status: i64 = -1, max_sql: i64 = -1) -> IsolatedProbe
     needs { std.sys.Fs, http.App, Trace, sql.Db, Sessions, std.sys.Random, std.sys.Clock }
 {
-    let result: Option<ProbeRun> = try {
+    let reset_err = ""
+    let reset_ok = try {
         reset_memory_db()?
+        true
+    } catch { err => { reset_err = std.text.show(err); false } }
+    if !reset_ok { return .Failed("reset", move reset_err) }
+    let probe_err = ""
+    let outcome: Option<ProbeRun> = try {
         .Some(probe_once(spec,variation,expect_status,max_sql)?)
-    } catch { _err => .None }
-    result
+    } catch { err => { probe_err = std.text.show(err); .None } }
+    match outcome {
+        .Some(run) => .Run(move run),
+        .None => .Failed("fixture_or_probe", move probe_err),
+    }
 }
 
 priv fn emit_probe_test(spec: ProbeSpec, expect_status: i64, max_sql: i64, matrix: Vec<str>, output: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
@@ -1139,14 +1153,16 @@ priv fn probe_cli(args: Vec<str>) -> u8 needs { http.App, Trace, sql.Db, Session
         }
     }
     let spec = ProbeSpec { method, path, as_role, body, has_body, keyed }
-    let .Some(primary) = run_isolated_probe(spec,"primary",expect_status,max_sql) else {
-        return debug_error("Probe execution failed. Check debug.blood fixture and route handler","probe_failed","rain doctor")
+    let primary = match run_isolated_probe(spec,"primary",expect_status,max_sql) {
+        .Run(run) => run,
+        .Failed(phase, err_class) => return debug_error("Probe failed in $phase ($err_class). Check debug.blood fixture and route handler","probe_failed","rain doctor"),
     }
     let matrix_runs: Vec<ProbeRun> = []
     let all_ok = primary.ok
     for item in matrix {
-        let .Some(run) = run_isolated_probe(spec,item,-1,max_sql) else {
-            return debug_error("Matrix variation '$item' failed to run","probe_failed","rain doctor")
+        let run = match run_isolated_probe(spec,item,-1,max_sql) {
+            .Run(r) => r,
+            .Failed(phase, err_class) => return debug_error("Matrix variation '$item' failed in $phase ($err_class)","probe_failed","rain doctor"),
         }
         if !run.ok { all_ok = false }
         matrix_runs.push(move run)
@@ -1196,10 +1212,12 @@ priv fn audit_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, http.App, Trace, sql
     let findings: Vec<AuditFinding> = []
     let excluded_builtin = 0u64
     let excluded_unmounted = 0u64
+    let excluded_custom_auth = 0u64
     let excluded_verb = 0u64
     let checked = 0u64
     let planned = 0u64
     let inconclusive = 0u64
+    let first_fixture_error = ""
     let pit = paths.fields()
     while pit.next(paths) is .Some(pentry) {
         let p = pentry.key_str()
@@ -1213,39 +1231,61 @@ priv fn audit_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, http.App, Trace, sql
             let op = mentry.value
             let mounted = op.get("x-rain-route") is .Some(f) && (f.as_bool() ?? false)
             if !mounted { excluded_unmounted += 1; continue }
+            if op.get("x-rain-auth") is .Some(a) && a.as_str() == .Some("custom") { excluded_custom_auth += 1; continue }
             let op_id = if op.get("operationId") is .Some(oid) { oid.as_str() ?? "" } else { "" }
             let op_secured = if op.get("security") is .Some(s) { s.len() > 0 } else { root_secured }
             let method = std.text.upper(verb)
             let label = "$method $p"
             let spec = ProbeSpec { method:method.clone(), path:p.clone(), as_role:"owner" }
             checked += 1
-            let scenarios: Vec<str> = ["owner"]
+            let scenarios: Vec<(str, i64)> = [("owner", -1i64)]
             if op_secured {
-                scenarios.push("anonymous")
-                scenarios.push("suspended")
-                if p.contains("{id}") || method == "PUT" || method == "DELETE" { scenarios.push("outsider") }
+                scenarios.push(("anonymous", -1i64))
+                scenarios.push(("suspended", -1i64))
+                if p.contains("{id}") || method == "PUT" || method == "DELETE" { scenarios.push(("outsider", -1i64)) }
             }
             if op.get("x-rain-audit") is .Some(rule) {
-                if rule.get("outsider_items").is_some() { scenarios.push("scoped_outsider") }
+                if rule.get("outsider_items").is_some() { scenarios.push(("scoped_outsider", -1i64)) }
                 if rule.get("invalid_value") is .Some(flag) && flag.as_bool() == .Some(true) {
-                    scenarios.push("invalid")
-                    scenarios.push("invalid_value")
+                    scenarios.push(("invalid", -1i64))
+                    scenarios.push(("invalid_value", -1i64))
+                }
+                if rule.get("roles") is .Some(roles_obj) && roles_obj.is_object() {
+                    let rit = roles_obj.fields()
+                    while rit.next(roles_obj) is .Some(rentry) {
+                        let rname = rentry.key_str()
+                        if rentry.value.as_i64() is .Some(exp) && exp >= 100 && exp <= 599 {
+                            scenarios.push((rname.clone(), exp))
+                        }
+                    }
                 }
             }
-            if op.get("x-rain-idempotency") is .Some(key) && (key.as_bool() ?? false) { scenarios.push("duplicate") }
-            for scenario in scenarios {
+            if op.get("x-rain-idempotency") is .Some(key) && (key.as_bool() ?? false) { scenarios.push(("duplicate", -1i64)) }
+            for (scenario, role_expect) in scenarios {
                 planned += 1
-                let .Some(run) = run_isolated_probe(spec,scenario,-1,max_sql) else {
-                    inconclusive += 1
-                    findings.push(AuditFinding { route:label.clone(),op_id:op_id.clone(),check:scenario.clone(),
-                        status:0,sql_statements:0,message:"Probe failed before producing a result" })
-                    continue
+                let run = match run_isolated_probe(spec,scenario,role_expect,max_sql) {
+                    .Run(r) => r,
+                    .Failed(phase, err_class) => {
+                        inconclusive += 1
+                        if first_fixture_error.is_empty() { first_fixture_error = "$phase:$err_class" }
+                        findings.push(AuditFinding { route:label.clone(),op_id:op_id.clone(),check:scenario.clone(),
+                            status:0,sql_statements:0,message:"Probe failed in $phase ($err_class)",
+                            hint:"Check debug.blood fixture setup for the first failing phase." })
+                        continue
+                    },
                 }
-                let success = scenario == "owner" || scenario == "duplicate"
+                let custom_role = role_expect >= 0
+                let success = !custom_role && (scenario == "owner" || scenario == "duplicate")
                 let declared = op.get("responses") is .Some(responses) && responses.get(std.text.show(run.status)).is_some()
                 let over = run.sql_statements > max_sql || run.original_sql > max_sql
-                if !run.ok || (success && (!declared || run.status < 200 || run.status >= 300)) {
+                let failed = if custom_role {
+                    !run.ok || run.status != role_expect || over
+                } else {
+                    !run.ok || (success && (!declared || run.status < 200 || run.status >= 300))
+                }
+                if failed {
                     let reason = if over { "SQL budget exceeded ($max_sql)" }
+                        else if custom_role { "Expected status $role_expect for role $scenario, got ${run.status}" }
                         else if success { "Check success status, fixture, response, notifications and replay." }
                         else if scenario == "scoped_outsider" { "Unexpected rows for outsider" }
                         else if scenario == "invalid" || scenario == "invalid_value" { "Expected rejection of invalid input" }
@@ -1264,10 +1304,11 @@ priv fn audit_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, http.App, Trace, sql
     }
     let idx_hints: Vec<IndexHint> = audit_missing_indexes() ?? []
     let idx_field = if idx_hints.is_empty() { "" } else { ",\"index_hints\":${std.json.encode(idx_hints)}" }
+    let fix_err_field = if first_fixture_error.is_empty() { "" } else { ",\"fixture_error\":${std.json.encode(first_fixture_error)}" }
     let ok = findings.is_empty() && excluded_verb == 0
     let shown = if findings.len() > 16 { findings.slice(0,16) } else { findings.clone() }
     let next = if ok { "rain verify" } else { "Inspect findings with rain probe and tighten web_app.blood policy or queries" }
-    std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":$ok,\"kind\":\"audit\",\"isolation\":\"sqlite-memory\",\"routes_checked\":$checked,\"excluded\":{\"builtin\":$excluded_builtin,\"unmounted\":$excluded_unmounted,\"unsupported_verb\":$excluded_verb},\"omitted\":${findings.len() - shown.len()},\"planned\":$planned,\"ran\":${planned - inconclusive},\"passed\":${planned - findings.len()},\"failed\":${findings.len() - inconclusive},\"skipped\":0,\"inconclusive\":$inconclusive,\"max_sql\":$max_sql,\"finding_count\":${findings.len()},\"findings\":${std.json.encode(shown)}$idx_field,\"next\":${std.json.encode(next)}}\n") ?? return 1u8
+    std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":$ok,\"kind\":\"audit\",\"isolation\":\"sqlite-memory\",\"routes_checked\":$checked,\"excluded\":{\"builtin\":$excluded_builtin,\"unmounted\":$excluded_unmounted,\"custom_auth\":$excluded_custom_auth,\"unsupported_verb\":$excluded_verb},\"omitted\":${findings.len() - shown.len()},\"planned\":$planned,\"ran\":${planned - inconclusive},\"passed\":${planned - findings.len()},\"failed\":${findings.len() - inconclusive},\"skipped\":0,\"inconclusive\":$inconclusive,\"max_sql\":$max_sql,\"finding_count\":${findings.len()},\"findings\":${std.json.encode(shown)}$fix_err_field$idx_field,\"next\":${std.json.encode(next)}}\n") ?? return 1u8
     if ok { 0u8 } else { 1u8 }
 }
 

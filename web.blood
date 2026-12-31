@@ -1733,11 +1733,21 @@ priv fn web_reply_builtin(req: http.Request, token: str, registration: str) -> B
 priv fn web_reply(req: http.Request, token: str, registration: str) -> http.Response
     needs { Cookies, Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace, std.sys.Fs, RateLimit } fails { sql.Error }
 {
+    let route = req.route_id()
+    if route >= 3000000 && route < 4000000 {
+        if req.header("origin").is_some() { Trace.mark(.OriginDenied); return forbidden() }
+        match RateLimit.check(rate_limit_key("custom", req.route_pattern() ?? "route", client_bucket(req))) {
+            .Allowed => {},
+            .Denied { retry_after_ns } => return rate_limited_response(retry_after_ns),
+            .ExceedsBurst => return rate_limited_response(1_000_000_000u64),
+        }
+        Trace.mark(.Handler)
+        return dispatch_custom_auth(req)? ?? forbidden()
+    }
     let user = match web_reply_builtin(req, token, registration)? {
         .Done(res) => return res,
         .Custom(u) => u,
     }
-    let route = req.route_id()
     if !web_allowed(user,req)? { Trace.mark(.PolicyDenied); return forbidden() }
     Trace.mark(.PolicyPassed)
     Trace.mark(.Handler)
@@ -2131,13 +2141,14 @@ priv layer RainStream(instance: str, expected: str, authority: str, recording: b
         let route = req.route_id()
         let token = session_key(req)
         let socket = req.route_id() == 900005
+        let custom_auth = route >= 3000000 && route < 4000000
         let origin = req.header("origin") ?? ""
         let host = req.header("host") ?? ""
         let queries = -1i64
         let response = if ambiguous_request(req) {
             Trace.mark(.AmbiguousHeaders)
             invalid_headers()
-        } else if host != authority || ((socket || (req.method() != .Get && req.method() != .Head)) && origin != expected) {
+        } else if host != authority || (custom_auth && !origin.is_empty()) || (!custom_auth && (socket || (req.method() != .Get && req.method() != .Head)) && origin != expected) {
             Trace.mark(.OriginDenied)
             forbidden()
         } else if http.unmatched_response(req) is .Some(error) { Trace.mark(.Unmatched); error }

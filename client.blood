@@ -82,17 +82,73 @@ priv fn route_path(path: str) -> bool {
     true
 }
 
+priv fn is_binary_content(response: std.json.DocNode) -> bool {
+    let .Some(media) = response.get("content") else { return false }
+    if !media.is_object() { return false }
+    let it = media.fields()
+    while it.next(media) is .Some(entry) {
+        let ct = entry.key_str()
+        if ct == "application/octet-stream" || ct == "application/pdf" || ct.starts_with("image/") || ct.starts_with("audio/") || ct.starts_with("video/") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn collect_named_queries(group: std.json.DocNode, operation: std.json.DocNode) -> Option<(Vec<str>, bool)> {
+    let fields: Vec<str> = []
+    let seen: Vec<str> = []
+    let any_required = false
+    for source in [group, operation] {
+        if source.get("parameters") is .Some(list) {
+            if !list.is_array() { return .None }
+            for i in 0..list.len() {
+                let .Some(param) = list.at(i) else { return .None }
+                if property(param,"in") != "query" { continue }
+                let qname = property(param,"name")
+                if !valid_name(qname) || seen.contains(qname) { return .None }
+                let .Some(schema) = param.get("schema") else { return .None }
+                let qtype = match property(schema,"type") {
+                    "string" => "string",
+                    "integer" | "number" => "number",
+                    "boolean" => "boolean",
+                    _ => return .None,
+                }
+                let req = param.get("required") is .Some(r) && (r.as_bool() ?? false)
+                if req { any_required = true }
+                let opt = if req { "" } else { "?" }
+                seen.push(qname.clone())
+                fields.push("${std.json.encode(qname)}$opt: $qtype")
+            }
+        }
+    }
+    .Some((move fields, any_required))
+}
+
 priv fn parameters_ok(path: str, operation: std.json.DocNode, group: std.json.DocNode) -> bool {
     let has_id = path.contains("{id}")
     let found = false
     let keyed = false
+    let is_collection = operation.get("x-rain-collection").is_some()
+    let is_window = operation.get("x-rain-window") is .Some(window) && (window.as_bool() ?? false)
+    let seen_query: Vec<str> = []
     for source in [group,operation] {
         if source.get("parameters") is .Some(list) {
             if !list.is_array() { return false }
             for i in 0..list.len() {
                 let .Some(param) = list.at(i) else { return false }
-                if property(param,"in") == "query" && operation.get("x-rain-collection").is_some() { continue }
-                if property(param,"in") == "query" && property(param,"name") == "cursor" && operation.get("x-rain-window") is .Some(window) && (window.as_bool() ?? false) { continue }
+                if property(param,"in") == "query" {
+                    if is_collection { continue }
+                    if is_window && property(param,"name") == "cursor" { continue }
+                    if is_window { return false }
+                    let qname = property(param,"name")
+                    if !valid_name(qname) || seen_query.contains(qname) { return false }
+                    let .Some(schema) = param.get("schema") else { return false }
+                    let qtype = property(schema,"type")
+                    if qtype != "string" && qtype != "integer" && qtype != "number" && qtype != "boolean" { return false }
+                    seen_query.push(qname.clone())
+                    continue
+                }
                 if property(param,"in") == "header" && property(param,"name") == "X-CSRF-Token" { continue }
                 if property(param,"in") == "header" && property(param,"name") == "Idempotency-Key" {
                     let .Some(required) = param.get("required") else { return false }
@@ -132,7 +188,9 @@ priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings
     let registrations = ""
     let writes = ""
     let collections = ""
+    let has_custom_auth = false
     let windows = false
+    let named_queries = false
     let sockets = false
     let links = ""
     let calls = ""
@@ -162,6 +220,12 @@ priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings
             if !valid_name(name) || names.contains(name) { return .None }
             names.push(name.clone())
             let keyed = op.get("x-rain-idempotency").is_some()
+            let custom_auth = false
+            if op.get("x-rain-auth") is .Some(auth_mode) {
+                if auth_mode.as_str() != .Some("custom") { return .None }
+                custom_auth = true
+            }
+            if custom_auth && (!web || keyed || socket || path.starts_with("/auth/") || !(op.get("x-rain-route") is .Some(r) && (r.as_bool() ?? false))) { return .None }
             // Built-in account actions dispatch before the application handler
             // and cannot claim a write receipt.
             if keyed && (!web || verb != "post" || socket || path == "/auth/register" || path == "/auth/login" || path == "/auth/logout" || path == "/auth/recover") { return .None }
@@ -195,6 +259,15 @@ priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings
                 args.push("cursor?: PageWindow")
                 param = if has_id { "id, cursor" } else { "cursor" }
                 suffix_query = " + pageQuery(cursor)"
+            } else if op.get("x-rain-collection").is_none() {
+                let .Some((qfields, qreq)) = collect_named_queries(entry.value, op) else { return .None }
+                if !qfields.is_empty() {
+                    named_queries = true
+                    let qopt = if qreq { "" } else { "?" }
+                    args.push("query$qopt: { ${std.text.join(qfields, "; ")} }")
+                    param = if has_id { "id, query" } else { "query" }
+                    suffix_query = " + namedQuery(query)"
+                }
             }
             links.push("  $name: (${std.text.join(args,", ")}) => '$url'$suffix_query,\n")
             let body = ""
@@ -224,11 +297,11 @@ priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings
             let .Some(responses) = op.get("responses") else { return .None }
             let success = ""
             let result = "unknown"
-            for status in ["200","201","202","204"] {
+            for status in ["200","201","202","204","206"] {
                 if responses.get(status) is .Some(response) {
                     if capture || keyed { success = status.clone() }
                     result = if status == "204" { "void" } else { payload(root,response) }
-                    if response.get("content") is .Some(media) && (media.get("application/octet-stream").is_some() || media.get("image/png").is_some()) { result = "Blob" }
+                    if is_binary_content(response) { result = "Blob" }
                     break
                 }
             }
@@ -239,7 +312,9 @@ priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings
                 else if body == ", body" { body = ", body, true" }
                 else if body.starts_with(", body, false") { body = body.replace(", body, false", ", body, true") }
             }
-            calls.push("  $name: (${std.text.join(args,", ")}) => send<$result>('${std.text.upper(verb)}', paths.$name($param)$body),\n")
+            if !custom_auth {
+                calls.push("  $name: (${std.text.join(args,", ")}) => send<$result>('${std.text.upper(verb)}', paths.$name($param)$body),\n")
+            }
             let variant = "Op_$name"
             let suffix = if has_id { "(i64)" } else { "" }
             variants.push("    $variant$suffix,\n")
@@ -250,7 +325,8 @@ priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings
             cases.push("    }\n")
             if op.get("x-rain-route") is .Some(custom) {
                 if (custom.as_bool() ?? false) {
-                    registrations.push("    b.add_endpoint(http.${verb}_route(\"$path\")$cap,${1000000 + names.len()})?\n")
+                    let route_id = if custom_auth { has_custom_auth = true; 3000000 + names.len() } else { 1000000 + names.len() }
+                    registrations.push("    b.add_endpoint(http.${verb}_route(\"$path\")$cap,$route_id)?\n")
                 }
             }
         }
@@ -275,6 +351,11 @@ priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings
     let builder = if registrations.is_empty() { "_b" } else { "b" }
     server.push("\npriv fn contract_routes(mut $builder: http.RouterBuilder) fails { http.RouteConflict } {\n$registrations}\n")
     if web {
+        if has_custom_auth {
+            server.push("\npriv fn dispatch_custom_auth(req: http.Request) -> Option<http.Response> needs { std.sys.Fs, Cookies, Trace, sql.Db, Live, std.sys.Clock, std.sys.Random } fails { sql.Error } {\n    .Some(web_custom_action(req)?)\n}\n")
+        } else {
+            server.push("\npriv fn dispatch_custom_auth(_req: http.Request) -> Option<http.Response> needs { std.sys.Fs, Cookies, Trace, sql.Db, Live, std.sys.Clock, std.sys.Random } fails { sql.Error } { .None }\n")
+        }
         if writes.is_empty() {
             server.push("\npriv fn write_operation(_req: http.Request) -> Option<str> { .None }\n")
         } else {
@@ -289,6 +370,7 @@ priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings
     if !writes.is_empty() { client.push(WRITE_CLIENT) }
     if !collections.is_empty() { client.push(COLLECTION_CLIENT) }
     if windows { client.push(WINDOW_CLIENT) }
+    if named_queries { client.push(NAMED_QUERY_CLIENT) }
     if sockets { client.push(LIVE_CLIENT) }
     if uploads { client.push(UPLOAD_CLIENT) }
     client.push("\nexport const paths = {\n$links} as const\n\nexport const api = {\n$calls} as const\n")
@@ -342,6 +424,18 @@ function pageQuery(cursor?: PageWindow): string {
   if (!cursor) return ''
   if (!['before', 'after', 'around'].includes(cursor.direction)) throw new RangeError('Invalid cursor')
   return '?cursor=' + cursor.direction + ':' + identifier(cursor.id,1)
+}
+"###
+
+priv const NAMED_QUERY_CLIENT: str = r###"
+function namedQuery(params?: Record<string, string | number | boolean | undefined>): string {
+  if (!params) return ''
+  const q = new URLSearchParams()
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined) q.set(k, String(v))
+  }
+  const text = q.toString()
+  return text ? '?' + text : ''
 }
 "###
 

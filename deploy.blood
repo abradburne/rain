@@ -303,6 +303,17 @@ priv fn check_release() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sy
        !(assets is .Some(items) && items.encode() == std.json.encode(asset_manifest()?)) {
         return reject("Package differs from release receipt","release_mismatch","rain release")?
     }
+    if root.get("extra_binaries") is .Some(extras) {
+        if !extras.is_array() { return reject("Invalid extra_binaries in release receipt","invalid_release","rain release")? }
+        for i in 0..extras.len() {
+            let .Some(item) = extras.at(i) else { return reject("Invalid extra_binaries in release receipt","invalid_release","rain release")? }
+            let name = property(item,"name")
+            let expected_sha = property(item,"sha256")
+            if !valid_dir_name(name) || !std.sys.Fs.exists(name)? || digest(name)? != expected_sha {
+                return reject("Secondary binary '$name' differs from release receipt","release_mismatch","rain release")?
+            }
+        }
+    }
     emit(r#"{"schema_version":1,"ok":true,"checked":["binary","assets","verification"]}"#)?
 }
 
@@ -352,11 +363,22 @@ priv fn release(history: Vec<Model>, models: Vec<Model>) -> u8 needs { std.sys.C
     let assets = asset_manifest()?
     if binary != digest(candidate)? || source != std.enc.hex_32(std.crypto.sha256(std.json.encode(source_manifest()?))) { return reject("Inputs changed during release","stale_release","rain release")? }
     let compiler = compiler_info()
-    let manifest = "{\"ok\":true,\"schema_version\":1,\"binary\":\"rain-app\",\"sha256\":\"$binary\",\"lock_sha256\":\"$lock\",\"api_sha256\":\"$api\",\"migrations\":$count,\"rain\":\"$RAIN_VERSION\",\"compiler\":${std.json.encode(compiler.compiler)},\"source_sha256\":\"$source\",\"assets\":${std.json.encode(assets)},\"verification\":${receipt.1},\"checks\":$RELEASE_CHECKS}"
+    let extra_specs = load_extra_binaries()? ?? []
+    let extra_digests: Vec<ExtraBinaryDigest> = []
+    for extra in extra_specs {
+        let staged_path = "$stage/${extra.name}"
+        if !std.sys.Fs.exists(staged_path)? { return reject("Missing staged secondary binary ${extra.name}","invalid_release","rain release")? }
+        extra_digests.push(ExtraBinaryDigest { name:extra.name.clone(), entry:extra.entry.clone(), sha256:digest(staged_path)? })
+    }
+    let extras_json = if extra_digests.is_empty() { "" } else { ",\"extra_binaries\":${std.json.encode(extra_digests)}" }
+    let manifest = "{\"ok\":true,\"schema_version\":1,\"binary\":\"rain-app\",\"sha256\":\"$binary\"$extras_json,\"lock_sha256\":\"$lock\",\"api_sha256\":\"$api\",\"migrations\":$count,\"rain\":\"$RAIN_VERSION\",\"compiler\":${std.json.encode(compiler.compiler)},\"source_sha256\":\"$source\",\"assets\":${std.json.encode(assets)},\"verification\":${receipt.1},\"checks\":$RELEASE_CHECKS}"
     let .Ok(doc) = try std.json.Doc.parse(manifest) else { return reject("Invalid release receipt","invalid_release","rain verify")? }
     if !release_evidence(doc.root()) { return reject("Incomplete release evidence","invalid_release","rain verify")? }
     if interrupted_edit()? { return 1 }
     std.sys.Fs.rename(candidate,"rain-app")?
+    for extra in extra_digests {
+        std.sys.Fs.rename("$stage/${extra.name}", extra.name)?
+    }
     std.sys.Fs.write_atomic("rain-release.json",std.bytes.of_str("$manifest\n"))?
     emit(manifest)?
 }

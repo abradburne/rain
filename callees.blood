@@ -130,7 +130,7 @@ priv fn collect_workspace_files(dir: str, prefix: str, mut files: Vec<str>) need
             }
             continue
         }
-        if entry.name.ends_with(".blood") || (prefix.is_empty() && (entry.name == "web.json" || entry.name == "rain.features" || entry.name == "rain.schema" || entry.name == "package.lock")) {
+        if entry.name.ends_with(".blood") || (prefix.is_empty() && (entry.name == "web.json" || entry.name == "rain.features" || entry.name == "rain.schema" || entry.name == "rain.binaries" || entry.name == "package.lock")) {
             if !files.contains(rel) { files.push(move rel) }
         }
     }

@@ -435,3 +435,42 @@ test "HTML deep links reuse page sessions and stay out of JSON clients" {
     }
     assert bindings(r#"{"paths":{"/shelf":{}},"x-rain-pages":["/shelf"]}"#,true).is_none()
 }
+
+test "named query parameters and binary 206 responses generate typed clients" {
+    let spec = r#"{"paths":{"/library":{"get":{"operationId":"listLibrary","x-rain-route":true,"parameters":[{"name":"after","in":"query","schema":{"type":"integer"}},{"name":"q","in":"query","schema":{"type":"string"}}],"responses":{"200":{"content":{"application/json":{"schema":{"type":"array","items":{"type":"string"}}}}}}}},"/audio/{id}":{"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"integer"}}],"get":{"operationId":"streamAudio","x-rain-route":true,"parameters":[{"name":"nonce","in":"query","schema":{"type":"string"}}],"responses":{"206":{"content":{"audio/flac":{"schema":{"type":"string","format":"binary"}}}}}}}}}"#
+    let .Some(bound) = bindings(spec,true,true) else { assert false; return }
+    assert bound.client.contains("function namedQuery(")
+    assert bound.client.contains(r#"listLibrary: (query?: { "after"?: number; "q"?: string }) => '/library' + namedQuery(query)"#)
+    assert bound.client.contains(r#"streamAudio: (id: number, query?: { "nonce"?: string }) => send<Blob>('GET', paths.streamAudio(id, query), undefined, true)"#)
+    assert bound.server.contains("dispatch_custom_auth(_req: http.Request)")
+}
+
+test "custom auth routes register in non-cookie range and stay out of browser api" {
+    let spec = r#"{"paths":{"/rest/ping":{"post":{"operationId":"devicePing","x-rain-route":true,"x-rain-auth":"custom","responses":{"200":{"description":"ok"}}}}}}"#
+    let .Some(bound) = bindings(spec,true) else { assert false; return }
+    assert bound.server.contains("http.post_route(\"/rest/ping\").with_max_body(65536),3000001")
+    assert bound.server.contains(".Some(web_custom_action(req)?)")
+    assert bound.client.contains("devicePing: () => '/rest/ping'")
+    assert !bound.client.contains("send<unknown>('POST', paths.devicePing")
+    // Invalid x-rain-auth value or combining with idempotency is rejected.
+    assert bindings(spec.replace("\"custom\"","\"bogus\""),true).is_none()
+    assert bindings(r#"{"paths":{"/rest/ping":{"post":{"operationId":"devicePing","x-rain-route":true,"x-rain-auth":"custom","x-rain-idempotency":true,"responses":{"200":{},"400":{},"409":{}}}}}}"#,true).is_none()
+}
+
+test "verify parses per-suite timings and validates rain.binaries specs" {
+    let stdout = "running suites\n{\"suites\":[{\"name\":\"devices\",\"elapsed_ms\":1250},{\"name\":\"workers\",\"elapsed_ms\":840}]}\ndone\n"
+    let parsed = parse_suite_timings("integration", stdout)
+    assert parsed.len() == 2
+    assert parsed[0].check == "integration:devices" && parsed[0].elapsed_ms == 1250
+    assert parsed[1].check == "integration:workers" && parsed[1].elapsed_ms == 840
+    provide { std.sys.MemFs } {
+        assert (load_extra_binaries()? ?? []).is_empty()
+        std.sys.write_text(BINARIES_FILE, r#"[{"name":"subsonic","entry":"devices.main"}]"#)?
+        let .Some(bins) = load_extra_binaries()? else { assert false; return }
+        assert bins.len() == 1 && bins[0].name == "subsonic" && bins[0].entry == "devices.main"
+        std.sys.write_text(BINARIES_FILE, r#"[{"name":"rain-app","entry":"devices.main"}]"#)?
+        assert load_extra_binaries()?.is_none()
+        std.sys.write_text(BINARIES_FILE, r#"[{"name":"bad","entry":"no_dot"}]"#)?
+        assert load_extra_binaries()?.is_none()
+    }
+}
