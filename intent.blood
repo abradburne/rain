@@ -427,7 +427,7 @@ priv fn generate_search_index_source(m: Model, fields: Vec<str>, scope: str) -> 
         let skind = model_field_kind(m, scope) ?? return .None
         if skind != "integer" && !reference(skind) { return .None }
     }
-    let plural = table_for(m.name)
+    let plural = model_table(m)
     let tbl = "${plural}_search"
     let row_struct = "${m.name}SearchRow"
     let id_col = "record_id"
@@ -562,7 +562,8 @@ priv fn intent_command(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) 
             if item.op == "add_model" && is_reserved_model_name(target) {
                 return reject("Model name '$target' is reserved by Rain's runtime. Choose a different model name (you can still use any public route path in web.json).","reserved_model_name","rain context models")?
             }
-            let m = Model { op:gen_op, name:target.clone(), fields:item.fields.clone() }
+            let tbl = if gen_op == "create" { new_model_table(target) } else { "" }
+            let m = Model { op:gen_op, name:target.clone(), fields:item.fields.clone(), table:tbl }
             let encoded = std.json.encode(m)
             let duplicate = false
             for existing in next_history { if std.json.encode(existing) == encoded { duplicate = true } }
@@ -620,7 +621,7 @@ priv fn intent_command(args: Vec<str>, models: Vec<Model>, history: Vec<Model>) 
             let .Some(target_model) = found_m else {
                 return reject("Unknown model '${item.model}' for add_search_index.","invalid_search_intent","rain context models")?
             }
-            let plural = table_for(target_model.name)
+            let plural = model_table(target_model)
             let sfile = slice_path("search_$plural")?
             if std.sys.Fs.exists(sfile)? {
                 return reject("Search index file $sfile already exists. Edit it directly.","slice_exists","rain context models")?

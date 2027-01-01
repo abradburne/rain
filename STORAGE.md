@@ -21,7 +21,7 @@ Keep the bucket private and use a separate bucket per environment. Grant GetObje
 [{"AllowedOrigins":["https://chat.example.com"],"AllowedMethods":["PUT"],"AllowedHeaders":["Content-Type"]}]
 ```
 
-Run `rain storage check` to write, read, verify and delete a probe object. Also test from a browser to exercise CORS. Keep clocks synchronized and redact query strings, upload URLs and tokens from logs. Blood's TLS implementation is unaudited.
+Run `rain storage check` to write, read, verify and delete a probe object. Also test from a browser to exercise CORS. Keep clocks synchronized and redact query strings, upload URLs and tokens from logs. Outbound TLS and SigV4 signing use Blood's statically linked AWS-LC backends (`tls.awslc` and `crypto.awslc`); Blood and Rain remain pre-alpha.
 
 ## Application contract
 

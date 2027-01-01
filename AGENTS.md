@@ -1,6 +1,6 @@
 # Rain contributor guide
 
-Rain is a standalone Blood 0.0.25 application. Work from this checkout, outside the compiler workspace.
+Rain is a standalone Blood 0.0.28 application. Work from this checkout, outside the compiler workspace.
 
 - Run `blood test` after edits. Finish with `blood check`, `blood lint` and `blood build -o /tmp/rain`.
 - Use a new temporary directory outside this repository for each generated app. Check `rain new demo`, then run `rain test --json`, `rain status`, `rain migrate` twice, `blood check` and `blood lint main.blood rain_generated.blood` inside it.

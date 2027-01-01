@@ -2,6 +2,34 @@
 
 All notable changes to Rain are documented in this file.
 
+## v0.0.9 — 2027-01-01
+
+A workers, public-API, routing, and schema-ergonomics release shaped by building [Pulse](https://github.com/abradburne/rain) (uptime monitoring with outbound HTTPS probing, concurrent workers, public status pages, and HMAC-signed webhooks).
+
+### Added
+- **Full Outbound Networking & Parallel Workers (`jobs.blood`)**:
+  - Threaded `http.Client`, `tls.Tls`, `crypto.Crypto`, `std.sys.Dns`, `std.sys.TlsRoots`, and `std.sys.Random` into `perform_external_job(job, now)` so outbound HTTP probes and signed webhooks run directly inside `jobs worker` without a separate binary.
+  - Added independent `RAIN_WORKER_ALLOW_HTTP=1` and `RAIN_WORKER_ALLOW_PRIVATE_IPS=1` flags (plus `RAIN_WORKER_ALLOW_LOCAL=1` shorthand for dev) so production workers can probe public `http://` targets without disabling SSRF protection.
+  - Added `jobs worker [QUEUE] --concurrency N` (`1..64`) spawning `N` supervised child worker processes via `std.os.self_path()` for true parallel execution (`worker.pool_start` / `worker.pool_shutdown`), plus `claim_next_jobs(queue, now, limit)` for single-process `http.Client.execute_all` batching.
+- **Managed Dev Workers (`rain dev --with-workers`)**:
+  - Added `--with-workers` (combinable with `--no-watch`) to spawn `jobs worker <queue>` for declared `external_queues()` and any `"dev": true` entries in `rain.binaries`, automatically restarting them on rebuild and cleaning up on exit.
+- **Validated String Path Parameters & Public CORS Routes (`client.blood`, `web.blood`, `debug.blood`)**:
+  - Added validated string path parameters (e.g. `/status/{slug}`, `/api/public/status/{slug}`) on both `x-rain-pages` and `x-rain-route` endpoints, generating `valid_path_segment(s)` + multi-arg `WebRoute` variants on the server, `pathSegment(value)` in `rain_client.ts`, and `path_param(req, idx)` for `web_page`.
+  - Added `"x-rain-auth": "public"` (GET-only, route ID range `4000000..4999999`, dispatching to `web_public_action(req)` without rejecting `Origin` or trusting cookies/CSRF) and optional `"x-rain-cors": true` (`Access-Control-Allow-Origin: *`, `Vary: Origin`), verified directly by `rain audit`.
+- **Schema Generator Ergonomics (`schema.blood`, `generate.blood`, `orm.blood`, `collections.blood`)**:
+  - Added backwards-compatible English pluralization recorded in `Model.table` in `rain.schema` (e.g. `Delivery` → `deliveries`) while preserving existing table names and migration checksums byte for byte.
+  - Added nullable columns (`resolved_at:integer?` → `Option<i64>`, `is_null_*` / `is_not_null_*` query helpers) and `:cascade` / `?:set_null` foreign key delete modes (`monitor_id:Monitor:cascade`, `parent_id:Monitor?:set_null`).
+  - Replaced the blanket `*Page` model-name ban with pairwise generated-type collision checks so `StatusPage` is allowed unless a `Status` model also exists.
+
+### Improved
+- **Actionable `web.json` Diagnostics & Strict Extension Checks (`client.blood`, `views.blood`)**:
+  - Replaced opaque `Invalid web.json` errors with structured `path`, `method`, `field`, and `reason` JSON diagnostics.
+  - Rejected unknown `x-rain-*` root/operation keys (with an explicit hint pointing `x-rain-page` to top-level `x-rain-pages`) and surfaced `x-rain-pages` in `rain web` / `rain inspect` output.
+- **`rain verify --detail` Fallback (`verify.blood`)**:
+  - Surfaced bounded `blood check` stderr under `"detail"` when `--detail` is passed on stock Blood 0.0.28 without `check_faults == 1`.
+
+---
+
 ## v0.0.8 — 2026-12-31
 
 A schema-recovery, external-worker, custom-auth, and verification release shaped by porting [Buttermint](https://github.com/abradburne/rain) to 100% pure Blood and Rain (zero Python workers, 45 migrations, 47 OpenSubsonic operations, and bounded private media serving).

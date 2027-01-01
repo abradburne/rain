@@ -40,8 +40,8 @@ priv fn feature_manifest(name: str, f: Features) -> str {
     for line in MANIFEST_TEXT.split("\n") {
         if !f.postgres && line.contains("\"sql.pg\"") { continue }
         if !f.images && line.contains("\"image\"") { continue }
-        if !f.tls && (line.contains("name: \"tls\"") || line.contains("name: \"http.tls\"")) { continue }
-        if f.tls && line.contains("via: [\"http\", \"tls\"]") { continue }
+        if !f.tls && line.contains("name: \"http.tls\"") { continue }
+        if line.contains("via: [\"http\", \"tls\"]") { continue }
         if !line.is_empty() { output.push("$line\n") }
     }
     output.replace("APPNAME",name)
@@ -64,10 +64,11 @@ priv fn entry_source(web: bool, f: Features) -> str {
         let checkpoint ="#)
     }
     if web && f.tls {
-        src = src.replace("std.sys.Random, std.sys.Fs } fails { sql.Error } {","std.sys.Random, std.sys.Fs, http.Client } fails { sql.Error } {")
+        let call = if f.storage { "storage_app(args,dev,production)?" } else { "run_app(args,dev,production)?" }
+        src = src.replace("tls.Tls, crypto.Crypto } fails { sql.Error } {","tls.Tls, crypto.Crypto, http.Client } fails { sql.Error } {")
             .replace("} else if !args.is_empty() && args[0] == \"jobs\" {","} else if !args.is_empty() && args[0] == \"tls\" {\n        return tls_cli(args)?\n    } else if !args.is_empty() && args[0] == \"jobs\" {")
             .replace("args[0] != \"jobs\"","args[0] != \"jobs\" && args[0] != \"tls\"")
-            .replace("run_app(args,dev,production)?","provide { std.tasks.Tasks = std.tasks.PoolTasks, http.tls.Live, http.DnsLookup, http.Client.Live } { run_app(args,dev,production)? }")
+            .replace(call,"provide { std.tasks.Tasks = std.tasks.PoolTasks, http.tls.Live, http.DnsLookup, http.Client.Live } { $call }")
     }
     if f.postgres { return src }
     src = src.replace("PostgreSQL or an absolute RAIN_DB","an absolute RAIN_DB")
@@ -94,6 +95,8 @@ priv fn web_source(f: Features) -> str {
     if f.tls {
         src = src.replace("priv fn web_schema() needs { sql.Db } fails { sql.Error } {\n","priv fn web_schema() needs { sql.Db } fails { sql.Error } {\n    tls_schema()?\n")
             .replace("web_ready()? && ","tls_ready()? && web_ready()? && ")
+            .replace("std.sys.Fs, std.sys.Env, std.sys.Stdio, crypto.Crypto } fails { std.sys.IoError, http.RouteConflict, SessionConfigError } {","std.sys.Fs, std.sys.Env, std.sys.Stdio, crypto.Crypto, tls.Tls } fails { std.sys.IoError, http.RouteConflict, SessionConfigError } {")
+            .replace("std.sys.Clock, std.sys.Random, std.sys.Fs, crypto.Crypto } fails { std.sys.IoError, http.RouteConflict } {","std.sys.Clock, std.sys.Random, std.sys.Fs, crypto.Crypto, tls.Tls } fails { std.sys.IoError, http.RouteConflict } {")
             .replace(r#"let instance = "${std.enc.hex_str(std.sys.Random.bytes(8) ?? [])}-$port""#,r#"if serve_tls_if_configured(dev, production, host, recording)? { return }
     let instance = "${std.enc.hex_str(std.sys.Random.bytes(8) ?? [])}-$port""#)
     }
@@ -117,9 +120,14 @@ priv fn jobs_source(web: bool, f: Features) -> str {
 }
 
 priv fn registry_source(f: Features) -> str {
-    if f.s3 { return STORAGE_REGISTRY.clone() }
-    omit_section(STORAGE_REGISTRY,"    if driver == \"s3\"","    if args.len()")
-        .replace("Invalid RAIN_STORAGE or S3 configuration. Check rain content.","Only database storage is enabled. Check rain features.")
+    let src = if f.s3 { STORAGE_REGISTRY.clone() } else {
+        omit_section(STORAGE_REGISTRY,"    if driver == \"s3\"","    if args.len()")
+            .replace("Invalid RAIN_STORAGE or S3 configuration. Check rain content.","Only database storage is enabled. Check rain features.")
+    }
+    if f.tls {
+        src = src.replace("tls.Tls, crypto.Crypto } fails { sql.Error }","tls.Tls, crypto.Crypto, http.Client } fails { sql.Error }")
+    }
+    src
 }
 
 priv fn content_info(f: Features) -> str {

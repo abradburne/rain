@@ -8,6 +8,65 @@ priv struct Bindings {
     shapes: Vec<ClientShape>,
 }
 
+@derive(std.Json)
+priv struct ContractError {
+    path: str = "",
+    method: str = "",
+    field: str = "",
+    reason: str = "",
+}
+
+priv fn contract_err(path: str, method: str, field: str, reason: str) -> ContractError {
+    ContractError { path: path.clone(), method: method.clone(), field: field.clone(), reason: reason.clone() }
+}
+
+priv fn emit_contract_error(err: ContractError, next: str = "rain routes") -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let summary = "Invalid web.json"
+    if !err.method.is_empty() && !err.path.is_empty() {
+        summary = "Invalid web.json at ${std.text.upper(err.method)} ${err.path}: ${err.reason}"
+    } else if !err.path.is_empty() {
+        summary = "Invalid web.json at ${err.path}: ${err.reason}"
+    } else if !err.field.is_empty() {
+        summary = "Invalid web.json (${err.field}): ${err.reason}"
+    } else if !err.reason.is_empty() {
+        summary = "Invalid web.json: ${err.reason}"
+    }
+    let body = "{\"schema_version\":1,\"ok\":false,\"code\":\"invalid_contract\",\"error\":${std.json.encode(summary)},\"path\":${std.json.encode(err.path)},\"method\":${std.json.encode(err.method)},\"field\":${std.json.encode(err.field)},\"reason\":${std.json.encode(err.reason)},\"next\":${std.json.encode(next)}}"
+    write_agent(AgentReport { status: 1, body })?
+}
+
+priv fn check_root_extensions(root: std.json.DocNode) -> Option<ContractError> {
+    let it = root.fields()
+    while it.next(root) is .Some(pair) {
+        let key = pair.key_str()
+        if key.starts_with("x-rain-") && key != "x-rain-pages" {
+            return .Some(contract_err("", "", key, "Unknown root extension '$key'. Only 'x-rain-pages' is supported at root."))
+        }
+    }
+    .None
+}
+
+priv fn check_op_extensions(path: str, verb: str, op: std.json.DocNode) -> Option<ContractError> {
+    let allowed: Vec<str> = [
+        "x-rain-route", "x-rain-auth", "x-rain-cors", "x-rain-idempotency",
+        "x-rain-idempotency-secret", "x-rain-collection", "x-rain-window",
+        "x-rain-part", "x-rain-audit",
+    ]
+    let it = op.fields()
+    while it.next(op) is .Some(pair) {
+        let key = pair.key_str()
+        if key.starts_with("x-rain-") && !allowed.contains(key) {
+            let reason = if key == "x-rain-page" {
+                "Unknown operation key 'x-rain-page'. Use top-level '\"x-rain-pages\": [\"/path\"]' for public HTML page routes."
+            } else {
+                "Unknown operation extension '$key'."
+            }
+            return .Some(contract_err(path, verb, key, reason))
+        }
+    }
+    .None
+}
+
 priv fn property(n: std.json.DocNode, key: str) -> str {
     let .Some(v) = n.get(key) else { return "" }
     v.as_str() ?? ""
@@ -72,14 +131,26 @@ priv fn payload(root: std.json.DocNode, node: std.json.DocNode) -> str {
     ts_type(root,schema,0)
 }
 
-priv fn route_path(path: str) -> bool {
-    if !path.starts_with("/") || path.contains("//") { return false }
-    let seen = false
+priv fn extract_path_params(path: str) -> Option<Vec<str>> {
+    if !path.starts_with("/") || path.contains("//") { return .None }
+    let params: Vec<str> = []
+    if path == "/" { return .Some(move params) }
     for part in path[1..].clone().split("/") {
-        if part == "{id}" && !seen { seen = true; continue }
-        if part.len() > 128 || !valid_name(part.replace("-","_")) { return false }
+        if part.starts_with("{") && part.ends_with("}") && part.len() > 2 {
+            let pname = part[1..part.len() - 1].clone()
+            if !valid_name(pname) || std.text.lower(pname) != pname || params.contains(pname) || params.len() >= 4 {
+                return .None
+            }
+            params.push(move pname)
+            continue
+        }
+        if part.len() > 128 || !valid_name(part.replace("-","_")) { return .None }
     }
-    true
+    .Some(move params)
+}
+
+priv fn route_path(path: str) -> bool {
+    extract_path_params(path).is_some()
 }
 
 priv fn is_binary_content(response: std.json.DocNode) -> bool {
@@ -125,62 +196,109 @@ priv fn collect_named_queries(group: std.json.DocNode, operation: std.json.DocNo
     .Some((move fields, any_required))
 }
 
-priv fn parameters_ok(path: str, operation: std.json.DocNode, group: std.json.DocNode) -> bool {
-    let has_id = path.contains("{id}")
-    let found = false
+priv fn resolve_path_params(path: str, verb: str, operation: std.json.DocNode, group: std.json.DocNode) -> Result<Vec<(str, str)>, ContractError> {
+    let .Some(expected_names) = extract_path_params(path) else {
+        return .Err(contract_err(path, verb, "paths", "Invalid path syntax"))
+    }
+    let found_names: Vec<str> = []
+    let found_types: Vec<str> = []
     let keyed = false
     let is_collection = operation.get("x-rain-collection").is_some()
     let is_window = operation.get("x-rain-window") is .Some(window) && (window.as_bool() ?? false)
     let seen_query: Vec<str> = []
     for source in [group,operation] {
         if source.get("parameters") is .Some(list) {
-            if !list.is_array() { return false }
+            if !list.is_array() { return .Err(contract_err(path, verb, "parameters", "parameters must be an array")) }
             for i in 0..list.len() {
-                let .Some(param) = list.at(i) else { return false }
+                let .Some(param) = list.at(i) else { return .Err(contract_err(path, verb, "parameters", "Invalid parameter entry")) }
                 if property(param,"in") == "query" {
                     if is_collection { continue }
                     if is_window && property(param,"name") == "cursor" { continue }
-                    if is_window { return false }
+                    if is_window { return .Err(contract_err(path, verb, "parameters", "Windowed routes only allow the 'cursor' query parameter")) }
                     let qname = property(param,"name")
-                    if !valid_name(qname) || seen_query.contains(qname) { return false }
-                    let .Some(schema) = param.get("schema") else { return false }
+                    if !valid_name(qname) || seen_query.contains(qname) { return .Err(contract_err(path, verb, "parameters", "Invalid or duplicate query parameter '$qname'")) }
+                    let .Some(schema) = param.get("schema") else { return .Err(contract_err(path, verb, "parameters", "Query parameter '$qname' is missing schema")) }
                     let qtype = property(schema,"type")
-                    if qtype != "string" && qtype != "integer" && qtype != "number" && qtype != "boolean" { return false }
+                    if qtype != "string" && qtype != "integer" && qtype != "number" && qtype != "boolean" {
+                        return .Err(contract_err(path, verb, "parameters", "Unsupported query parameter type '$qtype' for '$qname'"))
+                    }
                     seen_query.push(qname.clone())
                     continue
                 }
                 if property(param,"in") == "header" && property(param,"name") == "X-CSRF-Token" { continue }
                 if property(param,"in") == "header" && property(param,"name") == "Idempotency-Key" {
-                    let .Some(required) = param.get("required") else { return false }
-                    let .Some(schema) = param.get("schema") else { return false }
-                    if keyed || (required.as_bool() ?? true) || property(schema,"type") != "string" || property(schema,"pattern") != "^[A-Za-z0-9_-]{16,128}$" { return false }
+                    let .Some(required) = param.get("required") else { return .Err(contract_err(path, verb, "parameters", "Idempotency-Key header must declare required: false")) }
+                    let .Some(schema) = param.get("schema") else { return .Err(contract_err(path, verb, "parameters", "Idempotency-Key header is missing schema")) }
+                    if keyed || (required.as_bool() ?? true) || property(schema,"type") != "string" || property(schema,"pattern") != "^[A-Za-z0-9_-]{16,128}$" {
+                        return .Err(contract_err(path, verb, "parameters", "Invalid Idempotency-Key header definition"))
+                    }
                     keyed = true
                     continue
                 }
                 // Only Rain.fragment sends this optional hint. Typed JSON calls omit it.
                 if property(param,"in") == "header" && property(param,"name") == "X-Rain-Fragment" {
-                    let .Some(required) = param.get("required") else { return false }
-                    let .Some(schema) = param.get("schema") else { return false }
-                    if (required.as_bool() ?? true) || property(schema,"type") != "string" { return false }
+                    let .Some(required) = param.get("required") else { return .Err(contract_err(path, verb, "parameters", "X-Rain-Fragment header must declare required: false")) }
+                    let .Some(schema) = param.get("schema") else { return .Err(contract_err(path, verb, "parameters", "X-Rain-Fragment header is missing schema")) }
+                    if (required.as_bool() ?? true) || property(schema,"type") != "string" {
+                        return .Err(contract_err(path, verb, "parameters", "Invalid X-Rain-Fragment header definition"))
+                    }
                     continue
                 }
                 if property(param,"in") == "header" && (property(param,"name") == "X-Rain-Upload" || property(param,"name") == "Upload-Offset") && operation.get("x-rain-part").is_some() { continue }
                 if property(param,"in") == "header" && property(param,"name") == "X-Rain-Filename" { continue }
-                if property(param,"in") != "path" || property(param,"name") != "id" || found { return false }
-                let .Some(schema) = param.get("schema") else { return false }
-                if property(schema,"type") != "integer" { return false }
-                found = true
+                if property(param,"in") != "path" {
+                    return .Err(contract_err(path, verb, "parameters", "Unsupported parameter location or header '${property(param, "name")}'"))
+                }
+                let pname = property(param,"name")
+                if !expected_names.contains(pname) || found_names.contains(pname) {
+                    return .Err(contract_err(path, verb, "parameters", "Path parameter '$pname' does not match path template or is duplicated"))
+                }
+                let .Some(schema) = param.get("schema") else {
+                    return .Err(contract_err(path, verb, "parameters", "Path parameter '$pname' is missing schema"))
+                }
+                let ptype = property(schema,"type")
+                if pname == "id" && ptype != "integer" {
+                    return .Err(contract_err(path, verb, "parameters", "Path parameter 'id' must have schema type 'integer'"))
+                }
+                if ptype != "integer" && ptype != "string" {
+                    return .Err(contract_err(path, verb, "parameters", "Path parameter '$pname' must have schema type 'integer' or 'string'"))
+                }
+                found_names.push(move pname)
+                found_types.push(move ptype)
             }
         }
     }
-    found == has_id && keyed == operation.get("x-rain-idempotency").is_some()
+    if keyed != operation.get("x-rain-idempotency").is_some() {
+        return .Err(contract_err(path, verb, "parameters", "x-rain-idempotency requires an optional Idempotency-Key header parameter"))
+    }
+    if found_names.len() != expected_names.len() {
+        return .Err(contract_err(path, verb, "parameters", "Every {param} in path must have a matching in:'path' parameter definition"))
+    }
+    let ordered: Vec<(str, str)> = []
+    for name in expected_names {
+        for j in 0..found_names.len() {
+            if found_names[j] == name {
+                ordered.push((name.clone(), found_types[j].clone()))
+                break
+            }
+        }
+    }
+    .Ok(move ordered)
 }
 
 priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings> {
-    let doc = std.json.Doc.parse(spec) ?? return .None
+    match bindings_checked(spec, web, capture) {
+        .Ok(b) => .Some(move b),
+        .Err(_) => .None,
+    }
+}
+
+priv fn bindings_checked(spec: str, web: bool, capture: bool = false) -> Result<Bindings, ContractError> {
+    let doc = std.json.Doc.parse(spec) ?? return .Err(contract_err("", "", "", "Malformed JSON document"))
     let root = doc.root()
-    let .Some(paths) = root.get("paths") else { return .None }
-    if !paths.is_object() { return .None }
+    if check_root_extensions(root) is .Some(err) { return .Err(err) }
+    let .Some(paths) = root.get("paths") else { return .Err(contract_err("", "", "paths", "Missing top-level 'paths' object")) }
+    if !paths.is_object() { return .Err(contract_err("", "", "paths", "Top-level 'paths' must be an object")) }
     let shapes: Vec<ClientShape> = []
     let names: Vec<str> = []
     let variants = ""
@@ -189,6 +307,9 @@ priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings
     let writes = ""
     let collections = ""
     let has_custom_auth = false
+    let has_public_auth = false
+    let has_string_param = false
+    let cors_routes: Vec<u64> = []
     let windows = false
     let named_queries = false
     let sockets = false
@@ -199,73 +320,109 @@ priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings
     let seen_verbs: Vec<str> = []
     while it.next(paths) is .Some(entry) {
         let path = entry.key_str()
-        if seen_paths.contains(path) { return .None }
+        if seen_paths.contains(path) { return .Err(contract_err(path, "", "paths", "Duplicate path entry")) }
         seen_paths.push(path.clone())
         let socket = path == "/live/{topic}"
-        if !socket && !route_path(path) { return .None }
-        if !entry.value.is_object() { return .None }
+        if !socket && !route_path(path) { return .Err(contract_err(path, "", "paths", "Invalid path syntax. Use ASCII segments and {param} path parameters.")) }
+        if !entry.value.is_object() { return .Err(contract_err(path, "", "paths", "Path entry must be an object")) }
         let operations = entry.value.fields()
         seen_verbs.clear()
         while operations.next(entry.value) is .Some(pair) {
             let verb = pair.key_str()
-            if seen_verbs.contains(verb) { return .None }
+            if seen_verbs.contains(verb) { return .Err(contract_err(path, verb, "", "Duplicate HTTP method on path")) }
             seen_verbs.push(verb.clone())
             if verb == "parameters" { continue }
             let method = match verb {
                 "get" => "Get", "put" => "Put", "post" => "Post", "delete" => "Delete",
-                _ => return .None,
+                _ => return .Err(contract_err(path, verb, "", "Unsupported HTTP method. Expected get, put, post or delete.")),
             }
             let op = pair.value
+            if check_op_extensions(path, verb, op) is .Some(err) { return .Err(err) }
             let name = property(op,"operationId")
-            if !valid_name(name) || names.contains(name) { return .None }
+            if !valid_name(name) { return .Err(contract_err(path, verb, "operationId", "Missing or invalid operationId (expected ASCII identifier)")) }
+            if names.contains(name) { return .Err(contract_err(path, verb, "operationId", "Duplicate operationId '$name'")) }
             names.push(name.clone())
             let keyed = op.get("x-rain-idempotency").is_some()
             let custom_auth = false
+            let public_auth = false
             if op.get("x-rain-auth") is .Some(auth_mode) {
-                if auth_mode.as_str() != .Some("custom") { return .None }
-                custom_auth = true
+                if auth_mode.as_str() == .Some("custom") {
+                    custom_auth = true
+                } else if auth_mode.as_str() == .Some("public") {
+                    public_auth = true
+                } else {
+                    return .Err(contract_err(path, verb, "x-rain-auth", "Unsupported x-rain-auth value. Expected 'custom' or 'public'."))
+                }
             }
-            if custom_auth && (!web || keyed || socket || path.starts_with("/auth/") || !(op.get("x-rain-route") is .Some(r) && (r.as_bool() ?? false))) { return .None }
+            let is_custom_route = op.get("x-rain-route") is .Some(r) && (r.as_bool() ?? false)
+            if custom_auth && (!web || keyed || socket || path.starts_with("/auth/") || !is_custom_route) {
+                return .Err(contract_err(path, verb, "x-rain-auth", "x-rain-auth:'custom' requires web mode, x-rain-route:true, non-/auth/ path and no x-rain-idempotency."))
+            }
+            if public_auth && (!web || verb != "get" || keyed || socket || path.starts_with("/auth/") || !is_custom_route) {
+                return .Err(contract_err(path, verb, "x-rain-auth", "x-rain-auth:'public' requires web mode, GET method, x-rain-route:true, and non-/auth/ path."))
+            }
+            let cors_enabled = false
+            if op.get("x-rain-cors") is .Some(cors_val) {
+                if !(cors_val.as_bool() ?? false) || !public_auth {
+                    return .Err(contract_err(path, verb, "x-rain-cors", "x-rain-cors:true is only allowed on x-rain-auth:'public' GET routes."))
+                }
+                cors_enabled = true
+            }
             // Built-in account actions dispatch before the application handler
             // and cannot claim a write receipt.
-            if keyed && (!web || verb != "post" || socket || path == "/auth/register" || path == "/auth/login" || path == "/auth/logout" || path == "/auth/recover") { return .None }
+            if keyed && (!web || verb != "post" || socket || path == "/auth/register" || path == "/auth/login" || path == "/auth/logout" || path == "/auth/recover") {
+                return .Err(contract_err(path, verb, "x-rain-idempotency", "x-rain-idempotency is only allowed on non-auth web POST operations."))
+            }
             if socket {
                 let topic = "topic: LiveTopic | readonly LiveTopic[]"
                 if capture { shapes.push(ClientShape { name:name.clone(),path:path.clone(),method:verb.clone(),arguments:topic.clone(),result:"WebSocket",status:"101" }) }
                 sockets = true
-                if verb != "get" { return .None }
+                if verb != "get" { return .Err(contract_err(path, verb, "", "/live/{topic} only supports GET")) }
                 links.push("  $name: ($topic) => '/live/' + liveTopics(topic),\n")
                 calls.push("  $name: ($topic) => new WebSocket(paths.$name(topic)),\n")
                 continue
             }
-            if !parameters_ok(path,op,entry.value) { return .None }
-            let has_id = path.contains("{id}")
+            let path_params = match resolve_path_params(path, verb, op, entry.value) {
+                .Ok(p) => p,
+                .Err(err) => return .Err(err),
+            }
             let args: Vec<str> = []
-            let param = if has_id { "id" } else { "" }
-            if has_id { args.push("id: number") }
-            let url = path.replace("{id}","' + identifier(id, 1) + '")
+            let param_names: Vec<str> = []
+            let url = path.clone()
+            for (pname, ptype) in path_params {
+                param_names.push(pname.clone())
+                if ptype == "string" {
+                    has_string_param = true
+                    args.push("$pname: string")
+                    url = url.replace("{$pname}", "' + pathSegment($pname) + '")
+                } else {
+                    args.push("$pname: number")
+                    url = url.replace("{$pname}", "' + identifier($pname, 1) + '")
+                }
+            }
+            let param = std.text.join(param_names, ", ")
             let suffix_query = ""
             if op.get("x-rain-collection").is_some() {
-                if verb != "get" { return .None }
-                let .Some(binding) = collection_binding(root,op) else { return .None }
+                if verb != "get" { return .Err(contract_err(path, verb, "x-rain-collection", "x-rain-collection is only allowed on GET operations")) }
+                let .Some(binding) = collection_binding(root,op) else { return .Err(contract_err(path, verb, "x-rain-collection", "Invalid collection parameters or response schema")) }
                 args.push("query?: ${binding.args} & PageDirection")
-                param = if has_id { "id, query" } else { "query" }
+                param = if param.is_empty() { "query" } else { "$param, query" }
                 suffix_query = " + collectionQuery(query)"
                 collections.push("\npub fn collection_op_$name() -> Collection { ${binding.policy} }\n")
             }
             if op.get("x-rain-window") is .Some(flag) && (flag.as_bool() ?? false) {
-                if !web || verb != "get" { return .None }
+                if !web || verb != "get" { return .Err(contract_err(path, verb, "x-rain-window", "x-rain-window is only allowed on web GET operations")) }
                 windows = true
                 args.push("cursor?: PageWindow")
-                param = if has_id { "id, cursor" } else { "cursor" }
+                param = if param.is_empty() { "cursor" } else { "$param, cursor" }
                 suffix_query = " + pageQuery(cursor)"
             } else if op.get("x-rain-collection").is_none() {
-                let .Some((qfields, qreq)) = collect_named_queries(entry.value, op) else { return .None }
+                let .Some((qfields, qreq)) = collect_named_queries(entry.value, op) else { return .Err(contract_err(path, verb, "parameters", "Invalid named query parameter schema")) }
                 if !qfields.is_empty() {
                     named_queries = true
                     let qopt = if qreq { "" } else { "?" }
                     args.push("query$qopt: { ${std.text.join(qfields, "; ")} }")
-                    param = if has_id { "id, query" } else { "query" }
+                    param = if param.is_empty() { "query" } else { "$param, query" }
                     suffix_query = " + namedQuery(query)"
                 }
             }
@@ -277,13 +434,13 @@ priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings
                 body = ", body"
             }
             if op.get("x-rain-idempotency") is .Some(flag) {
-                if !(flag.as_bool() ?? false) || body.is_empty() { return .None }
+                if !(flag.as_bool() ?? false) || body.is_empty() { return .Err(contract_err(path, verb, "x-rain-idempotency", "x-rain-idempotency must be true and paired with an application/json requestBody")) }
                 args.push("idempotencyKey?: WriteKey")
                 body = ", body, false, undefined, idempotencyKey"
                 writes.push("    if path == \"$path\" { return .Some(\"$name\") }\n")
             }
             if op.get("requestBody") is .Some(input) && input.get("content") is .Some(media) && media.get("application/octet-stream").is_some() {
-                if !body.is_empty() || verb != "post" || !web { return .None }
+                if !body.is_empty() || verb != "post" || !web { return .Err(contract_err(path, verb, "requestBody", "application/octet-stream uploads require a web POST operation without a JSON body")) }
                 if op.get("x-rain-part") is .Some(flag) && (flag.as_bool() ?? false) {
                     cap = ".with_max_body(PART_BYTES)"
                     args.push("token: string, offset: number, body: Blob")
@@ -294,7 +451,7 @@ priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings
                     body = ", body"
                 }
             }
-            let .Some(responses) = op.get("responses") else { return .None }
+            let .Some(responses) = op.get("responses") else { return .Err(contract_err(path, verb, "responses", "Missing responses object")) }
             let success = ""
             let result = "unknown"
             for status in ["200","201","202","204","206"] {
@@ -305,7 +462,9 @@ priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings
                     break
                 }
             }
-            if keyed && (result == "Blob" || success.is_empty() || responses.get("400").is_none() || responses.get("409").is_none()) { return .None }
+            if keyed && (result == "Blob" || success.is_empty() || responses.get("400").is_none() || responses.get("409").is_none()) {
+                return .Err(contract_err(path, verb, "responses", "Idempotent operations require a non-binary 2xx response plus 400 and 409 responses"))
+            }
             if capture { shapes.push(ClientShape { name:name.clone(),path:path.clone(),method:verb.clone(),arguments:std.text.join(args,", "),result:result.clone(),status:success }) }
             if result == "Blob" {
                 if body.is_empty() { body = ", undefined, true" }
@@ -316,37 +475,63 @@ priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings
                 calls.push("  $name: (${std.text.join(args,", ")}) => send<$result>('${std.text.upper(verb)}', paths.$name($param)$body),\n")
             }
             let variant = "Op_$name"
-            let suffix = if has_id { "(i64)" } else { "" }
-            variants.push("    $variant$suffix,\n")
-            cases.push("    if req.method() == .$method && path == \"$path\" {\n")
-            if has_id {
-                cases.push("        let id = std.num.parse_i64(req.param(0) ?? \"\") ?? return .None\n        if id <= 0 { return .None }\n        return .Some(.$variant(id))\n")
-            } else { cases.push("        return .Some(.$variant)\n") }
-            cases.push("    }\n")
-            if op.get("x-rain-route") is .Some(custom) {
-                if (custom.as_bool() ?? false) {
-                    let route_id = if custom_auth { has_custom_auth = true; 3000000 + names.len() } else { 1000000 + names.len() }
-                    registrations.push("    b.add_endpoint(http.${verb}_route(\"$path\")$cap,$route_id)?\n")
+            if path_params.is_empty() {
+                variants.push("    $variant,\n")
+            } else {
+                let vtypes: Vec<str> = []
+                for (_, ptype) in path_params {
+                    vtypes.push(if ptype == "string" { "str" } else { "i64" })
                 }
+                variants.push("    $variant(${std.text.join(vtypes, ", ")}),\n")
+            }
+            cases.push("    if req.method() == .$method && path == \"$path\" {\n")
+            if path_params.is_empty() {
+                cases.push("        return .Some(.$variant)\n")
+            } else {
+                let vvars: Vec<str> = []
+                for pi in 0..path_params.len() {
+                    let (_, ptype) = path_params[pi]
+                    if ptype == "string" {
+                        cases.push("        let p_$pi = req.param($pi) ?? return .None\n        if !valid_path_segment(p_$pi) { return .None }\n")
+                    } else {
+                        cases.push("        let p_$pi = std.num.parse_i64(req.param($pi) ?? \"\") ?? return .None\n        if p_$pi <= 0 { return .None }\n")
+                    }
+                    vvars.push("p_$pi")
+                }
+                cases.push("        return .Some(.$variant(${std.text.join(vvars, ", ")}))\n")
+            }
+            cases.push("    }\n")
+            if is_custom_route {
+                let route_id = if custom_auth { has_custom_auth = true; 3000000 + names.len() } else if public_auth { has_public_auth = true; 4000000 + names.len() } else { 1000000 + names.len() }
+                if cors_enabled { cors_routes.push(route_id) }
+                registrations.push("    b.add_endpoint(http.${verb}_route(\"$path\")$cap,$route_id)?\n")
             }
         }
     }
     // Page aliases use the root session and CSRF path. They never dispatch a
     // JSON operation or grant Authorized to the page renderer.
     if root.get("x-rain-pages") is .Some(pages) {
-        if !web || !pages.is_array() || pages.len() > 256 { return .None }
+        if !web || !pages.is_array() || pages.len() > 256 { return .Err(contract_err("", "", "x-rain-pages", "x-rain-pages requires web mode and an array of at most 256 path strings")) }
         for i in 0..pages.len() {
-            let item = pages.at(i) ?? return .None
-            let page = item.as_str() ?? return .None
-            if page.len() > 512 || page == "/" || !route_path(page) || seen_paths.contains(page) { return .None }
-            if page.starts_with("/auth/") || page.starts_with("/live/") || page.starts_with("/assets/") { return .None }
+            let item = pages.at(i) ?? return .Err(contract_err("", "", "x-rain-pages", "Invalid x-rain-pages entry"))
+            let page = item.as_str() ?? return .Err(contract_err("", "", "x-rain-pages", "x-rain-pages entries must be strings"))
+            if page.len() > 512 || page == "/" || !route_path(page) || seen_paths.contains(page) {
+                return .Err(contract_err(page, "get", "x-rain-pages", "Invalid, root, or duplicate page path"))
+            }
+            if page.starts_with("/auth/") || page.starts_with("/live/") || page.starts_with("/assets/") {
+                return .Err(contract_err(page, "get", "x-rain-pages", "Page paths cannot use reserved /auth/, /live/, or /assets/ prefixes"))
+            }
             seen_paths.push(page.clone())
             registrations.push("    b.add_endpoint(http.get_route(\"$page\").with_max_body(65536),${2000000 + i})?\n")
         }
     }
     let server = if web { collections.clone() } else { "" }
+    if has_string_param {
+        server.push("\npriv fn valid_path_segment(s: str) -> bool {\n    if s.is_empty() || s.len() > 128 || s == \".\" || s == \"..\" { return false }\n    for i in 0..s.len() {\n        let b = s.byte(i)\n        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' { return false }\n    }\n    true\n}\n")
+    }
     if !variants.is_empty() {
-        server.push("\n@derive(Copy, Eq)\npriv enum WebRoute {\n$variants}\n\npriv fn typed_route(req: http.Request) -> Option<WebRoute> {\n    let path = req.route_pattern() ?? return .None\n$cases    .None\n}\n")
+        let derive_line = if has_string_param { "@derive(Eq)" } else { "@derive(Copy, Eq)" }
+        server.push("\n$derive_line\npriv enum WebRoute {\n$variants}\n\npriv fn typed_route(req: http.Request) -> Option<WebRoute> {\n    let path = req.route_pattern() ?? return .None\n$cases    .None\n}\n")
     }
     let builder = if registrations.is_empty() { "_b" } else { "b" }
     server.push("\npriv fn contract_routes(mut $builder: http.RouterBuilder) fails { http.RouteConflict } {\n$registrations}\n")
@@ -355,6 +540,18 @@ priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings
             server.push("\npriv fn dispatch_custom_auth(req: http.Request) -> Option<http.Response> needs { std.sys.Fs, Cookies, Trace, sql.Db, Live, std.sys.Clock, std.sys.Random } fails { sql.Error } {\n    .Some(web_custom_action(req)?)\n}\n")
         } else {
             server.push("\npriv fn dispatch_custom_auth(_req: http.Request) -> Option<http.Response> needs { std.sys.Fs, Cookies, Trace, sql.Db, Live, std.sys.Clock, std.sys.Random } fails { sql.Error } { .None }\n")
+        }
+        if has_public_auth {
+            server.push("\npriv fn dispatch_public_auth(req: http.Request) -> Option<http.Response> needs { std.sys.Fs, Cookies, Trace, sql.Db, Live, std.sys.Clock, std.sys.Random } fails { sql.Error } {\n    .Some(web_public_action(req)?)\n}\n")
+        } else {
+            server.push("\npriv fn dispatch_public_auth(_req: http.Request) -> Option<http.Response> needs { std.sys.Fs, Cookies, Trace, sql.Db, Live, std.sys.Clock, std.sys.Random } fails { sql.Error } { .None }\n")
+        }
+        if cors_routes.is_empty() {
+            server.push("\npriv fn route_allows_cors(_route: u32) -> bool { false }\n")
+        } else {
+            let checks: Vec<str> = []
+            for cid in cors_routes { checks.push("route == ${cid}u32") }
+            server.push("\npriv fn route_allows_cors(route: u32) -> bool { ${std.text.join(checks, " || ")} }\n")
         }
         if writes.is_empty() {
             server.push("\npriv fn write_operation(_req: http.Request) -> Option<str> { .None }\n")
@@ -367,6 +564,7 @@ priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings
     let key_arg = if writes.is_empty() { "" } else { ", idempotencyKey?: WriteKey" }
     let key_header = if writes.is_empty() { "" } else { KEY_HEADER }
     let client = CLIENT_TEXT.replace("%CSRF%",csrf).replace("%KEY_ARG%",key_arg).replace("%KEY_HEADER%",key_header)
+    if has_string_param { client.push(STRING_PARAM_CLIENT) }
     if !writes.is_empty() { client.push(WRITE_CLIENT) }
     if !collections.is_empty() { client.push(COLLECTION_CLIENT) }
     if windows { client.push(WINDOW_CLIENT) }
@@ -374,8 +572,17 @@ priv fn bindings(spec: str, web: bool, capture: bool = false) -> Option<Bindings
     if sockets { client.push(LIVE_CLIENT) }
     if uploads { client.push(UPLOAD_CLIENT) }
     client.push("\nexport const paths = {\n$links} as const\n\nexport const api = {\n$calls} as const\n")
-    .Some(Bindings { client, server, shapes, count: names.len() })
+    .Ok(Bindings { client, server, shapes, count: names.len() })
 }
+
+priv const STRING_PARAM_CLIENT: str = r###"
+function pathSegment(value: string): string {
+  if (!value || value.length > 128 || !/^[A-Za-z0-9._-]+$/.test(value) || value === '.' || value === '..') {
+    throw new RangeError('Invalid path segment')
+  }
+  return encodeURIComponent(value)
+}
+"###
 
 priv const WRITE_CLIENT: str = r###"
 // Opaque handles keep keys and CSRF tokens out of serialized state. The

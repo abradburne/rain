@@ -939,15 +939,29 @@ priv fn match_contract_pattern(method: str, concrete_path: str) -> str {
     concrete_path.clone()
 }
 
+priv fn resolve_probe_path(path: str) -> str {
+    let out = ""
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        if i > 0 { out.push("/") }
+        let part = parts[i]
+        if part == "{id}" { out.push("1") }
+        else if part.starts_with("{") && part.ends_with("}") && part.len() > 2 { out.push("sample") }
+        else { out.push(part) }
+    }
+    out
+}
+
 priv fn probe_once(spec: ProbeSpec, variation: str, expect_status: i64 = -1, max_sql: i64 = -1) -> ProbeRun
     needs { std.sys.Fs, http.App, Trace, sql.Db, Sessions, std.sys.Random, std.sys.Clock } fails { sql.Error }
 {
     install_runtime()?
     let .Some(method) = probe_method(spec.method) else { fail sql.Error.Usage }
-    let resolved_path = spec.path.replace("{id}","1")
+    let resolved_path = resolve_probe_path(spec.path)
     let fixture_pattern = match_contract_pattern(spec.method, resolved_path)
-    let role = if variation == "primary" { spec.as_role.clone() } else { variation.clone() }
-    let owner_cookie = if role != "anonymous" || variation == "outsider" || variation == "suspended" { test_session("ProbeOwner")? } else { "" }
+    let is_public_check = variation == "public" || variation == "public_cors"
+    let role = if variation == "primary" { spec.as_role.clone() } else if is_public_check { "anonymous" } else { variation.clone() }
+    let owner_cookie = if role != "anonymous" || variation == "outsider" || variation == "suspended" || is_public_check { test_session("ProbeOwner")? } else { "" }
     let fixture_body = replay_fixture(std.text.upper(spec.method),fixture_pattern,owner_cookie,if variation == "invalid_value" { 422 } else { 200 })?
     let body = if variation == "invalid" { "{" } else if variation == "invalid_value" { fixture_body.clone() } else if spec.has_body { spec.body.clone() } else { fixture_body }
     let cookie = if role == "anonymous" { "" }
@@ -1008,7 +1022,9 @@ priv fn probe_once(spec: ProbeSpec, variation: str, expect_status: i64 = -1, max
 
     let start = std.sys.Clock.now()
     Trace.reset()
-    let res = http.call_req(probe_http(method,resolved_path,cookie,body,keyed))
+    let req = probe_http(method,resolved_path,cookie,body,keyed)
+    if is_public_check { req = req.header("Origin", "https://audit.example") }
+    let res = http.call_req(req)
     let elapsed = (std.sys.Clock.now() - start) / 1000
     let actual = res.status.to_i64()
     let trail = Trace.snapshot()
@@ -1022,6 +1038,10 @@ priv fn probe_once(spec: ProbeSpec, variation: str, expect_status: i64 = -1, max
     for l in live_rows { live_topics.push(l.topics.clone()) }
     let ok = if variation == "anonymous" || variation == "suspended" {
         actual == 401 || actual == 403
+    } else if variation == "public" {
+        actual >= 200 && actual < 300
+    } else if variation == "public_cors" {
+        actual >= 200 && actual < 300 && res.header("access-control-allow-origin") == .Some("*")
     } else if variation == "outsider" {
         actual == 401 || actual == 403 || actual == 404
     } else if variation == "invalid_value" {
@@ -1232,13 +1252,19 @@ priv fn audit_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, http.App, Trace, sql
             let mounted = op.get("x-rain-route") is .Some(f) && (f.as_bool() ?? false)
             if !mounted { excluded_unmounted += 1; continue }
             if op.get("x-rain-auth") is .Some(a) && a.as_str() == .Some("custom") { excluded_custom_auth += 1; continue }
+            let is_public = op.get("x-rain-auth") is .Some(a) && a.as_str() == .Some("public")
+            let wants_cors = is_public && op.get("x-rain-cors") is .Some(c) && (c.as_bool() ?? false)
             let op_id = if op.get("operationId") is .Some(oid) { oid.as_str() ?? "" } else { "" }
-            let op_secured = if op.get("security") is .Some(s) { s.len() > 0 } else { root_secured }
+            let op_secured = if is_public { false } else if op.get("security") is .Some(s) { s.len() > 0 } else { root_secured }
             let method = std.text.upper(verb)
             let label = "$method $p"
-            let spec = ProbeSpec { method:method.clone(), path:p.clone(), as_role:"owner" }
+            let spec = ProbeSpec { method:method.clone(), path:p.clone(), as_role:if is_public { "anonymous" } else { "owner" } }
             checked += 1
-            let scenarios: Vec<(str, i64)> = [("owner", -1i64)]
+            let scenarios: Vec<(str, i64)> = if is_public {
+                if wants_cors { [("public_cors", -1i64)] } else { [("public", -1i64)] }
+            } else {
+                [("owner", -1i64)]
+            }
             if op_secured {
                 scenarios.push(("anonymous", -1i64))
                 scenarios.push(("suspended", -1i64))
@@ -1275,7 +1301,7 @@ priv fn audit_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, http.App, Trace, sql
                     },
                 }
                 let custom_role = role_expect >= 0
-                let success = !custom_role && (scenario == "owner" || scenario == "duplicate")
+                let success = !custom_role && (scenario == "owner" || scenario == "duplicate" || scenario == "public" || scenario == "public_cors")
                 let declared = op.get("responses") is .Some(responses) && responses.get(std.text.show(run.status)).is_some()
                 let over = run.sql_statements > max_sql || run.original_sql > max_sql
                 let failed = if custom_role {
@@ -1286,6 +1312,8 @@ priv fn audit_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, http.App, Trace, sql
                 if failed {
                     let reason = if over { "SQL budget exceeded ($max_sql)" }
                         else if custom_role { "Expected status $role_expect for role $scenario, got ${run.status}" }
+                        else if scenario == "public_cors" { "Expected 2xx public response with Access-Control-Allow-Origin: *" }
+                        else if scenario == "public" { "Expected 2xx anonymous public response" }
                         else if success { "Check success status, fixture, response, notifications and replay." }
                         else if scenario == "scoped_outsider" { "Unexpected rows for outsider" }
                         else if scenario == "invalid" || scenario == "invalid_value" { "Expected rejection of invalid input" }

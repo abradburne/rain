@@ -43,7 +43,7 @@ For live server requests, run `rain doctor` and `rain watch --once --errors`. Gi
 
 ## Start with an API
 
-Build a paired toolchain from adjacent Blood and Rain checkouts with a working Blood bootstrap compiler. A 0.0.25 banner alone cannot establish compatibility. From Rain run
+Build a paired toolchain from adjacent Blood and Rain checkouts with a working Blood bootstrap compiler. A 0.0.28 banner alone cannot establish compatibility. From Rain run
 
 ```sh
 tools=$(mktemp -d)
@@ -53,7 +53,7 @@ blood build -o "$tools/rain"
 rain version --check
 ```
 
-Run `rain version --check && rain new demo` outside an app or in CI. The check reads the compiler version and capabilities without creating files. It exits nonzero for an unavailable compiler, a version below 0.0.25 or a missing revision. The lock and std-store still need a real build. Plain `rain version` remains diagnostic.
+Run `rain version --check && rain new demo` outside an app or in CI. The check reads the compiler version and capabilities without creating files. It exits nonzero for an unavailable compiler, a version below 0.0.28 or a missing revision. The lock and std-store still need a real build. Plain `rain version` remains diagnostic.
 
 Keep the three outputs together. Check for show_callees, check_faults, test_affected and map_hashes revision 1. Use Node 24 for module checks. Import `/assets/rain.js` from your browser entry point and run `rain verify --fix` to regenerate it from the public client. Full web verification runs asset checks and isolated route audits. In trusted web projects, full verification and release run `tests/browser.mjs` and then `tests/integration.mjs` when present. Each Node runner receives the app binary path as its first argument and must exit nonzero on failure. Use disposable data and shut down child processes before returning. Check `ran` and `skipped` in the receipt. Scoped checks skip both runners.
 
@@ -146,13 +146,13 @@ rain verify --fix --detail
 - **Co-located vertical slices (`add_slice`)**: Instead of editing monolithic `web.json` and `web_app.blood`, `rain intent apply` / `rain try` generates a typed OpenAPI contract and a self-contained `slices/<op>.blood` (`Req_<op>`, `Res_<op>`, `allow_<op>`, `handle_<op>`), automatically wired via `slice_allowed` and `slice_action` in `gen/rain_views.blood`. Multiple features and parallel subagents never collide.
 - **Speculative transactions (`rain try '<JSON>' [--test]`)**: Snapshots touched files, applies the intent, regenerates views/client, runs `blood check` (and optional tests), and **automatically rolls back every change on failure** so broken edits never dirty the checkout.
 - **Compile-time `Authorized` capability**: `web_reply` provides `Authorized` (`Authorized.actor()`, `Authorized.route()`) *only* after `web_allowed` returns `true`. Domain helpers declaring `needs { Authorized }` cannot be called from unauthenticated or unauthorized code paths—enforced by the Blood compiler.
-- **Single-turn verification, fuzzing, lint fixes & affected tests**: `rain verify` runs `check` before `test` to fail fast on type errors. Pass `--fix` to auto-refresh stale local outputs, `--detail` (on `verify` or `test --brief`) to include bounded first-failure output inline, and `--frozen` / `--read-only-store` for strict offline/read-only CI verification (`rain release` enables `--frozen` automatically). `rain test` also forwards `--fuzz N|Ns` and `--asan`/`--tsan`/`--ubsan`. Use `rain fix --preview` to surface drift, graph issues, and dead user definitions (`blood lint --dead`), and `rain fix --lint` to run `blood lint --fix` on user files. Use `rain test --affected [REV|app.def...]` to run only reaching tests via `blood test --affected` or stock Blood 0.0.25 `blood show --callers`. `rain probe` and `rain audit` flag suspected N+1 GET queries and unindexed foreign-key scans via SQLite `EXPLAIN QUERY PLAN`.
+- **Single-turn verification, fuzzing, lint fixes & affected tests**: `rain verify` runs `check` before `test` to fail fast on type errors. Pass `--fix` to auto-refresh stale local outputs, `--detail` (on `verify` or `test --brief`) to include bounded first-failure output inline, and `--frozen` / `--read-only-store` for strict offline/read-only CI verification (`rain release` enables `--frozen` automatically). `rain test` also forwards `--fuzz N|Ns` and `--asan`/`--tsan`/`--ubsan`. Use `rain fix --preview` to surface drift, graph issues, and dead user definitions (`blood lint --dead`), and `rain fix --lint` to run `blood lint --fix` on user files. Use `rain test --affected [REV|app.def...]` to run only reaching tests via `blood test --affected` or stock Blood 0.0.28 `blood show --callers`. `rain probe` and `rain audit` flag suspected N+1 GET queries and unindexed foreign-key scans via SQLite `EXPLAIN QUERY PLAN`.
 
 Read [Agent workflows](AGENT_WORKFLOWS.md) for paging, failure handling, coverage boundaries and measured token counts on Ember.
 
 ## Migration limits
 
-Rain 0.0.8 supports forward-only table creation, scalar column additions, indexes and unique constraints via unique indexes. Added columns backfill with zero or an empty string. Define required references when creating a table. Review uniqueness against existing data first. No automatic down migrations, arbitrary SQL editing or schema introspection. Checksums verify migration history, not manual changes to live tables.
+Rain 0.0.9 supports forward-only table creation, scalar column additions (including nullable `?` columns), `:cascade` / `?:set_null` foreign keys, English pluralization in `rain.schema`, indexes and unique constraints via unique indexes. Added columns backfill with zero or an empty string. Define required references when creating a table. Review uniqueness against existing data first. No automatic down migrations, arbitrary SQL editing or schema introspection. Checksums verify migration history, not manual changes to live tables.
 
 ## Accounts, authorization and WebSockets
 
@@ -211,7 +211,7 @@ Templates compile straight into a single `html.Buffer` (`pkg/html`) with zero in
 
 ## Runtime boundaries
 
-The server uses Blood's unaudited Argon2id and WebSocket helpers on plain loopback HTTP. Both session modes use HttpOnly SameSite=Strict cookies and an eight-hour lifetime. Account names are 1–48 printable ASCII bytes and matched case-insensitively. Login, registration and recovery enforce in-memory GCRA throttling via Blood's `pkg/ratelimit` (`RateLimit` service, 60/min with burst 20, returning `429` with `Retry-After`) in front of per-client-IP (60/min, IPv6 normalized to `/64`), per-(IP, account) (6/min) and global safety-valve (300/min) limits in the database. `rain dev` watches `.rain`, `web.json` and user `.blood` files via `pkg/watch` for automatic live reload (pass `--no-watch` to run without watching). The socket hub supports up to 256 local connections (at most 8 per account) and checks session and topic authorization on updates and periodically. Production requires RAIN_REGISTRATION set to closed, invite or open. Development defaults to open. See [account controls and upgrades](OPERATIONS.md). Use disposable credentials for development. See [operations](OPERATIONS.md) for single-host production configuration with external TLS. To recover a verified account, follow the [operator recovery guide](OPERATIONS.md#recover-an-account). A signed-out user submits a private code and new password through the sign-in page. Successful recovery terminates every session for that account.
+The server uses Blood's `crypto.awslc` backend (statically linked AWS-LC + Argon2id) and WebSocket helpers on plain loopback HTTP (or native TLS 1.3 via `tls.awslc` when `--tls` is enabled). Both session modes use HttpOnly SameSite=Strict cookies and an eight-hour lifetime. Account names are 1–48 printable ASCII bytes and matched case-insensitively. Login, registration and recovery enforce in-memory GCRA throttling via Blood's `pkg/ratelimit` (`RateLimit` service, 60/min with burst 20, returning `429` with `Retry-After`) in front of per-client-IP (60/min, IPv6 normalized to `/64`), per-(IP, account) (6/min) and global safety-valve (300/min) limits in the database. `rain dev` watches `.rain`, `web.json` and user `.blood` files via `pkg/watch` for automatic live reload (pass `--no-watch` to run without watching, and `--with-workers` to spawn declared `external_queues()` workers and `"dev": true` `rain.binaries` alongside the dev server). The socket hub supports up to 256 local connections (at most 8 per account) and checks session and topic authorization on updates and periodically. Production requires RAIN_REGISTRATION set to closed, invite or open. Development defaults to open. See [account controls and upgrades](OPERATIONS.md). Use disposable credentials for development. See [operations](OPERATIONS.md) for single-host production configuration with external TLS. To recover a verified account, follow the [operator recovery guide](OPERATIONS.md#recover-an-account). A signed-out user submits a private code and new password through the sign-in page. Successful recovery terminates every session for that account.
 
 See [AGENTS.md](AGENTS.md) for development and verification commands.
 
@@ -244,7 +244,7 @@ Set `RAIN_SESSION_STORE=cookie` and inject a dedicated random 32-byte key encode
 RAIN_SESSION_STORE=cookie RAIN_SESSION_KEY="$(openssl rand -hex 32)" rain serve
 ```
 
-A missing or malformed key in cookie mode or an unknown store prevents startup. Changing the key signs everyone out. There is no multi-key rotation window. Both modes use HttpOnly, SameSite=Strict and Path=/. Development uses `rain_session` and `rain_csrf`. Production sets Secure behind a local HTTPS proxy and uses the host-only names `__Host-rain_session` and `__Host-rain_csrf`. Both modes ignore the other namespace. Visiting the sign-in page with an expired session clears that cookie and creates a fresh guest seed. Blood cryptography is unaudited.
+A missing or malformed key in cookie mode or an unknown store prevents startup. Changing the key signs everyone out. There is no multi-key rotation window. Both modes use HttpOnly, SameSite=Strict and Path=/. Development uses `rain_session` and `rain_csrf`. Production sets Secure behind a local HTTPS proxy and uses the host-only names `__Host-rain_session` and `__Host-rain_csrf`. Both modes ignore the other namespace. Visiting the sign-in page with an expired session clears that cookie and creates a fresh guest seed. Session encryption uses Blood's statically linked AWS-LC AES-256-GCM backend (`crypto.awslc`); Blood and Rain remain pre-alpha.
 
 ### Request pipeline
 
@@ -442,12 +442,30 @@ use a directory tree that untrusted writers cannot replace. The default
 buffer limit is 16 MiB per selected range. Larger selections return 413.
 Tests use MemFs. Existing handlers can keep their current capabilities.
 
-### HTML deep links
+### HTML deep links, string path parameters, and public CORS routes
 
 Add a top-level `x-rain-pages` array to `web.json`, for example
-`["/shelf","/albums/{id}"]`. Run `rain views` and `rain client`.
+`["/shelf","/albums/{id}","/status/{slug}"]`. Run `rain views` and `rain client`.
 These GET paths run `web_page` with the same optional principal, cookies and CSRF
-handling as the home page. Use `req.param(0)` for the optional single segment
-and validate its value in the app. Page aliases are public entry points.
-Keep private data in authorized actions. Use distinct paths for JSON operations.
-The generator accepts up to 256 paths and reserves auth, live and assets subpaths.
+handling as the home page. Both `x-rain-pages` and `x-rain-route` paths accept
+positive-integer `{id}` and validated string parameters (e.g. `{slug}` with
+`schema.type: "string"`). Unknown `x-rain-*` keys are rejected with the offending
+path, method, and reason. For read-only public JSON endpoints (status badges,
+public feeds), set `"x-rain-auth": "public"` (with optional `"x-rain-cors": true`
+for `Access-Control-Allow-Origin: *`) on a `GET` route and implement
+`web_public_action(req)` in `web_app.blood`. Page aliases and public routes never
+grant `Authorized`. Keep private data in authorized actions.
+
+### External workers & schema options
+
+External queues declared in `external_queues()` run `perform_external_job(job, now)`
+outside any SQL transaction with `http.Client`, `tls.Tls`, `crypto.Crypto`,
+`std.sys.Dns`, `std.sys.Random`, `std.sys.Fs`, `std.sys.Net`, `std.sys.Process`,
+and `std.sys.Env`. Run `jobs worker QUEUE --concurrency N` (`1..64`) or call
+`claim_next_jobs(queue, now, limit)` for batch I/O workers (`RAIN_WORKER_ALLOW_HTTP=1` enables public HTTP, `RAIN_WORKER_ALLOW_PRIVATE_IPS=1` enables private IPs, and `RAIN_WORKER_ALLOW_LOCAL=1` enables both for local testing).
+
+New models use English pluralization recorded in `rain.schema` (e.g., `Delivery` →
+`deliveries`) while preserving legacy table names and migration checksums. Columns
+support `?` for nullable types (`resolved_at:integer?` → `Option<i64>`), and foreign
+keys support `:cascade` (`monitor_id:Monitor:cascade`) and `?:set_null`
+(`parent_id:Monitor?:set_null`).

@@ -1411,7 +1411,10 @@ priv fn render_views(check: bool, quiet: bool, spec_override: Option<str>, added
     let has_contract = std.sys.Fs.exists("web.json")?
     if has_contract {
         let spec = spec_override ?? std.sys.Fs.read_text("web.json")?
-        let .Some(routes) = bindings(spec,true,true) else { return reject("Invalid web.json. Check paths, methods and unique operationIds","invalid_contract","rain routes")? }
+        let routes = match bindings_checked(spec,true,true) {
+            .Ok(b) => b,
+            .Err(err) => return emit_contract_error(err)?,
+        }
         if spec.contains("\"#####") { return reject("Invalid template delimiter in web.json","invalid_contract","rain routes")? }
         contract_output = CONTRACT_HEADER.clone()
         contract_output.push(routes.server)

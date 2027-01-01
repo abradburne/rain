@@ -46,23 +46,104 @@ priv struct Step {
 
 priv fn table_for(name: str) -> str { "${std.text.lower(name)}s" }
 
+priv fn is_ascii_vowel(b: u8) -> bool {
+    b == 'a' || b == 'e' || b == 'i' || b == 'o' || b == 'u'
+}
+
+priv fn plural_table_for(name: str) -> str {
+    let low = std.text.lower(name)
+    if low.ends_with("s") || low.ends_with("x") || low.ends_with("z") || low.ends_with("ch") || low.ends_with("sh") {
+        return "${low}es"
+    }
+    if low.len() >= 2 && low.ends_with("y") && !is_ascii_vowel(low.byte(low.len() - 2)) {
+        return "${low[..low.len() - 1]}ies"
+    }
+    "${low}s"
+}
+
+priv fn model_table(m: Model) -> str {
+    if !m.table.is_empty() { return m.table.clone() }
+    table_for(m.name)
+}
+
+priv fn table_of_model(models: Vec<Model>, name: str) -> str {
+    for m in models {
+        if m.name == name { return model_table(m) }
+    }
+    table_for(name)
+}
+
+priv fn new_model_table(name: str) -> str {
+    let plural = plural_table_for(name)
+    if plural != table_for(name) { return plural }
+    ""
+}
+
 priv fn reference(kind: str) -> bool {
     !kind.is_empty() && std.text.is_ascii_upper(kind.byte(0))
 }
 
-priv fn column(field: str, adding: bool, pg: bool) -> str {
-    let parts = field.split(":")
-    let n = parts[0].clone()
-    let t = parts[1].clone()
+priv struct FieldSpec {
+    name: str,
+    base: str,
+    nullable: bool,
+    on_delete: str,
+}
+
+priv fn parse_field(raw: str) -> Option<FieldSpec> {
+    let parts = raw.split(":")
+    if parts.len() != 2 && parts.len() != 3 { return .None }
+    let name = parts[0].clone()
+    if !valid_name(name) || std.text.lower(name) != name { return .None }
+    let raw_type = parts[1].clone()
+    let nullable = raw_type.ends_with("?")
+    let base = if nullable { raw_type[..raw_type.len() - 1].clone() } else { raw_type }
+    let is_ref = reference(base)
+    let scalar = base == "integer" || base == "string" || base == "boolean" || base == "float"
+    if !scalar && !(is_ref && valid_name(base) && !base.contains("_")) { return .None }
+    let on_delete = ""
+    if parts.len() == 3 {
+        if !is_ref { return .None }
+        let mod = parts[2].clone()
+        if mod == "cascade" {
+            on_delete = "cascade"
+        } else if mod == "set_null" {
+            if !nullable { return .None }
+            on_delete = "set_null"
+        } else {
+            return .None
+        }
+    }
+    .Some(FieldSpec { name, base, nullable, on_delete })
+}
+
+priv fn column(field: str, adding: bool, pg: bool, known: Vec<Model> = []) -> str {
+    let .Some(fs) = parse_field(field) else {
+        let parts = field.split(":")
+        let n = parts[0].clone()
+        let t = parts[1].clone()
+        let db = match t { "string" => "TEXT", "float" => if pg { "DOUBLE PRECISION" } else { "REAL" }, "boolean" => if pg { "BOOLEAN" } else { "INTEGER" }, _ => if pg { "BIGINT" } else { "INTEGER" } }
+        let col = "[$n] $db NOT NULL"
+        if reference(t) { col.push(" REFERENCES [${table_of_model(known, t)}](id) ON DELETE RESTRICT") }
+        if adding { col.push(if t == "string" { " DEFAULT ''" } else if pg && t == "boolean" { " DEFAULT FALSE" } else { " DEFAULT 0" }) }
+        return col
+    }
+    let n = fs.name
+    let t = fs.base
     let db = match t { "string" => "TEXT", "float" => if pg { "DOUBLE PRECISION" } else { "REAL" }, "boolean" => if pg { "BOOLEAN" } else { "INTEGER" }, _ => if pg { "BIGINT" } else { "INTEGER" } }
-    let col = "[$n] $db NOT NULL"
-    if reference(t) { col.push(" REFERENCES [${table_for(t)}](id) ON DELETE RESTRICT") }
-    if adding { col.push(if t == "string" { " DEFAULT ''" } else if pg && t == "boolean" { " DEFAULT FALSE" } else { " DEFAULT 0" }) }
+    let col = if fs.nullable { "[$n] $db" } else { "[$n] $db NOT NULL" }
+    if reference(t) {
+        let action = if fs.on_delete == "cascade" { "CASCADE" } else if fs.on_delete == "set_null" { "SET NULL" } else { "RESTRICT" }
+        col.push(" REFERENCES [${table_of_model(known, t)}](id) ON DELETE $action")
+    }
+    if adding && !fs.nullable {
+        col.push(if t == "string" { " DEFAULT ''" } else if pg && t == "boolean" { " DEFAULT FALSE" } else { " DEFAULT 0" })
+    }
     col
 }
 
-priv fn step(m: Model, version: u64, pg: bool = false) -> Step {
-    let table = table_for(m.name)
+priv fn step(m: Model, version: u64, pg: bool = false, known: Vec<Model> = []) -> Step {
+    let table = if !m.table.is_empty() { m.table.clone() } else { table_of_model(known, m.name) }
     let cols: Vec<str> = []
     let sql = ""
     if m.op == "unique" || m.op == "index" {
@@ -70,15 +151,14 @@ priv fn step(m: Model, version: u64, pg: bool = false) -> Step {
         let kind = if m.op == "unique" { "UNIQUE INDEX" } else { "INDEX" }
         sql.push("CREATE $kind [rain_${m.op}_$version] ON [$table] (${std.text.join(cols, ", ")})")
     } else if m.op == "add" {
-        for f in m.fields { cols.push("ALTER TABLE [$table] ADD COLUMN ${column(f, true, pg)}") }
+        for f in m.fields { cols.push("ALTER TABLE [$table] ADD COLUMN ${column(f, true, pg, known)}") }
         sql.push(std.text.join(cols, "; "))
     } else {
-        for f in m.fields { cols.push(column(f, false, pg)) }
+        for f in m.fields { cols.push(column(f, false, pg, known)) }
         sql.push("CREATE TABLE [$table] (id INTEGER PRIMARY KEY AUTOINCREMENT, ${std.text.join(cols, ", ")})")
         for f in m.fields {
-            let p = f.split(":")
-            if reference(p[1]) {
-                sql.push("; CREATE INDEX [rain_${version}_${p[0]}] ON [$table] ([${p[0]}])")
+            if parse_field(f) is .Some(fs) && reference(fs.base) {
+                sql.push("; CREATE INDEX [rain_${version}_${fs.name}] ON [$table] ([${fs.name}])")
             }
         }
     }
@@ -88,26 +168,40 @@ priv fn step(m: Model, version: u64, pg: bool = false) -> Step {
 
 priv fn plan(history: Vec<Model>, pg: bool = false) -> Vec<Step> {
     let steps: Vec<Step> = []
-    for i in 0..history.len() { steps.push(step(history[i], i + 1, pg)) }
+    let known: Vec<Model> = []
+    for i in 0..history.len() {
+        let item = history[i].clone()
+        steps.push(step(item, i + 1, pg, known))
+        if item.op == "create" { known.push(move item) }
+    }
     steps
+}
+
+priv fn collides_with_model(models: Vec<Model>, name: str) -> bool {
+    for m in models {
+        if name == "${m.name}Page" || name == "${m.name}Query" || name == "Draft${m.name}" { return true }
+        if m.name == "${name}Page" || m.name == "${name}Query" || m.name == "Draft${name}" { return true }
+    }
+    false
 }
 
 // Replay the append-only log. New columns never change earlier SQL.
 priv fn project(history: Vec<Model>) -> Option<Vec<Model>> {
     let models: Vec<Model> = []
     for change in history {
+        let change_table = model_table(change)
         let idx = models.len()
         for i in 0..models.len() {
-            if table_for(models[i].name) == table_for(change.name) { idx = i }
+            if models[i].name == change.name || model_table(models[i]) == change_table { idx = i }
         }
         if change.op == "create" {
-            if idx != models.len() || !valid(change) { return .None }
+            if idx != models.len() || !valid(change) || collides_with_model(models, change.name) { return .None }
             for field in change.fields {
-                let parts = field.split(":")
-                if reference(parts[1]) {
+                let .Some(fs) = parse_field(field) else { return .None }
+                if reference(fs.base) {
                     let found = false
-                    for parent in models { if parent.name == parts[1] { found = true } }
-                    if !found || !parts[0].ends_with("_id") { return .None }
+                    for parent in models { if parent.name == fs.base { found = true } }
+                    if !found || !fs.name.ends_with("_id") { return .None }
                 }
             }
             models.push(change.clone())
@@ -116,8 +210,8 @@ priv fn project(history: Vec<Model>) -> Option<Vec<Model>> {
             if change.op == "add" {
                 let updated = models[idx].clone()
                 for f in change.fields {
-                    let parts = f.split(":")
-                    if parts.len() != 2 || reference(parts[1]) { return .None }
+                    let .Some(fs) = parse_field(f) else { return .None }
+                    if reference(fs.base) { return .None }
                     updated.fields.push(f.clone())
                 }
                 if !valid(updated) { return .None }

@@ -326,7 +326,7 @@ pub fn generate_self_signed_pem(domain: str, now: i64) -> Option<(str, str)> nee
     .Some((chain_pem, key_pem))
 }
 
-pub fn load_tls_server(cert_pem: str, key_pem: str, domain: str) -> Option<tls.TlsServer> {
+pub fn load_tls_server(cert_pem: str, key_pem: str, domain: str) -> Option<tls.Server> needs { tls.Tls } {
     let cb = std.bytes.of_str(cert_pem)
     let kb = std.bytes.of_str(key_pem)
     let ident = (try tls.ServerIdentity.from_pem(cb.view_of(), kb.view_of(), [domain.clone()])).ok() ?? return .None
@@ -335,7 +335,7 @@ pub fn load_tls_server(cert_pem: str, key_pem: str, domain: str) -> Option<tls.T
         fallback: .Some(0u64),
         alpn: ["http/1.1"],
     }
-    (try tls.TlsServer.from_config(move cfg)).ok()
+    (try tls.Tls.open_server(move cfg)).ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -544,7 +544,7 @@ pub fn acme_obtain_cert(domain: str, email: str, directory_url: str, now: i64) -
 // ---------------------------------------------------------------------------
 
 priv layer RainTlsExchange(domain: str, recording: bool, reg_mode: str): http.Exchange
-    needs { Cookies, Sessions, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, Storage, Live, Trace, RateLimit }
+    needs { Cookies, Sessions, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, Storage, Live, Trace, RateLimit, crypto.Crypto }
 {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_routes(mut b)?
@@ -621,7 +621,7 @@ priv fn tls_cli(args: Vec<str>) -> u8
 }
 
 priv fn serve_tls_if_configured(dev: bool, production: bool, domain: str, recording: bool) -> bool
-    needs { std.sys.Env, Trace, Storage, std.sys.Stdio, Sessions, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs }
+    needs { std.sys.Env, Trace, Storage, std.sys.Stdio, Sessions, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, tls.Tls, crypto.Crypto }
     fails { std.sys.IoError, http.RouteConflict }
 {
     let cert_path = std.sys.Env.var("RAIN_TLS_CERT") ?? ""
@@ -674,7 +674,7 @@ priv fn serve_tls_if_configured(dev: bool, production: bool, domain: str, record
 }
 
 test "Rain built-in TLS crypto: base64url, JWK thumbprint, ES256 JWS, PKCS#10 CSR, and self-signed TlsServer" {
-    provide { std.sys.Random.Live } {
+    provide { std.sys.Random.Live, tls.awslc.Sys, tls.awslc.Live } {
         assert base64url_encode(b"hello world") == "aGVsbG8gd29ybGQ"
         let key = random_p256_key()
         let jwk = p256_jwk_json(key)
@@ -692,7 +692,7 @@ test "Rain built-in TLS crypto: base64url, JWK thumbprint, ES256 JWS, PKCS#10 CS
         let (cert_pem, key_pem) = generate_self_signed_pem("localhost", 1_750_000_000i64) ?? ("", "")
         assert cert_pem.contains("BEGIN CERTIFICATE") && key_pem.contains("BEGIN PRIVATE KEY")
         let .Some(s) = load_tls_server(cert_pem, key_pem, "localhost") else { assert false; return }
-        s.close()
+        tls.Tls.close_server(move s)
     }
 }
 "######

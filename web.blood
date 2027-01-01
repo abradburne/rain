@@ -608,9 +608,11 @@ priv fn nonce() -> str needs { std.sys.Random } fails { sql.Error } {
     std.enc.hex_str(bytes)
 }
 
-priv fn password_hash(password: str, salt: str) -> str fails { sql.Error } {
-    let digest = std.crypto.argon2id(password, salt, 19456, 2, 1, 32) ?? fail sql.Error.Internal
-    std.enc.hex_str(digest)
+priv fn password_hash(password: str, salt: str) -> str needs { crypto.Crypto } fails { sql.Error } {
+    let out: [u8; 32] = [0u8; 32]
+    let params = crypto.argon2.Params { mem_kib: 19456, iterations: 2, parallelism: 1, variant: .Argon2id }
+    crypto.argon2.hash_into(std.bytes.of_str(password).view_of(), std.bytes.of_str(salt).view_of(), params, mut out) catch { _ => fail sql.Error.Internal }
+    std.enc.hex_32(out)
 }
 
 // Explicitly bind the cookie namespace to the deployment, never to a request
@@ -711,25 +713,27 @@ priv struct Claims { id: i64, expires: i64 }
 
 priv const COOKIE_CONTEXT: str = "rain/session/v1"
 
-priv fn seal_session(key: [u8], claims: Claims) -> str needs { std.sys.Random } fails { sql.Error } {
+priv fn seal_session(key: [u8], claims: Claims) -> str needs { std.sys.Random, crypto.Crypto } fails { sql.Error } {
     if key.len != 32 { fail sql.Error.Usage }
     let iv = std.sys.Random.bytes(12) ?? fail sql.Error.Internal
-    let out = std.bytes.Bytes.new()
-    std.crypto.aes_gcm_seal(key,iv,COOKIE_CONTEXT,std.json.encode(claims),mut out) ?? fail sql.Error.Internal
+    let nonce: [u8; 12] = [iv[0],iv[1],iv[2],iv[3],iv[4],iv[5],iv[6],iv[7],iv[8],iv[9],iv[10],iv[11]]
+    let out: Vec<u8> = []
+    crypto.Crypto.aes_gcm_seal_into(key, nonce, std.bytes.of_str(COOKIE_CONTEXT).view_of(), std.bytes.of_str(std.json.encode(claims)).view_of(), mut out) catch { _ => fail sql.Error.Internal }
     "v1.${std.enc.hex_str(iv)}${std.enc.hex_str(out.view_of())}"
 }
 
-priv fn open_session(key: [u8], raw: str) -> Option<Claims> {
+priv fn open_session(key: [u8], raw: str) -> Option<Claims> needs { crypto.Crypto } {
     if key.len != 32 || !raw.starts_with("v1.") || raw.len() < 61 || raw.len() > 512 { return .None }
     let bytes = std.enc.hex_decode_vec(raw[3..]) ?? return .None
     if std.enc.hex_str(bytes) != raw[3..] { return .None }
-    let plain = std.bytes.Bytes.new()
-    std.crypto.aes_gcm_open(key,bytes.slice(0,12),COOKIE_CONTEXT,bytes.slice(12,bytes.len()),mut plain) ?? return .None
+    let nonce: [u8; 12] = [bytes[0],bytes[1],bytes[2],bytes[3],bytes[4],bytes[5],bytes[6],bytes[7],bytes[8],bytes[9],bytes[10],bytes[11]]
+    let plain: Vec<u8> = []
+    (try crypto.Crypto.aes_gcm_open_into(key, nonce, std.bytes.of_str(COOKIE_CONTEXT).view_of(), bytes.slice(12,bytes.len()), mut plain)).ok() ?? return .None
     let claims = std.json.decode_bytes<Claims>(plain.view_of()) ?? return .None
     .Some(claims)
 }
 
-priv layer CookieSessions(move key: Vec<u8>): Sessions needs { sql.Db, std.sys.Clock, std.sys.Random } {
+priv layer CookieSessions(move key: Vec<u8>): Sessions needs { sql.Db, std.sys.Clock, std.sys.Random, crypto.Crypto } {
     fn issue(id: i64, verified_salt: str) -> Option<str> fails { sql.Error } {
         let now = web_now()
         let raw = seal_session(key, Claims { id, expires: now + SESSION_TTL })?
@@ -1127,6 +1131,17 @@ pub fn query_param(req: http.Request, name: str) -> str {
     http.Form.get_cloned(params, name) ?? ""
 }
 
+/// Read and validate an ASCII path parameter segment (e.g. `{slug}` on `x-rain-pages`).
+pub fn path_param(req: http.Request, idx: u64 = 0) -> Option<str> {
+    let raw = req.param(idx) ?? return .None
+    if raw.is_empty() || raw.len() > 128 || raw == "." || raw == ".." { return .None }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' { return .None }
+    }
+    .Some(raw)
+}
+
 /// Positive keyset cursor. Scope both the anchor and result rows to the authorized collection.
 @derive(Copy, Eq)
 pub enum Window { Latest, Before(i64), After(i64), Around(i64) }
@@ -1520,7 +1535,7 @@ priv fn optional_flash(key: str, message: str) needs { sql.Db, Trace, std.sys.Cl
 }
 
 priv fn recover_account(req: http.Request, raw: str) -> http.Response
-    needs { Cookies, Sessions, Trace, sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error }
+    needs { Cookies, Sessions, Trace, sql.Db, std.sys.Random, std.sys.Clock, crypto.Crypto } fails { sql.Error }
 {
     if !raw.is_empty() && Sessions.resolve(raw,false)?.is_some() {
         return http.Response.error_json(409,"recovery","Sign out before using a recovery code")
@@ -1552,7 +1567,7 @@ priv fn recover_account(req: http.Request, raw: str) -> http.Response
 }
 
 priv fn authenticate(req: http.Request, register: bool, registration: str) -> http.Response
-    needs { Cookies, Sessions, Trace, Live, sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error }
+    needs { Cookies, Sessions, Trace, Live, sql.Db, std.sys.Random, std.sys.Clock, crypto.Crypto } fails { sql.Error }
 {
     if register && registration != "open" && registration != "invite" { return http.Response.error_json(403,"registration","Registration is closed") }
     let c = if form_request(req) {
@@ -1672,7 +1687,7 @@ priv enum BuiltinReply {
 }
 
 priv fn web_reply_builtin(req: http.Request, token: str, registration: str) -> BuiltinReply
-    needs { Cookies, Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace, RateLimit } fails { sql.Error }
+    needs { Cookies, Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace, RateLimit, crypto.Crypto } fails { sql.Error }
 {
     if !csrf_valid(req,token) { Trace.mark(.CsrfDenied); return .Done(http.Response.error_json(403,"csrf","Fetch /auth/csrf and send X-CSRF-Token")) }
     Trace.mark(if req.method() == .Get || req.method() == .Head { .CsrfSkipped } else { .CsrfPassed })
@@ -1731,7 +1746,7 @@ priv fn web_reply_builtin(req: http.Request, token: str, registration: str) -> B
 }
 
 priv fn web_reply(req: http.Request, token: str, registration: str) -> http.Response
-    needs { Cookies, Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace, std.sys.Fs, RateLimit } fails { sql.Error }
+    needs { Cookies, Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace, std.sys.Fs, RateLimit, crypto.Crypto } fails { sql.Error }
 {
     let route = req.route_id()
     if route >= 3000000 && route < 4000000 {
@@ -1743,6 +1758,19 @@ priv fn web_reply(req: http.Request, token: str, registration: str) -> http.Resp
         }
         Trace.mark(.Handler)
         return dispatch_custom_auth(req)? ?? forbidden()
+    }
+    if route >= 4000000 && route < 5000000 {
+        match RateLimit.check(rate_limit_key("public", req.route_pattern() ?? "route", client_bucket(req))) {
+            .Allowed => {},
+            .Denied { retry_after_ns } => return rate_limited_response(retry_after_ns),
+            .ExceedsBurst => return rate_limited_response(1_000_000_000u64),
+        }
+        Trace.mark(.Handler)
+        let res = dispatch_public_auth(req)? ?? forbidden()
+        if route_allows_cors(route) {
+            return res.with_header("Access-Control-Allow-Origin", "*").with_header("Vary", "Origin")
+        }
+        return res
     }
     let user = match web_reply_builtin(req, token, registration)? {
         .Done(res) => return res,
@@ -1788,7 +1816,7 @@ priv fn guarded_finish(req: http.Request, token: str, move response: http.Respon
     web_after(req,move response)
 }
 
-priv fn guarded(req: http.Request, token: str, registration: str) -> http.Response needs { Cookies, Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace, std.sys.Fs, RateLimit } {
+priv fn guarded(req: http.Request, token: str, registration: str) -> http.Response needs { Cookies, Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace, std.sys.Fs, RateLimit, crypto.Crypto } {
     let response = web_reply(req, token,registration) catch {
         sql.Error.UniqueViolation => { Trace.mark(.DatabaseError); http.Response.error_json(409,"unique","Already exists") },
         sql.Error.ForeignKeyViolation => { Trace.mark(.DatabaseError); http.Response.error_json(409,"reference","Missing parent or dependent records") },
@@ -1798,7 +1826,7 @@ priv fn guarded(req: http.Request, token: str, registration: str) -> http.Respon
     guarded_finish(req, token, move response)
 }
 
-priv fn guarded_framework(req: http.Request, token: str, registration: str) -> http.Response needs { Cookies, Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace, RateLimit } {
+priv fn guarded_framework(req: http.Request, token: str, registration: str) -> http.Response needs { Cookies, Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace, RateLimit, crypto.Crypto } {
     let response = match web_reply_builtin(req, token, registration) catch {
         sql.Error.UniqueViolation => .Done({ Trace.mark(.DatabaseError); http.Response.error_json(409,"unique","Already exists") }),
         sql.Error.ForeignKeyViolation => .Done({ Trace.mark(.DatabaseError); http.Response.error_json(409,"reference","Missing parent or dependent records") }),
@@ -2122,7 +2150,7 @@ priv fn protect_response(move response: http.Response) -> http.Response needs { 
     response.with_header("X-Content-Type-Options","nosniff").with_header("X-Frame-Options","DENY")
 }
 
-priv layer RainStream(instance: str, expected: str, authority: str, recording: bool, registration: str): http.StreamApp needs { Cookies, Sessions, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, Storage, Live, Trace, RateLimit, std.sys.Stdio } {
+priv layer RainStream(instance: str, expected: str, authority: str, recording: bool, registration: str): http.StreamApp needs { Cookies, Sessions, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, Storage, Live, Trace, RateLimit, std.sys.Stdio, crypto.Crypto } {
     let serial: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_routes(mut b)?
@@ -2142,13 +2170,14 @@ priv layer RainStream(instance: str, expected: str, authority: str, recording: b
         let token = session_key(req)
         let socket = req.route_id() == 900005
         let custom_auth = route >= 3000000 && route < 4000000
+        let public_auth = route >= 4000000 && route < 5000000
         let origin = req.header("origin") ?? ""
         let host = req.header("host") ?? ""
         let queries = -1i64
         let response = if ambiguous_request(req) {
             Trace.mark(.AmbiguousHeaders)
             invalid_headers()
-        } else if host != authority || (custom_auth && !origin.is_empty()) || (!custom_auth && (socket || (req.method() != .Get && req.method() != .Head)) && origin != expected) {
+        } else if host != authority || (custom_auth && !origin.is_empty()) || (!custom_auth && !public_auth && (socket || (req.method() != .Get && req.method() != .Head)) && origin != expected) {
             Trace.mark(.OriginDenied)
             forbidden()
         } else if http.unmatched_response(req) is .Some(error) { Trace.mark(.Unmatched); error }
@@ -2276,7 +2305,7 @@ test "doctor and listener share canonical production configuration checks" {
     assert decode_session_key("x${example[1..]}").is_none()
 }
 
-priv fn rain_serve(dev: bool, production: bool) needs { Storage, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, http.RouteConflict, SessionConfigError } {
+priv fn rain_serve(dev: bool, production: bool) needs { Storage, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Stdio, crypto.Crypto } fails { std.sys.IoError, http.RouteConflict, SessionConfigError } {
     if registration_mode(production) == "invalid" {
         std.sys.Stdio.eprintln("Set RAIN_REGISTRATION to closed, invite or open")
         fail SessionConfigError.Invalid
@@ -2310,7 +2339,7 @@ priv fn rain_serve(dev: bool, production: bool) needs { Storage, sql.Db, std.sys
     fail SessionConfigError.Invalid
 }
 
-priv fn serve_sessions(dev: bool, production: bool, origin: str, host: str, port: u16) needs { std.sys.Env, Storage, std.sys.Stdio, Sessions, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { std.sys.IoError, http.RouteConflict } {
+priv fn serve_sessions(dev: bool, production: bool, origin: str, host: str, port: u16) needs { std.sys.Env, Storage, std.sys.Stdio, Sessions, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, crypto.Crypto } fails { std.sys.IoError, http.RouteConflict } {
     if tracing(production) {
         provide { Recorder } { serve_loop(dev,production,origin,host,port,true)? }
     } else {
@@ -2318,7 +2347,7 @@ priv fn serve_sessions(dev: bool, production: bool, origin: str, host: str, port
     }
 }
 
-priv fn serve_loop(dev: bool, production: bool, origin: str, host: str, port: u16, recording: bool) needs { std.sys.Env, Trace, Storage, std.sys.Stdio, Sessions, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { std.sys.IoError, http.RouteConflict } {
+priv fn serve_loop(dev: bool, production: bool, origin: str, host: str, port: u16, recording: bool) needs { std.sys.Env, Trace, Storage, std.sys.Stdio, Sessions, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, crypto.Crypto } fails { std.sys.IoError, http.RouteConflict } {
     let instance = "${std.enc.hex_str(std.sys.Random.bytes(8) ?? [])}-$port"
     provide { CookiePolicy(production,false), LiveHub, LiveRateLimit(default_rate_limit_config()), RainStream(instance,origin,host,recording,registration_mode(production)) } {
         let router = http.compile_stream_app()?
@@ -2348,7 +2377,7 @@ priv fn serve_loop(dev: bool, production: bool, origin: str, host: str, port: u1
 
 // In-memory HTTP adapter. Reuse the live route table, cookie lookup and policy.
 // Host/origin checks and WebSocket framing are tested against the listening server.
-priv layer PolicyTest: http.App needs { Cookies, Sessions, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, Storage, Live, Trace, RateLimit } {
+priv layer PolicyTest: http.App needs { Cookies, Sessions, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, Storage, Live, Trace, RateLimit, crypto.Crypto } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_routes(mut b)?
     }
@@ -2369,7 +2398,7 @@ priv layer PolicyTest: http.App needs { Cookies, Sessions, sql.Db, std.sys.Clock
 // In-memory HTTP adapter for built-in framework tests. Does not reference
 // app-owned `web_allowed`/`web_action`/`slice_*` so edits to app slices do not
 // fan out to unrelated auth/session/flash/recovery framework tests under `test --affected`.
-priv layer FrameworkPolicyTest: http.App needs { Cookies, Sessions, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, Storage, Live, Trace, RateLimit } {
+priv layer FrameworkPolicyTest: http.App needs { Cookies, Sessions, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, Storage, Live, Trace, RateLimit, crypto.Crypto } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_routes(mut b)?
     }
@@ -2387,9 +2416,9 @@ priv layer FrameworkPolicyTest: http.App needs { Cookies, Sessions, sql.Db, std.
     }
 }
 
-priv layer FrameworkTests = { std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Random.Live, std.sys.MemFs, sql.sqlite.Memory, DatabaseStorage, DatabaseSessions, LiveHub, Recorder, LocalCookies, NoRateLimit, FrameworkPolicyTest }
+priv layer FrameworkTests = { std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Random.Live, std.sys.MemFs, crypto.awslc.Sys, crypto.awslc.Live, sql.sqlite.Memory, DatabaseStorage, DatabaseSessions, LiveHub, Recorder, LocalCookies, NoRateLimit, FrameworkPolicyTest }
 
-priv layer WebTests = { std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Random.Live, std.sys.MemFs, sql.sqlite.Memory, DatabaseStorage, DatabaseSessions, LiveHub, Recorder, LocalCookies, NoRateLimit, PolicyTest }
+priv layer WebTests = { std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Random.Live, std.sys.MemFs, crypto.awslc.Sys, crypto.awslc.Live, sql.sqlite.Memory, DatabaseStorage, DatabaseSessions, LiveHub, Recorder, LocalCookies, NoRateLimit, PolicyTest }
 
 priv fn test_session(name: str) -> str needs { Sessions, sql.Db, std.sys.Random } fails { sql.Error } {
     let salt = nonce()?
@@ -2899,7 +2928,7 @@ test "database sessions expire" {
 }
 
 test "encrypted sessions validate key, authenticity, expiry and revocation" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Random.Live } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Random.Live, crypto.awslc.Sys, crypto.awslc.Live } {
         web_schema()?
         sql.exec_script("INSERT INTO rain_accounts(id,name,salt,digest) VALUES(1,'Example','test','test')")?
         let key = std.enc.hex_decode_vec(nonce()?)?
@@ -2972,7 +3001,7 @@ test "cookie names and flags are scoped to the deployment" {
 }
 
 test "production rejects the development namespace for identity and guest CSRF" {
-    provide { std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Random.Live, std.sys.MemFs, sql.sqlite.Memory, DatabaseStorage, DatabaseSessions, LiveHub, Recorder, CookiePolicy(true,false), NoRateLimit, FrameworkPolicyTest } {
+    provide { std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Random.Live, std.sys.MemFs, crypto.awslc.Sys, crypto.awslc.Live, sql.sqlite.Memory, DatabaseStorage, DatabaseSessions, LiveHub, Recorder, CookiePolicy(true,false), NoRateLimit, FrameworkPolicyTest } {
         migrate()?
         web_schema()?
         let plain = test_session("Secure")?
@@ -3131,7 +3160,7 @@ test "compile-time Authorized capability exposes granted actor and route" {
 
 test "rate limiter throttles auth bursts with Retry-After and recovers as clock advances" {
     let cfg = ratelimit.KeyedConfig { rate: ratelimit.Rate.per_second(1), burst: 2, max_keys: 100, shards: 0 }
-    provide { std.sys.Clock.Test, std.sys.Net.Live, std.sys.Random.Live, std.sys.MemFs, sql.sqlite.Memory, DatabaseStorage, DatabaseSessions, LiveHub, Recorder, LocalCookies, LiveRateLimit(cfg), FrameworkPolicyTest } {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, std.sys.Random.Live, std.sys.MemFs, crypto.awslc.Sys, crypto.awslc.Live, sql.sqlite.Memory, DatabaseStorage, DatabaseSessions, LiveHub, Recorder, LocalCookies, LiveRateLimit(cfg), FrameworkPolicyTest } {
         install_runtime()?
         let secret = "Correct horse battery"
         assert http.call_req(credential_request("/auth/register", "RateAda", secret)).status == 200
@@ -3298,7 +3327,7 @@ priv layer DxHelperTestApp: http.App needs { Cookies, Trace, sql.Db, std.sys.Clo
 }
 
 test "query_param decodes query strings and handles missing keys" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Recorder, LocalCookies, DxHelperTestApp } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory, Recorder, LocalCookies, DxHelperTestApp } {
         assert http.call_req(http.TestReq.new(.Get, "/search?q=hello")).body_text()? == "hello"
         assert http.call_req(http.TestReq.new(.Get, "/search?other=1")).body_text()? == ""
         assert http.call_req(http.TestReq.new(.Get, "/search")).body_text()? == ""
@@ -3309,7 +3338,7 @@ test "query_param decodes query strings and handles missing keys" {
 }
 
 test "write_response_status returns explicit status on Created and Replayed" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Recorder, LocalCookies, DxHelperTestApp } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory, Recorder, LocalCookies, DxHelperTestApp } {
         let created = http.call_req(test_post_json("/archive", "", "{}", "idem-key-12345678"))
         assert created.status == 200
         assert created.header("Idempotency-Replayed").is_none()
@@ -3321,7 +3350,7 @@ test "write_response_status returns explicit status on Created and Replayed" {
     }
 }
 
-test "test_get and test_post_json attach session cookie, CSRF token and idempotency key" {
+test "test_get, test_post_json, test_put_json and test_delete attach session cookie, CSRF token and idempotency key" {
     provide { FrameworkTests } {
         migrate()?
         web_schema()?
@@ -3329,6 +3358,10 @@ test "test_get and test_post_json attach session cookie, CSRF token and idempote
         assert http.call_req(test_get("/auth/me", "")).status == 401
         assert http.call_req(test_get("/auth/me", cookie)).status == 200
         assert http.call_req(test_post_json("/auth/logout", cookie, "{}", "logout-key-123456")).status == 400
+        let put_req = test_put_json("/auth/me", cookie, "{\"ok\":true}")
+        assert http.call_req(put_req).status == 405
+        let del_req = test_delete("/auth/me", cookie)
+        assert http.call_req(del_req).status == 405
         let logout = http.call_req(test_post_json("/auth/logout", cookie, "{}"))
         assert logout.status == 204
         assert http.call_req(test_get("/auth/me", cookie)).status == 401
@@ -3402,7 +3435,7 @@ priv const LOGOUT_TEXT: str = r######"<form method="post" action="/auth/logout" 
 
 priv const HOME_TEXT: str = r######"<main><h1>Welcome, {@name}</h1>{+logout}</main>"######
 
-priv const WEB_INFO_TEXT: str = r######"{"idempotency":{"flag":"x-rain-idempotency","method":"POST","header":"Idempotency-Key","form":"_idempotency","receipt_seconds":86400,"scope":["account","operationId"],"server":"write_once","response":"write_response","diagnostic":"write.state","client":"newWriteKey","cleanup":"prune_writes","conflict":409},"identity":{"registration":["open","invite","closed"],"setting":"RAIN_REGISTRATION","production_default":null,"idle_seconds":1800,"absolute_seconds":28800,"remember_seconds":2592000,"invite_field":"invitation"},"debug":{"commands":["doctor","explain ID","watch [--once] [--trace ID] [--after N] [--route N] [--errors]","replay ID [--as anonymous|outsider] [--duplicate] [--test [NAME_tests.blood]]","debug --source"],"fixture":"debug.blood","capture":"RAIN_TRACE","production_default":false,"replay":"synthetic sqlite-memory"},"probes":["/_rain/live","/_rain/ready"],"auth":["POST /auth/register","POST /auth/login","POST /auth/recover","GET /auth/me","POST /auth/logout","GET /auth/csrf"],"credentials":{"name":"printable ASCII 1–48 bytes (case-insensitive)","password":"12–256 bytes"},"origin":"http://127.0.0.1:3000","production":{"env":["RAIN_ENV","RAIN_DB","RAIN_DATABASE_URL","RAIN_ORIGIN","RAIN_REGISTRATION","RAIN_PORT","RAIN_HTTP_LIMIT"],"tls":"local reverse proxy","cookies":"Secure","web_processes":"shared_database"},"policy":"web_app.blood","socket":"/live/{topic}","live":{"port":"RAIN_PORT","default_port":3000,"max_topics":8,"example":"/live/me,0,42","provider":"database","poll_ms":200,"per_process":256,"per_account":8},"personal":"/live/me","notify":"live_change(topics,accounts) in write transaction","access_status":{"command":"access status ID","returns_credentials":false,"fields":["suspended","unexpired_grants","recovery_pending"]},"recovery":{"command":"access recover ID","route":"POST /auth/recover","expires_in":900,"credential_fields":["code","password"],"replay":false,"private_output":true},"access":["Open","Restricted","Fixed"],"participants":"account_set(actor,selected)","event":"changed","activity":["preload_activity","loaded_activity","record_activity_batch","record_activity","activity","set_preference","read_through","forget_activity"],"routes":"web.json","variants":["wants_fragment","private_variant"],"views":"views/*.rain","sessions":{"service":"Sessions","cookies":{"development":["rain_session","rain_csrf"],"production":["__Host-rain_session","__Host-rain_csrf"]},"default":"database","stores":["database","cookie"],"env":["RAIN_SESSION_STORE","RAIN_SESSION_KEY"]},"middleware":["web_before","web_after"],"csrf":{"get":"/auth/csrf","header":"X-CSRF-Token","methods":["POST","PUT","DELETE"]},"validation":"Validation","typed":"typed_route(req)","custom":"x-rain-route","pathParameter":"{id} positive i64","methods":["GET","POST","PUT","DELETE"],"client":"rain_client.ts","rendering":{"layout":"views/layout.rain","text":"{@name}","slot":"{+content}","page":"render_page","fragment":"HX-Request","visit":"X-Inertia","browser":["Rain.visit","Rain.fragment","Rain.submit","Rain.announce","Rain.upload","Rain.multipart"],"flash":"set_flash(flash_key(req),message)","form":"data-rain-form","native":"_csrf"}}"######
+priv const WEB_INFO_TEXT: str = r######"{"idempotency":{"flag":"x-rain-idempotency","method":"POST","header":"Idempotency-Key","form":"_idempotency","receipt_seconds":86400,"scope":["account","operationId"],"server":"write_once","response":"write_response","diagnostic":"write.state","client":"newWriteKey","cleanup":"prune_writes","conflict":409},"identity":{"registration":["open","invite","closed"],"setting":"RAIN_REGISTRATION","production_default":null,"idle_seconds":1800,"absolute_seconds":28800,"remember_seconds":2592000,"invite_field":"invitation"},"debug":{"commands":["doctor","explain ID","watch [--once] [--trace ID] [--after N] [--route N] [--errors]","replay ID [--as anonymous|outsider] [--duplicate] [--test [NAME_tests.blood]]","debug --source"],"fixture":"debug.blood","capture":"RAIN_TRACE","production_default":false,"replay":"synthetic sqlite-memory"},"probes":["/_rain/live","/_rain/ready"],"auth":["POST /auth/register","POST /auth/login","POST /auth/recover","GET /auth/me","POST /auth/logout","GET /auth/csrf"],"credentials":{"name":"printable ASCII 1–48 bytes (case-insensitive)","password":"12–256 bytes"},"origin":"http://127.0.0.1:3000","production":{"env":["RAIN_ENV","RAIN_DB","RAIN_DATABASE_URL","RAIN_ORIGIN","RAIN_REGISTRATION","RAIN_PORT","RAIN_HTTP_LIMIT"],"tls":"local reverse proxy","cookies":"Secure","web_processes":"shared_database"},"policy":"web_app.blood","socket":"/live/{topic}","live":{"port":"RAIN_PORT","default_port":3000,"max_topics":8,"example":"/live/me,0,42","provider":"database","poll_ms":200,"per_process":256,"per_account":8},"personal":"/live/me","notify":"live_change(topics,accounts) in write transaction","access_status":{"command":"access status ID","returns_credentials":false,"fields":["suspended","unexpired_grants","recovery_pending"]},"recovery":{"command":"access recover ID","route":"POST /auth/recover","expires_in":900,"credential_fields":["code","password"],"replay":false,"private_output":true},"access":["Open","Restricted","Fixed"],"participants":"account_set(actor,selected)","event":"changed","activity":["preload_activity","loaded_activity","record_activity_batch","record_activity","activity","set_preference","read_through","forget_activity"],"routes":"web.json","pages":"x-rain-pages","variants":["wants_fragment","private_variant"],"views":"views/*.rain","sessions":{"service":"Sessions","cookies":{"development":["rain_session","rain_csrf"],"production":["__Host-rain_session","__Host-rain_csrf"]},"default":"database","stores":["database","cookie"],"env":["RAIN_SESSION_STORE","RAIN_SESSION_KEY"]},"middleware":["web_before","web_after"],"csrf":{"get":"/auth/csrf","header":"X-CSRF-Token","methods":["POST","PUT","DELETE"]},"validation":"Validation","typed":"typed_route(req)","custom":"x-rain-route","pathParameter":"{id} positive i64 or {name} validated string","methods":["GET","POST","PUT","DELETE"],"client":"rain_client.ts","rendering":{"layout":"views/layout.rain","text":"{@name}","slot":"{+content}","page":"render_page","fragment":"HX-Request","visit":"X-Inertia","browser":["Rain.visit","Rain.fragment","Rain.submit","Rain.announce","Rain.upload","Rain.multipart"],"flash":"set_flash(flash_key(req),message)","form":"data-rain-form","native":"_csrf"}}"######
 
 priv const WEB_SPEC: str = r####"{
   "openapi": "3.1.0",
@@ -4008,7 +4041,7 @@ priv const WEB_SPEC: str = r####"{
 }"####
 
 priv fn web_main(storage: bool = true) -> str {
-    let base = MAIN_TEXT.replace("readiness(true)", "readiness(runtime_ready() ?? false)").replace("sql.Db, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock", "sql.Db, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process").replace("conflict => {", "SessionConfigError.Invalid => return 1u8,\n                conflict => {").replace(r#"if production {
+    let base = MAIN_TEXT.replace("readiness(true)", "readiness(runtime_ready() ?? false)").replace("conflict => {", "SessionConfigError.Invalid => return 1u8,\n                conflict => {").replace(r#"if production {
                 std.sys.Stdio.eprintln("Plain CRUD has no access policy. Install rain web for production.")
                 return 1u8
             }

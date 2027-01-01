@@ -232,7 +232,7 @@ priv fn build_graph_with(models: Vec<Model>, history: Vec<Model>, evidence_opt: 
             if h.op == "index" { indexes.push(h.fields.clone()) }
         }
         gmodels.push(GraphModel {
-            id:"M${i+1}", name:m.name.clone(), table:table_for(m.name),
+            id:"M${i+1}", name:m.name.clone(), table:model_table(m),
             fields:m.fields.clone(), parents, children, unique, indexes,
         })
     }

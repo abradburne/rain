@@ -143,6 +143,18 @@ priv fn supports_slot(info: CompilerInfo) -> bool {
     pat >= 25u64
 }
 
+priv fn supports_baseline(info: CompilerInfo) -> bool {
+    if !info.available || info.version.is_empty() { return false }
+    let parts = info.version.split(".")
+    if parts.len() < 3 { return false }
+    let .Some(maj) = parse_u64_prefix(parts[0]) else { return false }
+    let .Some(min) = parse_u64_prefix(parts[1]) else { return false }
+    let .Some(pat) = parse_u64_prefix(parts[2]) else { return false }
+    if maj != 0 { return true }
+    if min != 0 { return true }
+    pat >= 28u64
+}
+
 priv fn missing_caps(info: CompilerInfo) -> Vec<str> {
     let missing: Vec<str> = []
     if !has_show_callees(info) { missing.push("show_callees") }
@@ -153,13 +165,13 @@ priv fn missing_caps(info: CompilerInfo) -> Vec<str> {
 }
 
 priv fn compiler_ready(info: CompilerInfo) -> bool {
-    supports_slot(info) && missing_caps(info).is_empty()
+    supports_baseline(info) && missing_caps(info).is_empty()
 }
 
 priv fn compiler_summary_json(info: CompilerInfo) -> str {
     let missing = missing_caps(info)
     let ready = compiler_ready(info)
-    let next = if ready { "" } else { "Use Blood 0.0.25 or later with all four Rain capabilities and its matching std-store on PATH. Follow the Rain quickstart and rerun rain version --check." }
+    let next = if ready { "" } else { "Use Blood 0.0.28 or later with all four Rain capabilities and its matching std-store on PATH. Follow the Rain quickstart and rerun rain version --check." }
     "{\"available\":${info.available},\"ready\":$ready,\"executable\":${std.json.encode(info.executable)},\"version\":${std.json.encode(info.version)},\"compiler\":${std.json.encode(info.compiler)},\"capabilities\":${std.json.encode(info.capabilities)},\"missing_v1\":${std.json.encode(missing)},\"error_code\":${std.json.encode(info.error_code)},\"next\":${std.json.encode(next)}}"
 }
 
@@ -214,9 +226,9 @@ test "compiler preflight needs both the supported baseline and all analysis revi
         let all = CompilerCaps { show_callees:1, check_faults:1, test_affected:1, map_hashes:1 }
         assert version_report(CompilerInfo {},false)? == 0
         assert version_report(CompilerInfo {},true)? == 1
-        assert version_report(CompilerInfo { available:true, version:"0.0.25" },true)? == 1
-        assert version_report(CompilerInfo { available:true, version:"0.0.22", capabilities:all },true)? == 1
-        assert version_report(CompilerInfo { available:true, version:"0.0.25", capabilities:all },true)? == 0
+        assert version_report(CompilerInfo { available:true, version:"0.0.28" },true)? == 1
+        assert version_report(CompilerInfo { available:true, version:"0.0.25", capabilities:all },true)? == 1
+        assert version_report(CompilerInfo { available:true, version:"0.0.28", capabilities:all },true)? == 0
         let output = std.sys.Stdio.Capture.stdout_text()?
         assert output.contains("compiler_not_ready") && output.contains(r#""ready":true"#)
     }

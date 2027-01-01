@@ -6,8 +6,8 @@ namespace rain
 priv fn readme_stub_compiler() -> CompilerInfo {
     CompilerInfo {
         available: true,
-        version: "0.0.25",
-        compiler: "readme0025",
+        version: "0.0.28",
+        compiler: "readme0028",
         capabilities: CompilerCaps { show_callees: 1, check_faults: 1, test_affected: 1 },
     }
 }
@@ -33,7 +33,7 @@ test "readme documented help topics and version contract stay in sync" {
         let doc = std.json.Doc.parse(ver_out)?
         assert doc.root().get("ok") is .Some(v) && v.as_bool() == .Some(true)
         assert ver_out.contains("\"version\":\"$RAIN_VERSION\"")
-        assert ver_out.contains("\"0.0.25\"")
+        assert ver_out.contains("\"0.0.28\"")
     }
 }
 
@@ -52,7 +52,7 @@ test "readme rain new scaffold includes pkg/html, features, and standard layout"
         let main_src = std.sys.Fs.read_text("studio/main.blood")?
         assert main_src.contains("html.Html.raw_trusted(index_page())")
         let guide = std.sys.Fs.read_text("studio/AGENTS.md")?
-        assert guide.contains("Blood 0.0.25")
+        assert guide.contains("Blood 0.0.28")
         assert std.sys.Fs.read_text("studio/rain.features")? == "[]"
 
         std.sys.Stdio.Capture.clear_stdout()

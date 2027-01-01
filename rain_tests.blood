@@ -255,6 +255,7 @@ test "new apps accept hyphenated directory names and reject reserved model names
         assert parse_generated_history("// rain 0.0.2 []\nnamespace app\n").is_some()
         assert parse_generated_history("// rain 0.0.3 []\nnamespace app\n").is_some()
         assert parse_generated_history("// rain 0.0.4 []\nnamespace app\n").is_some()
+        assert parse_generated_history("// rain 0.0.9 []\nnamespace app\n").is_some()
         assert parse_generated_history("// rain 0.0.8 []\nnamespace app\n").is_some()
         assert parse_generated_history("// rain 0.0.7 []\nnamespace app\n").is_some()
         assert parse_generated_history("// rain 0.0.6 []\nnamespace app\n").is_some()
@@ -475,4 +476,81 @@ test "verify parses per-suite timings and validates rain.binaries specs" {
         std.sys.write_text(BINARIES_FILE, r#"[{"name":"bad","entry":"no_dot"}]"#)?
         assert load_extra_binaries()?.is_none()
     }
+}
+
+test "bindings_checked reports path, method, field and x-rain-page hints" {
+    let bad_page = r#"{"paths":{"/status":{"get":{"operationId":"statusPage","x-rain-page":true,"responses":{"200":{}}}}}}"#
+    match bindings_checked(bad_page, true) {
+        .Err(err) => {
+            assert err.path == "/status" && err.method == "get" && err.field == "x-rain-page"
+            assert err.reason.contains("x-rain-pages")
+        },
+        .Ok(_) => assert false,
+    }
+    let bad_root = r#"{"paths":{},"x-rain-unknown":true}"#
+    match bindings_checked(bad_root, true) {
+        .Err(err) => assert err.field == "x-rain-unknown",
+        .Ok(_) => assert false,
+    }
+    let dup = r#"{"paths":{"/a":{"get":{"operationId":"same","responses":{"200":{}}}},"/b":{"get":{"operationId":"same","responses":{"200":{}}}}}}"#
+    match bindings_checked(dup, true) {
+        .Err(err) => assert err.path == "/b" && err.method == "get" && err.field == "operationId",
+        .Ok(_) => assert false,
+    }
+}
+
+test "plain_check_result surfaces bounded compiler stderr when include_detail is true" {
+    let fail_out = r#"{"ok":false}"#
+    let stderr = "error: type mismatch in slices/probe.blood:42\nexpected i64, found str"
+    let brief = plain_check_result(fail_out, stderr, 1u8, false)
+    assert brief.status == 1 && !brief.body.contains("slices/probe.blood")
+    let detailed = plain_check_result(fail_out, stderr, 1u8, true)
+    assert detailed.status == 1 && detailed.body.contains("slices/probe.blood:42")
+    let ok = plain_check_result(r#"{"ok":true}"#, "", 0u8, true)
+    assert ok.status == 0
+}
+
+test "string path parameters and public CORS routes generate validated server and client bindings" {
+    let spec = r#"{"paths":{"/api/public/status/{slug}":{"parameters":[{"name":"slug","in":"path","required":true,"schema":{"type":"string"}}],"get":{"operationId":"publicStatus","x-rain-route":true,"x-rain-auth":"public","x-rain-cors":true,"responses":{"200":{"content":{"application/json":{"schema":{"type":"object"}}}}}}}},"x-rain-pages":["/status/{slug}"]}"#
+    let .Some(bound) = bindings(spec, true) else { assert false; return }
+    assert bound.server.contains("priv fn valid_path_segment(s: str) -> bool")
+    assert bound.server.contains("Op_publicStatus(str)")
+    assert bound.server.contains("http.get_route(\"/api/public/status/{slug}\").with_max_body(65536),4000001")
+    assert bound.server.contains("http.get_route(\"/status/{slug}\").with_max_body(65536),2000000")
+    assert bound.server.contains(".Some(web_public_action(req)?)")
+    assert bound.server.contains("route == 4000001u32")
+    assert bound.client.contains("function pathSegment(value: string)")
+    assert bound.client.contains("publicStatus: (slug: string) => '/api/public/status/' + pathSegment(slug)")
+    assert bound.client.contains("send<Record<string, unknown>>('GET', paths.publicStatus(slug))")
+    // POST on x-rain-auth:public and x-rain-cors on non-public routes are rejected.
+    assert bindings(spec.replace("\"get\":", "\"post\":"), true).is_none()
+    assert bindings(r#"{"paths":{"/items":{"get":{"operationId":"listItems","x-rain-route":true,"x-rain-cors":true,"responses":{"200":{}}}}}}"#, true).is_none()
+}
+
+test "schema supports English pluralization, cascade/set_null FKs, nullable columns, and non-colliding *Page names" {
+    assert plural_table_for("Delivery") == "deliveries"
+    assert plural_table_for("Status") == "statuses"
+    assert plural_table_for("Day") == "days"
+    assert plural_table_for("Post") == "posts"
+    // StatusPage is allowed on its own, but collides if Status also exists.
+    let sp = Model { name: "StatusPage", fields: ["slug:string", "title:string"] }
+    assert project([sp.clone()]).is_some()
+    let st = Model { name: "Status", fields: ["code:integer"], table: "statuses" }
+    assert project([st, sp]).is_none()
+    // Delivery with plural table, cascade FK, nullable column, and nullable set_null FK.
+    let mon = Model { name: "Monitor", fields: ["name:string"] }
+    let del = Model { name: "Delivery", fields: ["monitor_id:Monitor:cascade", "resolved_at:integer?", "parent_id:Monitor?:set_null"], table: "deliveries" }
+    let steps = plan([mon.clone(), del.clone()])
+    assert steps[1].name == "create_deliveries"
+    assert steps[1].up.contains("CREATE TABLE [deliveries]")
+    assert steps[1].up.contains("[monitor_id] INTEGER NOT NULL REFERENCES [monitors](id) ON DELETE CASCADE")
+    assert steps[1].up.contains("[resolved_at] INTEGER,")
+    assert steps[1].up.contains("[parent_id] INTEGER REFERENCES [monitors](id) ON DELETE SET NULL")
+    // set_null requires nullable FK.
+    assert parse_field("monitor_id:Monitor:set_null").is_none()
+    let code = generate([mon, del])
+    assert code.contains("pub r#resolved_at: Option<i64>,")
+    assert code.contains("pub r#resolved_at: Option<i64> = .None,")
+    assert code.contains("pub fn DeliveryQuery.is_null_resolved_at(")
+    assert code.contains("pub fn DeliveryQuery.is_not_null_resolved_at(")
 }

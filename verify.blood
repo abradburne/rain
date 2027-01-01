@@ -6,7 +6,7 @@ priv struct CheckTiming { check: str, elapsed_ms: u64 }
 priv const BINARIES_FILE: str = "rain.binaries"
 
 @derive(std.Json)
-priv struct ExtraBinarySpec { name: str, entry: str }
+priv struct ExtraBinarySpec { name: str, entry: str, dev: bool = false }
 
 @derive(std.Json)
 priv struct ExtraBinaryDigest { name: str, entry: str, sha256: str }
@@ -276,7 +276,7 @@ priv fn verify_app(args: Vec<str>, history: Vec<Model>, models: Vec<Model>, cand
                 if report.status != 0 { return write_agent(report)? }
             } else {
                 let spec = std.sys.Fs.read_text("web.json")?
-                if bindings(spec, true, true).is_none() { return reject("Invalid web.json contract","invalid_contract","rain routes")? }
+                if bindings_checked(spec, true, true) is .Err(err) { return emit_contract_error(err)? }
             }
         } else if check == "test" || check == "check" {
             if !std.sys.Fs.exists("package.lock")? { return reject("Missing package.lock. Run blood pkg lock","missing_lock","blood pkg lock")? }
@@ -380,13 +380,19 @@ priv fn verify_types(include_detail: bool = false, slot: str = "", frozen: bool 
     let result = std.sys.Process.run_status(command) ?? return agent_error("check_runner_failed","Could not run Blood type checking.","blood check")
     if result.status is .Code { code } {
         if structured { return type_result(result.stdout,code,include_detail) }
-        return plain_check_result(result.stdout,code)
+        return plain_check_result(result.stdout,result.stderr,code,include_detail)
     }
     agent_error("check_interrupted","Blood type checking exited abnormally.","blood check")
 }
 
-priv fn plain_check_result(output: str, exit_code: u8) -> AgentReport {
-    let doc = std.json.Doc.parse(output) ?? return agent_error("check_report_invalid","Malformed JSON from blood --json check. Run blood check directly.","blood check")
+priv fn plain_check_result(output: str, stderr: str, exit_code: u8, include_detail: bool = false) -> AgentReport {
+    let doc = std.json.Doc.parse(output) ?? {
+        if include_detail && !stderr.trim().is_empty() {
+            let detail = bounded_detail(stderr, 2048)
+            return AgentReport { status:1, body:"{\"schema_version\":1,\"ok\":false,\"code\":\"check_failed\",\"error\":\"Blood type checking failed.\",\"detail\":${std.json.encode(detail)},\"next\":\"blood check\"}" }
+        }
+        return agent_error("check_report_invalid","Malformed JSON from blood --json check. Run blood check directly.","blood check")
+    }
     let root = doc.root()
     let .Some(ok_node) = root.get("ok") else {
         return agent_error("check_report_invalid","No consistent Blood check result. Run Blood directly.","blood check")
@@ -394,7 +400,12 @@ priv fn plain_check_result(output: str, exit_code: u8) -> AgentReport {
     if ok_node.as_bool() == .Some(true) && exit_code == 0 {
         return AgentReport { status:0, body:r#"{"schema_version":1,"ok":true,"kind":"check","fault_count":0,"check_mode":"plain"}"# }
     }
-    agent_error("check_failed","Blood type checking failed. Run blood check for details.","blood check")
+    if include_detail {
+        let raw_detail = if !stderr.trim().is_empty() { stderr } else { output }
+        let detail = bounded_detail(raw_detail, 2048)
+        return AgentReport { status:1, body:"{\"schema_version\":1,\"ok\":false,\"code\":\"check_failed\",\"error\":\"Blood type checking failed.\",\"detail\":${std.json.encode(detail)},\"next\":\"blood check\"}" }
+    }
+    agent_error("check_failed","Blood type checking failed. Run rain verify --detail or blood check for details.","rain verify --detail")
 }
 
 priv fn bounded_detail(raw: str, max_bytes: u64 = 512) -> str {

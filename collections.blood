@@ -187,15 +187,17 @@ priv fn collection_code(m: Model) -> CollectionCode {
     let seek = ""
     let filters = ""
     for f in fields {
-        let pair = f.split(":")
-        let n = pair[0].clone()
-        let kind = match pair[1] { "string" => "string", "float" => "number", "boolean" => "boolean", _ => "integer" }
-        orders.push("\"$n\"")
-        sorts.push(n.clone())
-        sorts.push("-$n")
-        if n != "id" {
-            let copy = if kind == "string" { ".clone()" } else { "" }
-            seek.push("            \"$n\" => { let v = row.r#$n$copy; query.filter(sql\"(\\\"$n\\\",id) $$op ($$v,$$id)\") },\n")
+        let .Some(fs) = parse_field(f) else { continue }
+        let n = fs.name
+        let kind = match fs.base { "string" => "string", "float" => "number", "boolean" => "boolean", _ => "integer" }
+        if !fs.nullable {
+            orders.push("\"$n\"")
+            sorts.push(n.clone())
+            sorts.push("-$n")
+            if n != "id" {
+                let copy = if kind == "string" { ".clone()" } else { "" }
+                seek.push("            \"$n\" => { let v = row.r#$n$copy; query.filter(sql\"(\\\"$n\\\",id) $$op ($$v,$$id)\") },\n")
+            }
         }
         for op in ["eq","lt","gt","contains"] {
             if op == "contains" && kind != "string" { continue }
@@ -217,6 +219,6 @@ priv fn collection_code(m: Model) -> CollectionCode {
         }
     }
     params.push(collection_param("sort","string",",\"enum\":${std.json.encode(sorts)},\"default\":\"id\""))
-    let source = MODEL_COLLECTION.replace("%M%",m.name).replace("%T%",table_for(m.name)).replace("%ORDERS%",std.text.join(orders,",")).replace("%SEEK%",seek).replace("%FILTERS%",filters).replace("[%SORTS%]",std.json.encode(sorts)).replace("[%KEYS%]",std.json.encode(keys))
+    let source = MODEL_COLLECTION.replace("%M%",m.name).replace("%T%",model_table(m)).replace("%ORDERS%",std.text.join(orders,",")).replace("%SEEK%",seek).replace("%FILTERS%",filters).replace("[%SORTS%]",std.json.encode(sorts)).replace("[%KEYS%]",std.json.encode(keys))
     CollectionCode { source:move source,params:std.text.join(params,",") }
 }

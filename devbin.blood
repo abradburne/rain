@@ -149,6 +149,96 @@ priv fn spawn_dev_child(bin: str) -> std.sys.IoChild needs { std.sys.Process } f
     })?
 }
 
+priv fn spawn_worker_child(bin: str, args: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(bin)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: true,
+        reset_sigpipe: false,
+    })?
+}
+
+priv fn discover_external_queues(bin: str) -> Vec<str> needs { std.sys.Process } {
+    let rep = capture_app([bin.clone(), "jobs", "status"])
+    if rep.status != 0 { return [] }
+    let .Ok(doc) = try std.json.Doc.parse(rep.body) else { return [] }
+    let .Some(list) = doc.root().get("external_queues") else { return [] }
+    if !list.is_array() { return [] }
+    let queues: Vec<str> = []
+    for i in 0..list.len() {
+        if list.at(i) is .Some(item) && item.as_str() is .Some(q) && !q.is_empty() {
+            queues.push(q.clone())
+        }
+    }
+    queues
+}
+
+priv fn start_dev_workers(bin: str, mut workers: Vec<std.sys.IoChild>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    for q in discover_external_queues(bin) {
+        match try spawn_worker_child(bin, ["jobs", "worker", q.clone()]) {
+            .Ok(c) => {
+                let pid = c.pid()
+                workers.push(move c)
+                std.sys.Stdio.eprintln("{\"event\":\"dev.worker_started\",\"kind\":\"queue\",\"queue\":${std.json.encode(q)},\"pid\":$pid}")
+            },
+            .Err(err) => {
+                std.sys.Stdio.eprintln("{\"event\":\"dev.worker_failed\",\"kind\":\"queue\",\"queue\":${std.json.encode(q)},\"error\":${std.json.encode(std.text.show(err))}}")
+            },
+        }
+    }
+    if load_extra_binaries()? is .Some(extras) {
+        for extra in extras {
+            if !extra.dev { continue }
+            let out_bin = ".blood/${extra.name}-dev"
+            if build_app(out_bin, "", false, extra.entry)? != 0 {
+                std.sys.Stdio.eprintln("{\"event\":\"dev.worker_failed\",\"kind\":\"binary\",\"name\":${std.json.encode(extra.name)},\"error\":\"build_failed\"}")
+                continue
+            }
+            match try spawn_worker_child(out_bin, []) {
+                .Ok(c) => {
+                    let pid = c.pid()
+                    workers.push(move c)
+                    std.sys.Stdio.eprintln("{\"event\":\"dev.worker_started\",\"kind\":\"binary\",\"name\":${std.json.encode(extra.name)},\"pid\":$pid}")
+                },
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("{\"event\":\"dev.worker_failed\",\"kind\":\"binary\",\"name\":${std.json.encode(extra.name)},\"error\":${std.json.encode(std.text.show(err))}}")
+                },
+            }
+        }
+    }
+}
+
+priv fn stop_dev_workers(mut workers: Vec<std.sys.IoChild>) needs { std.sys.Process } {
+    while !workers.is_empty() {
+        if (try workers.pop()) is .Ok(c) {
+            std.sys.IoChild.abort(move c)
+        }
+    }
+}
+
+priv fn consume_dev_workers(move workers: Vec<std.sys.IoChild>) needs { std.sys.Process } {
+    for c in move workers {
+        std.sys.IoChild.abort(move c)
+    }
+}
+
+priv fn run_dev_no_watch(with_workers: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, CompilerEnv } fails { std.sys.IoError, std.Malformed } {
+    if !with_workers { return run_dev_app(["dev"])? }
+    match ensure_dev_binary()? {
+        .Ready(path) => {
+            let workers: Vec<std.sys.IoChild> = []
+            defer consume_dev_workers(move workers)
+            start_dev_workers(path, mut workers)?
+            run_binary(path, ["dev"])?
+        },
+        .BuildFailed(code) => code,
+        .Unavailable => run_dev_app(["dev"])?,
+    }
+}
+
 priv fn stop_dev_child(move child: Option<std.sys.IoChild>) needs { std.sys.Process } {
     match move child {
         .Some(c) => std.sys.IoChild.abort(move c),
@@ -156,7 +246,7 @@ priv fn stop_dev_child(move child: Option<std.sys.IoChild>) needs { std.sys.Proc
     }
 }
 
-priv fn run_dev_watch() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, CompilerEnv } fails { std.sys.IoError, std.Malformed } {
+priv fn run_dev_watch(with_workers: bool = false) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, CompilerEnv } fails { std.sys.IoError, std.Malformed } {
     let cfg = watch.Config {
         ignore: [".blood", ".git", "gen", "assets", "node_modules", "rain.db", "rain.db-wal", "rain.db-shm", "rain.db-journal", "*.tmp", "*.swp"],
         coalesce_ms: 100u64,
@@ -165,15 +255,17 @@ priv fn run_dev_watch() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process
     let w = watch.Watch.open(move cfg) catch {
         _ => {
             std.sys.Stdio.eprintln(r#"{"event":"dev.watch_unavailable","fallback":"no_watch"}"#)
-            return run_dev_app(["dev"])?
+            return run_dev_no_watch(with_workers)?
         },
     }
     defer watch.Watch.close(move w)
     if w.attach(".").is_none() {
         std.sys.Stdio.eprintln(r#"{"event":"dev.watch_unavailable","fallback":"no_watch"}"#)
-        return run_dev_app(["dev"])?
+        return run_dev_no_watch(with_workers)?
     }
     let child: Option<std.sys.IoChild> = .None
+    let workers: Vec<std.sys.IoChild> = []
+    defer consume_dev_workers(move workers)
     defer stop_dev_child(move child)
     match ensure_dev_binary()? {
         .Ready(path) => {
@@ -182,6 +274,7 @@ priv fn run_dev_watch() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process
                     let pid = c.pid()
                     stop_dev_child(std.mem.replace<Option<std.sys.IoChild>>(mut child, .Some(move c)))
                     std.sys.Stdio.eprintln("{\"event\":\"dev.watching\",\"pid\":$pid}")
+                    if with_workers { start_dev_workers(path, mut workers)? }
                 },
                 .Err(err) => {
                     std.sys.Stdio.eprintln("{\"event\":\"dev.spawn_failed\",\"error\":${std.json.encode(std.text.show(err))},\"status\":\"waiting_for_changes\"}")
@@ -191,7 +284,7 @@ priv fn run_dev_watch() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process
         .BuildFailed(code) => {
             std.sys.Stdio.eprintln("{\"event\":\"dev.rebuild_failed\",\"stage\":\"build\",\"code\":$code,\"status\":\"waiting_for_changes\"}")
         },
-        .Unavailable => return run_dev_app(["dev"])?,
+        .Unavailable => return run_dev_no_watch(with_workers)?,
     }
     let events: Vec<watch.Event> = []
     let overflows: Vec<watch.Overflow> = []
@@ -264,6 +357,7 @@ priv fn run_dev_watch() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process
         }
         match built {
             .Ready(path) => {
+                stop_dev_workers(mut workers)
                 let prev = std.mem.replace<Option<std.sys.IoChild>>(mut child, .None)
                 stop_dev_child(move prev)
                 match try spawn_dev_child(path) {
@@ -271,6 +365,7 @@ priv fn run_dev_watch() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process
                         let pid = c.pid()
                         stop_dev_child(std.mem.replace<Option<std.sys.IoChild>>(mut child, .Some(move c)))
                         std.sys.Stdio.eprintln("{\"event\":\"dev.restarted\",\"pid\":$pid}")
+                        if with_workers { start_dev_workers(path, mut workers)? }
                     },
                     .Err(err) => {
                         std.sys.Stdio.eprintln("{\"event\":\"dev.spawn_failed\",\"error\":${std.json.encode(std.text.show(err))},\"status\":\"waiting_for_changes\"}")

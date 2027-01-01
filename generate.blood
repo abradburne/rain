@@ -5,6 +5,7 @@ priv struct Model {
     op: str = "create",
     name: str,
     fields: Vec<str>,
+    table: str = "",
 }
 
 priv fn valid_name(s: str) -> bool {
@@ -16,20 +17,18 @@ priv fn valid_name(s: str) -> bool {
 }
 
 priv fn is_reserved_model_name(name: str) -> bool {
-    if name.ends_with("Page") || name.ends_with("Query") || name.starts_with("Draft") { return true }
-    let reserved: Vec<str> = ["Access", "AccessCounts", "AccessStatus", "ActiveSession", "Activity", "Audience", "Authorized", "Change", "Changes", "Checkpoint", "Claims", "CleanupDue", "Collection", "CollectionInput", "CookiePolicy", "Cookies", "CookieSessions", "Coverage", "CredentialRow", "Credentials", "CsrfToken", "DatabaseSessions", "DatabaseStorage", "Draft", "Event", "EventMarker", "ExternalObject", "FieldError", "FileMeta", "FileReport", "FixtureStorage", "FlashRow", "Granted", "HubState", "ImageWork", "InvalidFields", "Job", "JobInfo", "JobSpec", "LinkedJob", "Live", "LiveHub", "LiveRateLimit", "LiveRow", "LiveTopic", "LocalCookies", "Manifest", "Markup", "MultipartRequest", "None", "NoRateLimit", "NoTrace", "Option", "Original", "PageInfo", "PageWindow", "Peer", "PendingFile", "PendingSocket", "PolicyTest", "Principal", "QueueCount", "QueueMetric", "RainApp", "RainStream", "RainVersion", "RateLimit", "RecentSearch", "Recorder", "RecoveryInput", "ReplayCase", "ReplayResult", "Result", "RunReport", "S3Config", "S3Storage", "Schedule", "ScheduleInfo", "Self", "SessionConfigError", "Sessions", "Set", "Some", "Step", "Storage", "StorageReport", "StorageSource", "StoredFile", "StoredPart", "StreamProgress", "StreamTicket", "Ticket", "TopicCounts", "TopicPreference", "Trace", "Trail", "UploadCursor", "UploadGrant", "UploadRequest", "Validation", "Variant", "VariantJob", "Vec", "Verification", "Watch", "WebRoute", "WebTests", "Window", "WriteKey", "WriteOutcome", "WriteReceipt", "WriteResult", "Map"]
+    let reserved: Vec<str> = ["Access", "AccessCounts", "AccessStatus", "ActiveSession", "Activity", "Audience", "Authorized", "Change", "Changes", "Checkpoint", "Claims", "CleanupDue", "Collection", "CollectionInput", "CookiePolicy", "Cookies", "CookieSessions", "Coverage", "CredentialRow", "Credentials", "CsrfToken", "DatabaseSessions", "DatabaseStorage", "Draft", "Event", "EventMarker", "ExternalObject", "FieldError", "FileMeta", "FileReport", "FixtureStorage", "FlashRow", "Granted", "HubState", "ImageWork", "InvalidFields", "Job", "JobInfo", "JobSpec", "LinkedJob", "Live", "LiveHub", "LiveRateLimit", "LiveRow", "LiveTopic", "LocalCookies", "Manifest", "Markup", "MultipartRequest", "None", "NoRateLimit", "NoTrace", "Option", "Original", "Page", "PageInfo", "PageWindow", "Peer", "PendingFile", "PendingSocket", "PolicyTest", "Principal", "Query", "QueueCount", "QueueMetric", "RainApp", "RainStream", "RainVersion", "RateLimit", "RecentSearch", "Recorder", "RecoveryInput", "ReplayCase", "ReplayResult", "Result", "RunReport", "S3Config", "S3Storage", "Schedule", "ScheduleInfo", "Self", "SessionConfigError", "Sessions", "Set", "Some", "Step", "Storage", "StorageReport", "StorageSource", "StoredFile", "StoredPart", "StreamProgress", "StreamTicket", "Ticket", "TopicCounts", "TopicPreference", "Trace", "Trail", "UploadCursor", "UploadGrant", "UploadRequest", "Validation", "Variant", "VariantJob", "Vec", "Verification", "Watch", "WebRoute", "WebTests", "Window", "WriteKey", "WriteOutcome", "WriteReceipt", "WriteResult", "Map"]
     reserved.contains(name)
 }
 
 priv fn valid(m: Model) -> bool {
     if is_reserved_model_name(m.name) || !valid_name(m.name) || !std.text.is_ascii_upper(m.name.byte(0)) || m.name.contains("_") || m.fields.is_empty() || m.fields.len() > 32 { return false }
+    if !m.table.is_empty() && (!valid_name(m.table) || std.text.lower(m.table) != m.table) { return false }
     let seen: Vec<str> = ["id"]
-    let types: Vec<str> = ["integer", "string", "boolean", "float"]
     for f in m.fields {
-        let pair = f.split(":")
-        if pair.len() != 2 || !valid_name(pair[0]) || std.text.lower(pair[0]) != pair[0] || seen.contains(pair[0]) { return false }
-        if !types.contains(pair[1]) && !reference(pair[1]) { return false }
-        seen.push(pair[0].clone())
+        let .Some(fs) = parse_field(f) else { return false }
+        if seen.contains(fs.name) { return false }
+        seen.push(fs.name)
     }
     true
 }
@@ -45,8 +44,9 @@ priv struct Output {
 }
 
 priv fn render_model(mut out: Output, m: Model, start: u64) {
-    let table = table_for(m.name)
+    let table = model_table(m)
     let fields = ""
+    let draft_fields = ""
     let binds = ""
     let copyable = m.fields.len() < 8
     let cols: Vec<str> = []
@@ -56,31 +56,38 @@ priv fn render_model(mut out: Output, m: Model, start: u64) {
     let examples: Vec<str> = []
     let required: Vec<str> = []
     for f in m.fields {
-        let pair = f.split(":")
-        let n = pair[0].clone()
-        let ref = reference(pair[1])
-        let kind = if ref { "integer" } else { pair[1].clone() }
-        let ty = match kind { "integer" => "i64", "boolean" => "bool", "float" => "f64", _ => "str" }
+        let .Some(fs) = parse_field(f) else { continue }
+        let n = fs.name
+        let ref = reference(fs.base)
+        let kind = if ref { "integer" } else { fs.base.clone() }
+        let base_ty = match kind { "integer" => "i64", "boolean" => "bool", "float" => "f64", _ => "str" }
+        let ty = if fs.nullable { "Option<$base_ty>" } else { base_ty.clone() }
 
         let json = if kind == "float" { "number" } else { kind.clone() }
-        let sample = if ref { "1" } else { match kind { "string" => "\"Rain\"", "boolean" => "true", "float" => "1.5", _ => "42" } }
+        let sample = if fs.nullable { "null" } else if ref { "1" } else { match kind { "string" => "\"Rain\"", "boolean" => "true", "float" => "1.5", _ => "42" } }
         fields.push("    pub r#$n: $ty,\n")
+        if fs.nullable {
+            draft_fields.push("    pub r#$n: $ty = .None,\n")
+        } else {
+            draft_fields.push("    pub r#$n: $ty,\n")
+        }
         if kind == "string" { copyable = false }
         let copy = if kind == "string" { ".clone()" } else { "" }
         binds.push("    let v_$n = input.r#$n$copy\n")
         cols.push("\\\"$n\\\"")
         vals.push("${r"$"}v_$n")
         updates.push("\\\"$n\\\" = ${r"$"}v_$n")
-        required.push("\"$n\"")
-        let extra = if ref { ",\"minimum\":1,\"x-rain-belongs-to\":\"${pair[1]}\"" } else { "" }
-        props.push("\"$n\":{\"type\":\"$json\"$extra}")
+        if !fs.nullable { required.push("\"$n\"") }
+        let extra = if ref { ",\"minimum\":1,\"x-rain-belongs-to\":\"${fs.base}\"" } else { "" }
+        let schema_type = if fs.nullable { "[\"$json\",\"null\"]" } else { "\"$json\"" }
+        props.push("\"$n\":{\"type\":$schema_type$extra}")
         examples.push("\"$n\":$sample")
     }
     let format = std.text.join(m.fields, ", ")
     let example = "{${std.text.join(examples, ",")}}"
     let source = MODEL_TEXT.replace("%MODEL%", m.name).replace("%TABLE%", table)
     if copyable { source = source.replace("@derive(std.Json", "@derive(Copy, std.Json") }
-    source = source.replace("%FIELDS%", fields).replace("%BIND%", binds).replace("%FORMAT%", format)
+    source = source.replace("pub struct Draft${m.name} {\n%FIELDS%}", "pub struct Draft${m.name} {\n$draft_fields}").replace("%FIELDS%", fields).replace("%BIND%", binds).replace("%FORMAT%", format)
     source = source.replace("%COLS%", std.text.join(cols, ", ")).replace("%VALUES%", std.text.join(vals, ", "))
     source = source.replace("%SEED%", out.fixtures)
     out.fixtures.push("            let seeded_$table = request(router, \"POST\", \"/$table\", r#\"$example\"#)\n            if seeded_$table.contains(\" 422 \") { return }\n            assert seeded_$table.contains(\" 201 \")\n")
@@ -89,7 +96,8 @@ priv fn render_model(mut out: Output, m: Model, start: u64) {
     let names = std.text.join(required, ",")
     let properties = std.text.join(props, ",")
     let draft = "{\"type\":\"object\",\"required\":[$names],\"properties\":{$properties}}"
-    let row = "{\"type\":\"object\",\"required\":[\"id\",$names],\"properties\":{\"id\":{\"type\":\"integer\"},$properties}}"
+    let row_req = if names.is_empty() { "\"id\"" } else { "\"id\",$names" }
+    let row = "{\"type\":\"object\",\"required\":[$row_req],\"properties\":{\"id\":{\"type\":\"integer\"},$properties}}"
     let body = "{\"required\":true,\"content\":{\"application/json\":{\"schema\":$draft,\"example\":$example}}}"
     let ok = "{\"description\":\"Record\",\"content\":{\"application/json\":{\"schema\":$row}}}"
     let spec = SPEC_TEXT.replace("%PARAMS%",collection_code(m).params).replace("%PAGE%",PAGE_SCHEMA).replace("%MODEL%", m.name).replace("%TABLE%", table)
@@ -103,16 +111,18 @@ priv fn render_model(mut out: Output, m: Model, start: u64) {
 priv fn render(models: Vec<Model>) -> Output {
     let out = Output {}
     for i in 0..models.len() { render_model(mut out, models[i], 2 + 5 * i) }
-    for m in models { relate(mut out, m, 2 + 5 * models.len()) }
+    for m in models { relate(mut out, m, 2 + 5 * models.len(), models) }
     out
 }
 
-priv const RAIN_VERSION: str = "0.0.8"
+priv const RAIN_VERSION: str = "0.0.9"
 
 priv fn parse_generated_history(src: str) -> Option<Vec<Model>> {
     let header = std.text.split_once(src, "\n") ?? return .None
     let line = header.before.clone()
-    let payload = if line.starts_with("// rain 0.0.8 ") {
+    let payload = if line.starts_with("// rain 0.0.9 ") {
+        line[14..].clone()
+    } else if line.starts_with("// rain 0.0.8 ") {
         line[14..].clone()
     } else if line.starts_with("// rain 0.0.7 ") {
         line[14..].clone()
@@ -161,14 +171,14 @@ priv fn generate(history: Vec<Model>) -> str {
 }
 
 
-priv fn relate(mut out: Output, m: Model, base: u64) {
-    let table = table_for(m.name)
+priv fn relate(mut out: Output, m: Model, base: u64, models: Vec<Model>) {
+    let table = model_table(m)
     let seen: Vec<str> = []
     for f in m.fields {
-        let pair = f.split(":")
-        if !reference(pair[1]) { continue }
-        let key = pair[0].clone()
-        let parent = table_for(pair[1])
+        let .Some(fs) = parse_field(f) else { continue }
+        if !reference(fs.base) { continue }
+        let key = fs.name
+        let parent = table_of_model(models, fs.base)
         let path = "/$parent/{id}/$table"
         if seen.contains(parent) { path.push("/by_$key") }
         seen.push(parent.clone())
@@ -176,9 +186,12 @@ priv fn relate(mut out: Output, m: Model, base: u64) {
         let parent_path = "/$table/{id}/relationships/$key"
         let lookup = "parent_${table}_$key"
         let fun = "${table}_by_$key"
-        out.relations.push("{\"from\":\"${m.name}\",\"field\":\"$key\",\"to\":\"${pair[1]}\",\"has_many\":\"$path\",\"query\":\"$fun\",\"lookup\":\"$lookup\",\"preload_parent\":\"preload_${table}_$key\",\"preload_children\":\"preload_${table}_by_$key\",\"belongs_to\":\"$parent_path\"}")
+        out.relations.push("{\"from\":\"${m.name}\",\"field\":\"$key\",\"to\":\"${fs.base}\",\"has_many\":\"$path\",\"query\":\"$fun\",\"lookup\":\"$lookup\",\"preload_parent\":\"preload_${table}_$key\",\"preload_children\":\"preload_${table}_by_$key\",\"belongs_to\":\"$parent_path\"}")
         out.routes.push("        http.get_route(\"$path\"), http.get_route(\"$parent_path\"),\n")
-        out.code.push(RELATION_TEXT.replace("%FUN%", fun).replace("%MODEL%", m.name).replace("%TABLE%", table).replace("%KEY%", key).replace("%PARENT%", parent).replace("%TYPE%", pair[1]).replace("%LOOKUP%", lookup))
+        let rel_body = if fs.nullable {
+            RELATION_TEXT.replace("find_%PARENT%(row.r#%KEY%)?", "let .Some(pid) = row.r#%KEY% else { return .None }\n    find_%PARENT%(pid)?")
+        } else { RELATION_TEXT.clone() }
+        out.code.push(rel_body.replace("%FUN%", fun).replace("%MODEL%", m.name).replace("%TABLE%", table).replace("%KEY%", key).replace("%PARENT%", parent).replace("%TYPE%", fs.base).replace("%LOOKUP%", lookup))
         out.handlers.push("    if route == $route { return crud_handle_$fun(req)? }\n")
         out.handlers.push("    if route == ${route + 1} { return crud_handle_$lookup(req)? }\n")
         out.paths.push(PARENT_SPEC.replace("%PATH%", parent_path).replace("%LOOKUP%", lookup).replace("%PARENT%", parent))

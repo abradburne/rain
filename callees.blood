@@ -226,7 +226,7 @@ priv fn model_from_call(call: CalleeSite, models: Vec<Model>) -> str {
     }
     if call.kind != "direct" { return "" }
     for m in models {
-        let tbl = table_for(m.name)
+        let tbl = model_table(m)
         if fname == "list_$tbl" || fname == "find_$tbl" || fname == "save_$tbl" || fname == "delete_$tbl" ||
             fname == "insert_all_$tbl" || fname == "collection_$tbl" || fname.starts_with("preload_${tbl}_") ||
             fname.starts_with("${tbl}_by_") || fname.starts_with("parent_${tbl}_") {

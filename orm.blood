@@ -151,7 +151,9 @@ pub fn preload_%T%_by_%K%(parents: Vec<%P%>) -> Map<i64,Vec<%M%>> needs { sql.Db
 
 priv fn model_copies(m: Model) -> bool {
     if m.fields.len() >= 8 { return false }
-    for field in m.fields { if field.ends_with(":string") { return false } }
+    for field in m.fields {
+        if parse_field(field) is .Some(fs) && fs.base == "string" { return false }
+    }
     true
 }
 
@@ -162,26 +164,44 @@ priv fn orm_source(models: Vec<Model>) -> str {
     for m in models { code.push("    For${m.name}(Draft${m.name}),\n") }
     code.push("}\n")
     for m in models {
-        let table = table_for(m.name)
+        let table = model_table(m)
         let checks = ""
         let copy = if model_copies(m) { "" } else { ".clone()" }
         let fields = m.fields.clone()
         fields.push("id:integer")
         for f in fields {
-            let pair = f.split(":")
-            let name = pair[0].clone()
-            let ty = match pair[1] { "string" => "str", "boolean" => "bool", "float" => "f64", _ => "i64" }
+            let .Some(fs) = parse_field(f) else { continue }
+            let name = fs.name
+            let ty = match fs.base { "string" => "str", "boolean" => "bool", "float" => "f64", _ => "i64" }
             if ty == "f64" {
-                checks.push("    errors.require(\"$name\",input.r#$name - input.r#$name == 0.0,\"finite\")\n")
+                if fs.nullable {
+                    checks.push("    if input.r#$name is .Some(v) { errors.require(\"$name\",v - v == 0.0,\"finite\") }\n")
+                } else {
+                    checks.push("    errors.require(\"$name\",input.r#$name - input.r#$name == 0.0,\"finite\")\n")
+                }
             }
-            if reference(pair[1]) {
-                checks.push("    errors.require(\"$name\",input.r#$name > 0,\"positive\")\n")
+            if reference(fs.base) {
+                if fs.nullable {
+                    checks.push("    if input.r#$name is .Some(v) { errors.require(\"$name\",v > 0,\"positive\") }\n")
+                } else {
+                    checks.push("    errors.require(\"$name\",input.r#$name > 0,\"positive\")\n")
+                }
                 let parent_copy = ".clone()"
-                for p in models { if p.name == pair[1] && model_copies(p) { parent_copy = "" } }
-                code.push(PRELOAD_TEXT.replace("row.id,row.clone()", "row.id,row$parent_copy").replace("bucket.push(row.clone())","bucket.push(row$copy)").replace("%M%",m.name).replace("%K%",name).replace("%T%",table).replace("%P%",pair[1]).replace("%PT%",table_for(pair[1])))
+                for p in models { if p.name == fs.base && model_copies(p) { parent_copy = "" } }
+                let preload = PRELOAD_TEXT
+                if fs.nullable {
+                    preload = preload
+                        .replace("let id = rows[i].r#%K%", "let .Some(id) = rows[i].r#%K% else { continue }")
+                        .replace("let key = row.r#%K%", "let .Some(key) = row.r#%K% else { continue }")
+                }
+                code.push(preload.replace("row.id,row.clone()", "row.id,row$parent_copy").replace("bucket.push(row.clone())","bucket.push(row$copy)").replace("%M%",m.name).replace("%K%",name).replace("%T%",table).replace("%P%",fs.base).replace("%PT%",table_of_model(models, fs.base)))
             }
             let q = "${m.name}Query"
             code.push("pub fn $q.order_$name(mut q: $q, descending: bool = false) { q.order = \"$name\"; q.descending = descending }\n")
+            if fs.nullable {
+                code.push("pub fn $q.is_null_$name(mut q: $q) { q.terms.push(sql\"\\\"$name\\\" IS NULL\") }\n")
+                code.push("pub fn $q.is_not_null_$name(mut q: $q) { q.terms.push(sql\"\\\"$name\\\" IS NOT NULL\") }\n")
+            }
             for op in ["eq","gt","lt"] {
                 if op != "eq" && ty != "i64" && ty != "f64" { continue }
                 let sign = match op { "eq" => "=", "gt" => ">", _ => "<" }

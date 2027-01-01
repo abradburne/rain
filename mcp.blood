@@ -203,7 +203,8 @@ priv fn try_intent_report(ops_json: str, run_test: bool, models: Vec<Model>, his
             if item.op == "add_model" && is_reserved_model_name(target) {
                 return agent_error("reserved_model_name","Model name '$target' is reserved by Rain's runtime. Choose a different model name (you can still use any public route path in web.json).","rain context models")
             }
-            let m = Model { op:gen_op, name:target.clone(), fields:item.fields.clone() }
+            let tbl = if gen_op == "create" { new_model_table(target) } else { "" }
+            let m = Model { op:gen_op, name:target.clone(), fields:item.fields.clone(), table:tbl }
             let encoded = std.json.encode(m)
             let dup = for existing in next_history { if std.json.encode(existing) == encoded { break true } } else { false }
             if dup { continue }

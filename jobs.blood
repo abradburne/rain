@@ -119,17 +119,24 @@ priv fn exclude_queues(queues: Vec<str>) -> sql.Query {
     out
 }
 
-priv fn claim_job_with_mode(queue: str, now: i64, allow_external: bool) -> Option<Job> needs { sql.Db } fails { sql.Error } {
-    if queue.is_empty() && allow_external { return .None }
+priv fn claim_jobs_with_mode(queue: str, now: i64, allow_external: bool, limit: i64) -> Vec<Job> needs { sql.Db } fails { sql.Error } {
+    if limit < 1 { return [] }
+    let cap = if limit > 64 { 64i64 } else { limit }
+    if queue.is_empty() && allow_external { return [] }
     if !queue.is_empty() {
         let external = is_external_queue(queue)
-        if allow_external != external { return .None }
+        if allow_external != external { return [] }
     }
     let skip = if queue.is_empty() { exclude_queues(external_queues()) } else { sql"" }
     let lease = now + 60
     let _ = sql"UPDATE rain_jobs SET state='discarded',error='lease_expired',updated_at=$now,lease_until=0 WHERE state='executing' AND lease_until<=$now AND attempt>=max_attempts AND ($queue='' OR queue=$queue) $skip".exec()?
     let lock = if sql.Db.dialect() is .Postgres { sql.frag("FOR UPDATE SKIP LOCKED") } else { sql.frag("") }
-    sql"UPDATE rain_jobs SET state='executing',attempt=attempt+1,lease_until=$lease,updated_at=$now WHERE id=(SELECT id FROM rain_jobs WHERE ($queue='' OR queue=$queue) $skip AND attempt<max_attempts AND ((state IN ('available','retryable','scheduled') AND run_at<=$now) OR (state='executing' AND lease_until<=$now)) ORDER BY priority,run_at,id LIMIT 1 $lock) RETURNING *".returning_opt<Job>()?
+    sql"UPDATE rain_jobs SET state='executing',attempt=attempt+1,lease_until=$lease,updated_at=$now WHERE id IN (SELECT id FROM rain_jobs WHERE ($queue='' OR queue=$queue) $skip AND attempt<max_attempts AND ((state IN ('available','retryable','scheduled') AND run_at<=$now) OR (state='executing' AND lease_until<=$now)) ORDER BY priority,run_at,id LIMIT $cap $lock) RETURNING *".query_as<Job>()?
+}
+
+priv fn claim_job_with_mode(queue: str, now: i64, allow_external: bool) -> Option<Job> needs { sql.Db } fails { sql.Error } {
+    let rows = claim_jobs_with_mode(queue, now, allow_external, 1)?
+    rows.get_cloned(0)
 }
 
 priv fn claim_job(queue: str, now: i64) -> Option<Job> needs { sql.Db } fails { sql.Error } {
@@ -140,6 +147,12 @@ priv fn claim_job(queue: str, now: i64) -> Option<Job> needs { sql.Db } fails { 
 // Call `renew_job` for long-running work, then finish with `complete_job(job, now, error)`.
 pub fn claim_next_job(queue: str, now: i64) -> Option<Job> needs { sql.Db } fails { sql.Error } {
     claim_job_with_mode(queue, now, is_external_queue(queue))?
+}
+
+// Atomically claim up to `limit` (1..=64) due jobs for concurrent/batch IO work
+// (e.g. `http.Client.execute_all`). Settle each with `complete_job(job, now, problem)`.
+pub fn claim_next_jobs(queue: str, now: i64, limit: i64 = 16) -> Vec<Job> needs { sql.Db } fails { sql.Error } {
+    claim_jobs_with_mode(queue, now, is_external_queue(queue), limit)?
 }
 
 // Cooperative stop signal for long-running external handlers.
@@ -218,25 +231,135 @@ priv fn execute_transaction(job: Job, now: i64, start: u64) -> bool needs { sql.
 @derive(std.Json)
 priv struct RunReport { id: i64, attempt: i64, completed: bool, at: i64, duration_us: u64, claim_delay_s: i64 = 0, queue: str = "", worker: str = "", mode: str = "transactional", outcome: str = "", error: str = "", event: str = "job.run" }
 
-priv fn run_external_one(queue: str, now: i64) -> RunReport
-    needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Env } fails { sql.Error }
+priv fn finish_job_retry(job: Job, now: i64, problem: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let attempt = 0i64
+    while attempt < 5i64 {
+        let done = try finish_job(job, now, problem)
+        match done {
+            .Ok(ok) => return ok,
+            .Err(sql.Error.Busy) => {
+                attempt += 1
+                std.sys.Clock.sleep(std.time.millis(10))
+            },
+            .Err(err) => fail err,
+        }
+    }
+    finish_job(job, now, problem)?
+}
+
+priv fn run_external_job_claimed(job: Job, now: i64) -> RunReport
+    needs { sql.Db, http.Client, tls.Tls, crypto.Crypto, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Random, std.sys.Process, std.sys.Env } fails { sql.Error }
 {
     let start = std.sys.Clock.now()
-    let .Some(job) = claim_job_with_mode(queue,now,true)? else {
-        return RunReport { id:0,attempt:0,completed:false,at:now,duration_us:0,queue:queue.clone(),mode:"external",outcome:"idle" }
-    }
     let problem = perform_external_job(job,now) catch {
         err => std.text.show(err),
     }
     let end = job_clock()
     let finish_at = if end > now { end } else { now }
-    let settled = finish_job(job,finish_at,problem)?
+    let settled = finish_job_retry(job,finish_at,problem)?
     let completed = settled && problem.is_empty()
     let outcome = if !settled { "lease_lost" } else if problem.is_empty() { "completed" } else if job.attempt >= job.max_attempts { "discarded" } else { "retried" }
     RunReport {
         id:job.id,attempt:job.attempt,completed,at:now,queue:job.queue.clone(),worker:job.worker.clone(),
         claim_delay_s:now-job.run_at,duration_us:(std.sys.Clock.now()-start)/1000,
         mode:"external",outcome,error:if settled { problem } else { "lease_lost" },
+    }
+}
+
+priv fn run_external_one(queue: str, now: i64) -> RunReport
+    needs { sql.Db, http.Client, tls.Tls, crypto.Crypto, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Random, std.sys.Process, std.sys.Env } fails { sql.Error }
+{
+    let .Some(job) = claim_job_with_mode(queue,now,true)? else {
+        return RunReport { id:0,attempt:0,completed:false,at:now,duration_us:0,queue:queue.clone(),mode:"external",outcome:"idle" }
+    }
+    run_external_job_claimed(job, now)?
+}
+
+priv fn spawn_pool_worker(exe: str, queue: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(exe)
+    std.sys.arg(mut cmd, "jobs")
+    std.sys.arg(mut cmd, "worker")
+    if !queue.is_empty() { std.sys.arg(mut cmd, queue) }
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: true,
+        reset_sigpipe: false,
+    })?
+}
+
+priv fn drop_worker_slot(move slot: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match move slot {
+        .Some(c) => std.sys.IoChild.abort(move c),
+        .None => {},
+    }
+}
+
+priv fn consume_pool_workers(move children: Vec<Option<std.sys.IoChild>>) needs { std.sys.Process } {
+    for slot in move children {
+        drop_worker_slot(move slot)
+    }
+}
+
+priv fn run_worker_pool(queue: str, mode: str, concurrency: u64, now: i64) -> u8
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc }
+{
+    let exe = std.os.self_path() catch {
+        _ => {
+            std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":false,\"code\":\"worker_pool_failed\",\"error\":\"Could not resolve executable path for --concurrency\"}\n") ?? return 1u8
+            return 1u8
+        },
+    }
+    let limit = worker_max_jobs()
+    let children: Vec<Option<std.sys.IoChild>> = []
+    defer consume_pool_workers(move children)
+    for _ in 0..concurrency {
+        let child = spawn_pool_worker(exe, queue) catch {
+            _ => {
+                std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":false,\"code\":\"worker_pool_failed\",\"error\":\"Failed to spawn worker child process\"}\n") ?? return 1u8
+                return 1u8
+            },
+        }
+        children.push(.Some(move child))
+    }
+    std.sys.Stdio.write_out("{\"event\":\"worker.pool_start\",\"queue\":${std.json.encode(queue)},\"mode\":\"$mode\",\"concurrency\":$concurrency,\"at\":$now}\n") ?? return 1u8
+    loop {
+        let alive = 0u64
+        let stopping = worker_stopping()
+        for i in 0..children.len() {
+            let slot = std.mem.replace<Option<std.sys.IoChild>>(mut children[i], .None)
+            match move slot {
+                .Some(c) => {
+                    match try c.try_wait() {
+                        .Ok(.Some(_status)) => {
+                            std.sys.IoChild.abort(move c)
+                            if !stopping && limit == 0 {
+                                if (try spawn_pool_worker(exe, queue)) is .Ok(restarted) {
+                                    drop_worker_slot(std.mem.replace<Option<std.sys.IoChild>>(mut children[i], .Some(move restarted)))
+                                    alive += 1
+                                }
+                            }
+                        },
+                        .Ok(.None) => {
+                            drop_worker_slot(std.mem.replace<Option<std.sys.IoChild>>(mut children[i], .Some(move c)))
+                            alive += 1
+                        },
+                        .Err(_) => {
+                            std.sys.IoChild.abort(move c)
+                        },
+                    }
+                },
+                .None => {},
+            }
+        }
+        if alive == 0 {
+            let at = job_clock()
+            let reason = if stopping { "stop_file" } else { "children_exited" }
+            std.sys.Stdio.write_out("{\"event\":\"worker.pool_shutdown\",\"queue\":${std.json.encode(queue)},\"mode\":\"$mode\",\"concurrency\":$concurrency,\"reason\":\"$reason\",\"at\":$at}\n") ?? return 1u8
+            return 0u8
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
     }
 }
 
@@ -300,14 +423,45 @@ priv fn modify_job(id: i64, action: str, now: i64) -> bool needs { sql.Db } fail
 
 priv fn job_clock() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000000 }
 
-priv fn jobs_command(args: Vec<str>) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } fails { sql.Error } {
+priv fn jobs_command(args: Vec<str>) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Process, std.os.Libc, tls.Tls, crypto.Crypto } fails { sql.Error } {
     let action = if args.len() >= 2 { args[1].clone() } else { "status" }
-    let value = if args.len() == 3 { args[2].clone() } else { "" }
+    let value = ""
+    let concurrency = 1u64
     let now = job_clock()
-    if action != "enqueue" && args.len() > 3 {
-        std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":false,\"code\":\"jobs_usage\",\"error\":\"Expected jobs status|health|schedules|list|run|tick|worker [queue], enqueue QUEUE WORKER [JSON], or retry|cancel ID\",\"next\":\"rain help jobs\"}\n") ?? return 1u8
-        return 1u8
+    if action == "worker" {
+        let i = 2u64
+        while i < args.len() {
+            if args[i] == "--concurrency" {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":false,\"code\":\"jobs_usage\",\"error\":\"Expected --concurrency N (1..64)\",\"next\":\"rain help jobs\"}\n") ?? return 1u8
+                    return 1u8
+                }
+                let parsed = std.num.parse_u64(args[i + 1]) ?? 0u64
+                if parsed < 1 || parsed > 64 {
+                    std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":false,\"code\":\"jobs_usage\",\"error\":\"Expected --concurrency N between 1 and 64\",\"next\":\"rain help jobs\"}\n") ?? return 1u8
+                    return 1u8
+                }
+                concurrency = parsed
+                i += 2
+            } else if value.is_empty() && !args[i].starts_with("-") {
+                value = args[i].clone()
+                i += 1
+            } else {
+                std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":false,\"code\":\"jobs_usage\",\"error\":\"Expected jobs worker [QUEUE] [--concurrency N]\",\"next\":\"rain help jobs\"}\n") ?? return 1u8
+                return 1u8
+            }
+        }
+    } else {
+        if action != "enqueue" && args.len() > 3 {
+            std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":false,\"code\":\"jobs_usage\",\"error\":\"Expected jobs status|health|schedules|list|run|tick|worker [queue] [--concurrency N], enqueue QUEUE WORKER [JSON], or retry|cancel ID\",\"next\":\"rain help jobs\"}\n") ?? return 1u8
+            return 1u8
+        }
+        value = if args.len() == 3 { args[2].clone() } else { "" }
     }
+    let allow_local = (std.sys.Env.var("RAIN_WORKER_ALLOW_LOCAL") ?? "") == "1"
+    let allow_http = allow_local || (std.sys.Env.var("RAIN_WORKER_ALLOW_HTTP") ?? "") == "1"
+    let allow_private = allow_local || (std.sys.Env.var("RAIN_WORKER_ALLOW_PRIVATE_IPS") ?? "") == "1"
+    let http_policy = http.ClientFetchConfig { allow_http, allow_private_ips: allow_private }
     let result = ""
     if action == "status" || action == "health" {
         let seen = sql"SELECT coalesce(max(seen_at),0) FROM rain_workers WHERE $value='' OR queue='' OR queue=$value".scalar<i64>()?
@@ -354,7 +508,9 @@ priv fn jobs_command(args: Vec<str>) -> u8 needs { sql.Db, std.sys.Clock, std.sy
         }
         result = "{\"schema_version\":1,\"ok\":true,\"id\":$id,\"queue\":${std.json.encode(q)},\"worker\":${std.json.encode(w)}}"
     } else if action == "run" {
-        let report = if is_external_queue(value) { run_external_one(value,now)? } else { run_one(value,now)? }
+        let report = if is_external_queue(value) {
+            provide { http.DnsLookup, http.ClientFetch(http_policy) } { run_external_one(value,now)? }
+        } else { run_one(value,now)? }
         result = std.json.encode(report)
     } else if action == "tick" {
         let queued = 0i64
@@ -365,38 +521,43 @@ priv fn jobs_command(args: Vec<str>) -> u8 needs { sql.Db, std.sys.Clock, std.sy
     } else if action == "worker" {
         let external = is_external_queue(value)
         let mode = if external { "external" } else { "transactional" }
+        if concurrency > 1 {
+            return run_worker_pool(value, mode, concurrency, now)
+        }
         let limit = worker_max_jobs()
         let processed = 0u64
-        std.sys.Stdio.write_out("{\"event\":\"worker.start\",\"queue\":${std.json.encode(value)},\"mode\":\"$mode\",\"at\":$now}\n") ?? return 1u8
+        std.sys.Stdio.write_out("{\"event\":\"worker.start\",\"queue\":${std.json.encode(value)},\"mode\":\"$mode\",\"concurrency\":$concurrency,\"at\":$now}\n") ?? return 1u8
         let last_mono = 0u64
-        loop {
-            let at = job_clock()
-            if worker_stopping() {
-                std.sys.Stdio.write_out("{\"event\":\"worker.shutdown\",\"queue\":${std.json.encode(value)},\"mode\":\"$mode\",\"reason\":\"stop_file\",\"processed\":$processed,\"at\":$at}\n") ?? return 1u8
-                return 0u8
-            }
-            if limit > 0 && processed >= limit {
-                std.sys.Stdio.write_out("{\"event\":\"worker.shutdown\",\"queue\":${std.json.encode(value)},\"mode\":\"$mode\",\"reason\":\"max_jobs\",\"processed\":$processed,\"at\":$at}\n") ?? return 1u8
-                return 0u8
-            }
-            let mono = std.sys.Clock.now()
-            if last_mono == 0 || mono - last_mono >= 5000000000 {
-                heartbeat(value,at) catch {
+        provide { http.DnsLookup, http.ClientFetch(http_policy) } {
+            loop {
+                let at = job_clock()
+                if worker_stopping() {
+                    std.sys.Stdio.write_out("{\"event\":\"worker.shutdown\",\"queue\":${std.json.encode(value)},\"mode\":\"$mode\",\"reason\":\"stop_file\",\"processed\":$processed,\"at\":$at}\n") ?? return 1u8
+                    return 0u8
+                }
+                if limit > 0 && processed >= limit {
+                    std.sys.Stdio.write_out("{\"event\":\"worker.shutdown\",\"queue\":${std.json.encode(value)},\"mode\":\"$mode\",\"reason\":\"max_jobs\",\"processed\":$processed,\"at\":$at}\n") ?? return 1u8
+                    return 0u8
+                }
+                let mono = std.sys.Clock.now()
+                if last_mono == 0 || mono - last_mono >= 5000000000 {
+                    heartbeat(value,at) catch {
+                        sql.Error.Busy => { std.sys.Clock.sleep(std.time.millis(50)); continue },
+                        err => fail err,
+                    }
+                    last_mono = mono
+                }
+                let report = try { if external { run_external_one(value,at)? } else { run_one(value,at)? } } catch {
                     sql.Error.Busy => { std.sys.Clock.sleep(std.time.millis(50)); continue },
                     err => fail err,
                 }
-                last_mono = mono
-            }
-            let report = try { if external { run_external_one(value,at)? } else { run_one(value,at)? } } catch {
-                sql.Error.Busy => { std.sys.Clock.sleep(std.time.millis(50)); continue },
-                err => fail err,
-            }
-            if report.id == 0 { std.sys.Clock.sleep(std.time.millis(500)) }
-            else {
-                processed += 1
-                std.sys.Stdio.write_out("${std.json.encode(report)}\n") ?? return 1u8
-                // Let other SQLite writers acquire the lock between consecutive jobs.
-                if !(sql.Db.dialect() is .Postgres) { std.sys.Clock.sleep(std.time.millis(1)) }
+                if report.id == 0 { std.sys.Clock.sleep(std.time.millis(500)) }
+                else {
+                    processed += 1
+                    std.sys.Stdio.write_out("${std.json.encode(report)}\n") ?? return 1u8
+                    // Let other SQLite writers acquire the lock between consecutive jobs.
+                    if !(sql.Db.dialect() is .Postgres) { std.sys.Clock.sleep(std.time.millis(1)) }
+                }
             }
         }
     } else {
@@ -417,7 +578,7 @@ priv fn rollback_job() needs { sql.Db } fails { sql.Error } {
 }
 
 test "enqueue rollback, active uniqueness, due times, priority and queue selection" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         job_schema()?
         assert (try rollback_job()).is_err()
         assert claim_job("",1)?.is_none()
@@ -438,7 +599,7 @@ test "enqueue rollback, active uniqueness, due times, priority and queue selecti
 }
 
 test "lease recovery fences stale attempts and failures back off then discard" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         job_schema()?
         let id = enqueue(JobSpec { worker:"sample",max_attempts:3 },10)?
         let .Some(a) = claim_job("",10)? else { fail sql.Error.Internal }
@@ -459,7 +620,7 @@ test "lease recovery fences stale attempts and failures back off then discard" {
 }
 
 test "retry respects a newer active job with the same deduplication key" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         job_schema()?
         let spec = JobSpec { worker:"delivery",queue:"outbox",key:"order" }
         let old = enqueue(spec,10)?
@@ -478,7 +639,7 @@ test "retry respects a newer active job with the same deduplication key" {
 }
 
 test "leases fence cancellation and expiration and retries share one external effect key" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         job_schema()?
         let _ = sql"CREATE TABLE receiver(effect TEXT PRIMARY KEY)".exec()?
         let id = enqueue(JobSpec { worker:"dispatch" },100)?
@@ -506,7 +667,7 @@ test "leases fence cancellation and expiration and retries share one external ef
 }
 
 test "recurring schedule coalesces gaps and stays unique across worker ticks" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         job_schema()?
         let s = Schedule { name:"hour",interval:3600,spec:JobSpec { worker:"sample" } }
         assert schedule_tick(s,3600)?
@@ -518,7 +679,7 @@ test "recurring schedule coalesces gaps and stays unique across worker ticks" {
 }
 
 test "external queue claiming enforces queue ownership" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         job_schema()?
         let id = enqueue(JobSpec { worker:"sample",queue:"default" },10)?
         assert claim_job_with_mode("",10,true)?.is_none()
@@ -554,7 +715,7 @@ priv fn perform_job(job: Job, now: i64) needs { sql.Db } fails { sql.Error } {
 // and tag outbound effects with `job_effect_key(job)`.
 // Return "" on success or a short non-empty error label to retry with backoff.
 priv fn perform_external_job(_job: Job, _now: i64) -> str
-    needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Env } fails { sql.Error }
+    needs { sql.Db, http.Client, tls.Tls, crypto.Crypto, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Random, std.sys.Process, std.sys.Env } fails { sql.Error }
 {
     "unknown_external_worker"
 }
@@ -568,8 +729,8 @@ priv fn validate_model(_change: Change, mut _errors: Validation) {}
 priv fn web_jobs() -> str {
     JOBS_TEXT.replace("fn run_one(queue: str, now: i64) -> RunReport needs { sql.Db","fn run_one(queue: str, now: i64) -> RunReport needs { Storage, sql.Db")
         .replace("fn jobs_command(args: Vec<str>) -> u8 needs { sql.Db","fn jobs_command(args: Vec<str>) -> u8 needs { Storage, sql.Db")
-        .replace("            if report.id == 0 { std.sys.Clock.sleep",r#"            if report.id > 0 && tracing((std.sys.Env.var("RAIN_ENV") ?? "") == "production") { record_attempt(report) catch { err => trace_write_failed(err) } }
-            if report.id == 0 { std.sys.Clock.sleep"#)
+        .replace("                if report.id == 0 { std.sys.Clock.sleep",r#"                if report.id > 0 && tracing((std.sys.Env.var("RAIN_ENV") ?? "") == "production") { record_attempt(report) catch { err => trace_write_failed(err) } }
+                if report.id == 0 { std.sys.Clock.sleep"#)
         .replace("        result = std.json.encode(report)",r#"        if report.id > 0 && tracing((std.sys.Env.var("RAIN_ENV") ?? "") == "production") { record_attempt(report) catch { err => trace_write_failed(err) } }
         result = std.json.encode(report)"#)
         .replace("let done = execute_job(job,now) catch",r#"let done = run_claimed(job,now) catch"#)

@@ -11,7 +11,7 @@ priv const STORAGE_REGISTRY: str = r######"namespace app
 
 // App-owned provider registry. Bind a custom Storage layer here before run_app.
 priv fn storage_app(args: Vec<str>, dev: bool, production: bool) -> u8
-    needs { sql.Db, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process } fails { sql.Error }
+    needs { sql.Db, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.os.Libc, tls.Tls, crypto.Crypto } fails { sql.Error }
 {
     let driver = std.sys.Env.var("RAIN_STORAGE") ?? "database"
     if driver == "database" {
@@ -86,7 +86,7 @@ priv fn s3_settings(production: bool) -> Option<S3Config> needs { std.sys.Env } 
 
 // SigV4 path-style requests. Keys are framework-generated ASCII paths.
 // Sign content-length on browser PUTs so an upload grant has a fixed size.
-priv fn signed_object(c: S3Config, method: str, key: str, size: i64, stamp: str) -> str fails { sql.Error } {
+priv fn signed_object(c: S3Config, method: str, key: str, size: i64, stamp: str) -> str needs { crypto.Crypto } fails { sql.Error } {
     for part in key.split("/") { if !safe_component(part) { fail sql.Error.Usage } }
     let date = stamp[0..8].clone()
     let zone = c.zone.clone()
@@ -101,11 +101,11 @@ priv fn signed_object(c: S3Config, method: str, key: str, size: i64, stamp: str)
     let canonical = "$method\n$path\n$query\n$headers\n$names\nUNSIGNED-PAYLOAD"
     let hash = std.enc.hex_32(std.crypto.sha256(canonical))
     let sign = "AWS4-HMAC-SHA256\n$stamp\n$scope\n$hash"
-    let day = std.crypto.hmac_sha256("AWS4${c.secret}",date)
-    let area = std.crypto.hmac_sha256(day,zone)
-    let service_key = std.crypto.hmac_sha256(area,"s3")
-    let signing_key = std.crypto.hmac_sha256(service_key,"aws4_request")
-    let signature = std.enc.hex_32(std.crypto.hmac_sha256(signing_key,sign))
+    let day = crypto.Crypto.hmac_sha256(std.bytes.of_str("AWS4${c.secret}").view_of(), std.bytes.of_str(date).view_of()) catch { _ => fail sql.Error.Internal }
+    let area = crypto.Crypto.hmac_sha256(day[0..32], std.bytes.of_str(zone).view_of()) catch { _ => fail sql.Error.Internal }
+    let service_key = crypto.Crypto.hmac_sha256(area[0..32], b"s3") catch { _ => fail sql.Error.Internal }
+    let signing_key = crypto.Crypto.hmac_sha256(service_key[0..32], b"aws4_request") catch { _ => fail sql.Error.Internal }
+    let signature = std.enc.hex_32(crypto.Crypto.hmac_sha256(signing_key[0..32], std.bytes.of_str(sign).view_of()) catch { _ => fail sql.Error.Internal })
     "${c.endpoint}$path?$query&X-Amz-Signature=$signature"
 }
 
@@ -119,7 +119,7 @@ priv fn object_request(move req: http.ClientRequest) -> http.ClientResponse need
     res
 }
 
-pub layer S3Storage(config: S3Config): Storage needs { std.sys.Clock, http.Client } {
+pub layer S3Storage(config: S3Config): Storage needs { std.sys.Clock, http.Client, crypto.Crypto } {
     fn driver() -> str { "s3" }
     fn upload_url(key: str, size: i64) -> str fails { sql.Error } {
         signed_object(config,"PUT",key,size,aws_stamp())?
@@ -504,11 +504,13 @@ test "image derivatives reject active markup and re-encode without upscaling" {
 }
 
 test "presigned PUT signs the exact path, content length, host and five minute lifetime" {
-    let config = S3Config { endpoint:"https://s3.example.org",host:"s3.example.org",zone:"us-east-1",bucket:"bucket",access:"sample",secret:"testing-only" }
-    let url = signed_object(config,"PUT","rain/incoming/test",125,"20260102T030405Z")?
-    assert url.ends_with("&X-Amz-Signature=4110c605fb5940d1bcb28fffddd4712221395dd2f911cd531e059e08255e29da")
-    assert !url.contains("testing-only")
-    assert (try signed_object(config,"GET","../invalid",0,"20260102T030405Z")).is_err()
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let config = S3Config { endpoint:"https://s3.example.org",host:"s3.example.org",zone:"us-east-1",bucket:"bucket",access:"sample",secret:"testing-only" }
+        let url = signed_object(config,"PUT","rain/incoming/test",125,"20260102T030405Z")?
+        assert url.ends_with("&X-Amz-Signature=4110c605fb5940d1bcb28fffddd4712221395dd2f911cd531e059e08255e29da")
+        assert !url.contains("testing-only")
+        assert (try signed_object(config,"GET","../invalid",0,"20260102T030405Z")).is_err()
+    }
 }
 
 pub const PART_BYTES: u64 = 524288
